@@ -226,6 +226,47 @@ Without
 this is a dry run and no changes are made.
 The pool must be exported.
 .
+.It Xo
+.Nm zhack
+.Cm scrub
+.Op Fl nprRsv
+.Ar pool
+.Xc
+Import and scrub a pool, entirely from userland.
+This is mostly useful for developers and is substantially less friendly than
+scrubbing an imported pool.
+.Pp
+The
+.Fl n
+option causes the program to only resume a scrub (or resilver) if one was in
+progress at time of export; that is, it will not begin a new scrub.
+Contrariwise,
+.Fl R
+will forcibly restart any existing scrub or resilver, and has no effect if one
+was not in progress at time of export.
+.Pp
+The
+.Fl r
+option requests the tool to (re)start a resilver rather than a scrub (the
+default).
+.Pp
+The
+.Fl s
+and
+.Fl p
+options cause the program, respectively, to stop and pause any ongoing scan and
+take no further action.
+While resilvers cannot ordinarily be cancelled, pairing
+.Fl s
+and
+.Fl r
+will do so, but, in many circumstances, ZFS will initiate a resilver at the
+pool's next import anyway.
+.Pp
+Give
+.Fl v
+to cause the command to be chatty during initialization.
+.
 .El
 .
 .Sh GLOBAL OPTIONS
