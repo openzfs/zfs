@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <locale.h>
 #include <sys/stat.h>
 #include <sys/zfs_context.h>
 #include <sys/spa.h>
@@ -39,6 +40,7 @@
 #include <sys/fs/zfs.h>
 #include <sys/dmu_objset.h>
 #include <sys/dsl_pool.h>
+#include <sys/dsl_scan.h>
 #include <sys/zio_checksum.h>
 #include <sys/zio_compress.h>
 #include <sys/zfeature.h>
@@ -129,7 +131,10 @@ usage(void)
 	    "        create leaked MOS objects for testing\n"
 	    "        -c <count> leaked DSL clone maps to create (default 1)\n"
 	    "        -s <count> leaked SPA space maps to create (default 1)\n"
-	    "        dry-run unless -w\n");
+	    "        dry-run unless -w\n"
+	    "\n"
+	    "    scrub [-nprRsv] <pool>\n"
+	    "        scrub or resilver the pool from userland\n");
 	exit(1);
 }
 
@@ -2119,6 +2124,367 @@ zhack_do_label(int argc, char **argv)
 	return (err);
 }
 
+/*
+ * zhack links libzpool, so it cannot use libzfs's zpool_state_to_name()
+ * and zpool_vdev_name().
+ */
+static const char *
+zhack_vdev_state_name(uint64_t state, uint64_t aux)
+{
+	switch (state) {
+	case VDEV_STATE_CLOSED:
+	case VDEV_STATE_OFFLINE:
+		return ("OFFLINE");
+	case VDEV_STATE_REMOVED:
+		return ("REMOVED");
+	case VDEV_STATE_CANT_OPEN:
+		if (aux == VDEV_AUX_CORRUPT_DATA || aux == VDEV_AUX_BAD_LOG)
+			return ("FAULTED");
+		else if (aux == VDEV_AUX_SPLIT_POOL)
+			return ("SPLIT");
+		else
+			return ("UNAVAIL");
+	case VDEV_STATE_FAULTED:
+		return ("FAULTED");
+	case VDEV_STATE_DEGRADED:
+		return ("DEGRADED");
+	case VDEV_STATE_HEALTHY:
+		return ("ONLINE");
+	default:
+		return ("UNKNOWN");
+	}
+}
+
+static void
+zhack_vdev_name(nvlist_t *nv, char *buf, size_t len)
+{
+	const char *path, *type;
+	uint64_t id;
+
+	if (nvlist_lookup_string(nv, ZPOOL_CONFIG_PATH, &path) == 0) {
+		(void) strlcpy(buf, path, len);
+	} else if (nvlist_lookup_string(nv, ZPOOL_CONFIG_TYPE, &type) == 0 &&
+	    nvlist_lookup_uint64(nv, ZPOOL_CONFIG_ID, &id) == 0) {
+		(void) snprintf(buf, len, "%s-%llu", type, (u_longlong_t)id);
+	} else {
+		(void) strlcpy(buf, "?", len);
+	}
+}
+
+static void
+zhack_print_vdev(spa_t *spa, const char *name, nvlist_t *nv, int depth)
+{
+	nvlist_t **child;
+	uint_t c, children;
+	vdev_stat_t *vs;
+
+	if (nvlist_lookup_nvlist_array(nv, ZPOOL_CONFIG_CHILDREN,
+	    &child, &children) != 0)
+		children = 0;
+
+	if (nvlist_lookup_uint64_array(nv, ZPOOL_CONFIG_VDEV_STATS,
+	    (uint64_t **)&vs, &c) == 0) {
+		(void) fprintf(stderr, "  %*s%s %s\t"
+		    "er=%" PRIu64 " ew=%" PRIu64 " ec=%" PRIu64,
+		    depth, "", name,
+		    zhack_vdev_state_name(vs->vs_state, vs->vs_aux),
+		    vs->vs_read_errors, vs->vs_write_errors,
+		    vs->vs_checksum_errors);
+	} else {
+		(void) fprintf(stderr, "\t%*s%s (No status)",
+		    depth, "", name);
+	}
+
+	if (children == 0) {
+		uint64_t guid;
+
+		VERIFY0(nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &guid));
+
+		spa_vdev_state_enter(spa, SCL_NONE);
+		vdev_t *vd = spa_lookup_by_guid(spa, guid, B_TRUE);
+		VERIFY(vd != NULL);
+
+		/*
+		 * See vdev_resilver_needed; we skip the vdev_writeable test
+		 * because this is just for printout (and it might be useful to
+		 * show the DTLs for OFFLINE/UNAVAIL devices).
+		 */
+		mutex_enter(&vd->vdev_dtl_lock);
+
+		boolean_t hasdtl =
+		    !zfs_range_tree_is_empty(vd->vdev_dtl[DTL_MISSING]);
+
+		if (hasdtl) {
+			uint64_t dtlmin, dtlmax;
+
+			dtlmin =
+			    zfs_range_tree_min(vd->vdev_dtl[DTL_MISSING]) - 1;
+			dtlmax = zfs_range_tree_max(vd->vdev_dtl[DTL_MISSING]);
+
+			(void) fprintf(stderr, " dtl=[%" PRIu64 ",%" PRIu64 "]",
+			    dtlmin, dtlmax);
+		}
+
+		mutex_exit(&vd->vdev_dtl_lock);
+		(void) spa_vdev_state_exit(spa, NULL, 0);
+	}
+
+	(void) fprintf(stderr, "\n");
+
+	for (c = 0; c < children; c++) {
+		char vname[MAXPATHLEN];
+
+		zhack_vdev_name(child[c], vname, sizeof (vname));
+		zhack_print_vdev(spa, vname, child[c], depth + 2);
+	}
+}
+
+static void
+zhack_print_spa_vdevs(spa_t *spa)
+{
+	nvlist_t *nvroot;
+	nvlist_t *config;
+
+	config = spa_config_generate(spa, NULL, -1, 1);
+	VERIFY(config);
+
+	VERIFY0(nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &nvroot));
+	zhack_print_vdev(spa, spa_name(spa), nvroot, 0);
+
+	nvlist_free(config);
+}
+
+static int
+zhack_do_scrub(int argc, char **argv)
+{
+	int verbose = 0;
+	int do_resilver = 0;
+	int do_restart = 0;
+	int do_pause_stop = 0;
+	int no_spawn = 0;
+	spa_t *spa = NULL;
+	char *target;
+	int c;
+
+	(void) setlocale(LC_ALL, "");
+
+	while ((c = getopt(argc, argv, "nprRsv")) != -1) {
+		switch (c) {
+		case 'n':
+			no_spawn++;
+			break;
+		case 'p':
+			do_pause_stop = 1;
+			break;
+		case 'R':
+			do_restart++;
+			break;
+		case 'r':
+			do_resilver++;
+			break;
+		case 's':
+			do_pause_stop = 2;
+			break;
+		case 'v':
+			verbose++;
+			break;
+		case '?':
+			fatal(NULL, FTAG, "invalid option '%c'", optopt);
+		}
+	}
+
+	if (optind == argc) {
+		fatal(NULL, FTAG, "Need pool name");
+	}
+	if (optind + 1 < argc) {
+		(void) fprintf(stderr,
+		    "WARNING: Discarding excess arguments\n");
+	}
+	if (no_spawn && (do_resilver || do_restart)) {
+		fatal(NULL, FTAG, "-n is incompatible with -[Rr]");
+	}
+
+	if (verbose && (g_importargs.paths != 0)) {
+		int sdix = 0;
+		(void) fprintf(stderr, "Will search:\n");
+		for (sdix = 0; sdix < g_importargs.paths; sdix++) {
+			(void) fprintf(stderr, "\t%s\n",
+			    g_importargs.path[sdix]);
+		}
+	}
+
+	target = argv[optind];
+	zhack_spa_open(target, B_FALSE, FTAG, &spa);
+
+	if (verbose) {
+		(void) fprintf(stderr, "Found pool; vdev tree:\n");
+		zhack_print_spa_vdevs(spa);
+	}
+
+	if (do_pause_stop) {
+		int err = 0;
+		switch (do_pause_stop) {
+		case 1:
+			err = spa_scrub_pause_resume(spa, POOL_SCRUB_PAUSE);
+			break;
+		case 2:
+			if (do_resilver) {
+				err = dsl_scan_cancel(spa_get_dsl(spa));
+			} else {
+				err = spa_scan_stop(spa);
+			}
+		}
+		if (err != 0) {
+			(void) fprintf(stderr,
+			    "Cannot stop/pause; error %d\n", err);
+		}
+		goto out;
+	}
+
+	if (do_restart) {
+		if (verbose) {
+			(void) fprintf(stderr,
+			    "First, cancelling any existing scrub...\n");
+		}
+		(void) dsl_scan_cancel(spa_get_dsl(spa));
+	}
+
+	if (no_spawn) {
+		if (spa_get_dsl(spa)->dp_scan->scn_phys.scn_state ==
+		    DSS_FINISHED) {
+			(void) fprintf(stderr, "No scrub to resume.\n");
+			goto out;
+		}
+	} else {
+		if (verbose) {
+			(void) fprintf(stderr, "Kicking off %s...\n",
+			    do_resilver ? "resilver" : "scrub");
+		}
+		(void) spa_scan(spa,
+		    do_resilver ? POOL_SCAN_RESILVER : POOL_SCAN_SCRUB, 0);
+	}
+
+	if (verbose)
+		(void) fprintf(stderr, "Awaiting initial txg sync...\n");
+	txg_wait_synced(spa_get_dsl(spa), 0);
+
+	{
+		spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
+
+		dsl_scan_t *scn = spa_get_dsl(spa)->dp_scan;
+		dsl_scan_phys_t *scnp = &scn->scn_phys;
+		uint64_t funcix = scnp->scn_func;
+
+		const char *func;
+		switch (funcix) {
+		case POOL_SCAN_NONE:
+			func = "none";
+			break;
+		case POOL_SCAN_SCRUB:
+			func = "scrub";
+			break;
+		case POOL_SCAN_RESILVER:
+			func = "resilver";
+			break;
+		default:
+			func = "unknown";
+			break;
+		}
+
+		(void) fprintf(stderr, "Info: func=%s toex=%'" PRIu64
+		    " mintxg=%" PRIu64 " maxtxg=%" PRIu64 " ddtclass=%" PRIu64
+		    "\n",
+		    func, scnp->scn_to_examine,
+		    scnp->scn_min_txg, scnp->scn_max_txg,
+		    scnp->scn_ddt_class_max);
+
+		spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+	}
+
+	uint64_t state;
+	do {
+		/*
+		 * While not strictly necessary, grabbing a transaction here
+		 * seems to give us a more even pacing of outputs.
+		 */
+		dmu_tx_t *tx;
+		tx = dmu_tx_create_dd(spa_get_dsl(spa)->dp_mos_dir);
+		VERIFY0(dmu_tx_assign(tx, DMU_TX_WAIT));
+
+		uint64_t now = (uint64_t)(time(NULL));
+		uint64_t txg = dmu_tx_get_txg(tx);
+
+		spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
+
+		dsl_pool_t *dp = spa_get_dsl(spa);
+		dsl_scan_t *scn = dp->dp_scan;
+		dsl_scan_phys_t *scnp = &scn->scn_phys;
+		uint64_t toex = MAX(scnp->scn_to_examine, 1);
+
+		uint64_t issued = scn->scn_issued_before_pass
+		    + spa->spa_scan_pass_issued;
+
+		state = scnp->scn_state;
+
+		/*
+		 * Announce almost everything of possible interest.
+		 *
+		 * examined, issued, and repair are monotone nondecreasing, so
+		 * we do not pad with whitespace.
+		 */
+		(void) fprintf(stderr,
+		    "Scan: time=%" PRIu64 " txg=%-6" PRIu64
+		    " clr=%d ckpt=%d err=%" PRIu64
+		    " exd=%'" PRIu64 " (%.2f%%)"
+		    " iss=%'" PRIu64 " (%.2f%%)"
+		    " repair=%'" PRIu64 " (%.2f%%)"
+		    " ddtbk=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIx64
+		    " bk=%" PRIu64 "/%" PRIu64 "/%" PRId64 "/%" PRIu64
+		    "\n",
+		    now, txg,
+		    scn->scn_clearing, scn->scn_checkpointing, scnp->scn_errors,
+		    scnp->scn_examined,
+		    (float)scnp->scn_examined * 100 / toex,
+		    issued,
+		    (float)issued * 100 / toex,
+		    scnp->scn_processed,
+		    (float)scnp->scn_processed * 100 / toex,
+		    scnp->scn_ddt_bookmark.ddb_class,
+		    scnp->scn_ddt_bookmark.ddb_type,
+		    scnp->scn_ddt_bookmark.ddb_checksum,
+		    scnp->scn_ddt_bookmark.ddb_cursor,
+		    scnp->scn_bookmark.zb_objset,
+		    scnp->scn_bookmark.zb_object,
+		    scnp->scn_bookmark.zb_level,
+		    scnp->scn_bookmark.zb_blkid);
+
+		spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+
+		/*
+		 * Report at most once per txg, as the state cannot change
+		 * without a txg finishing sync phase.  Because we don't have
+		 * txs in every txg, we probably won't end up reporting as
+		 * frequently as txgs sync, but it's just diagnostics.
+		 *
+		 * Either the pipeline is driving itself due to the ongoing scan
+		 * or this will signal the sync thread to wake up.
+		 */
+		dmu_tx_commit(tx);
+		txg_wait_synced(dp, txg);
+
+	} while (state == DSS_SCANNING);
+
+	if (verbose) {
+		(void) fprintf(stderr, "Shutting down; pool state is now...\n");
+		zhack_print_spa_vdevs(spa);
+	}
+
+out:
+	spa_close(spa, FTAG);
+
+	return (0);
+}
+
 #define	MAX_NUM_PATHS 1024
 
 int
@@ -2197,6 +2563,8 @@ main(int argc, char **argv)
 		return (zhack_do_label(argc, argv));
 	} else if (strcmp(subcommand, "metaslab") == 0) {
 		rv = zhack_do_metaslab(argc, argv);
+	} else if (strcmp(subcommand, "scrub") == 0) {
+		rv = zhack_do_scrub(argc, argv);
 	} else {
 		(void) fprintf(stderr, "error: unknown subcommand: %s\n",
 		    subcommand);
