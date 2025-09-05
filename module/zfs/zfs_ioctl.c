@@ -1933,7 +1933,8 @@ zfs_scan_ioc_validate(uint64_t scan_type, uint64_t scan_cmd,
 
 	/* Reject undefined bits in scan_cmd. */
 	if (scan_cmd != 0 &&
-	    (scan_cmd & ~(POOL_SCRUB_PAUSE | POOL_SCRUB_FROM_LAST_TXG)) != 0)
+	    (scan_cmd & ~(POOL_SCRUB_PAUSE | POOL_SCRUB_FROM_LAST_TXG |
+	    POOL_SCRUB_RECENT)) != 0)
 		return (SET_ERROR(EINVAL));
 
 	/* Reject undefined bits in scan_flags. */
@@ -1972,6 +1973,16 @@ zfs_scan_ioc_validate(uint64_t scan_type, uint64_t scan_cmd,
 	/* From last TXG scrub should not have dates set */
 	if ((scan_cmd & POOL_SCRUB_FROM_LAST_TXG) &&
 	    (date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	/* Recent scrub must not be combined with any other scrub command. */
+	if ((scan_cmd & POOL_SCRUB_RECENT) != 0 &&
+	    scan_cmd != POOL_SCRUB_RECENT)
+		return (SET_ERROR(EINVAL));
+
+	/* Recent scrub is only valid for scrubs and has no date range. */
+	if (scan_cmd == POOL_SCRUB_RECENT && (scan_type != POOL_SCAN_SCRUB ||
+	    date_start != 0 || date_end != 0))
 		return (SET_ERROR(EINVAL));
 
 	/* Resilver should have cmd set to normal and not have dates set */
@@ -2067,6 +2078,21 @@ zfs_ioc_pool_scrub(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 		error = spa_scrub_pause_resume(spa, POOL_SCRUB_PAUSE);
 	} else if (scan_type == POOL_SCAN_NONE) {
 		error = spa_scan_stop(spa);
+	} else if (scan_cmd == POOL_SCRUB_RECENT) {
+		uint64_t txg_start;
+		hrtime_t lasttime;
+
+		txg_start = 0;
+		mutex_enter(&spa->spa_txg_log_time_lock);
+		lasttime = dbrrd_tail_time(&spa->spa_txg_log_time);
+		if (lasttime > zfs_scrub_recent_time) {
+			txg_start = dbrrd_query(&spa->spa_txg_log_time,
+			    lasttime - zfs_scrub_recent_time, DBRRD_FLOOR);
+		}
+		mutex_exit(&spa->spa_txg_log_time_lock);
+
+		error = spa_scan_range(spa, scan_type, txg_start, 0,
+		    scan_flags);
 	} else {
 		uint64_t txg_start = 0, txg_end = 0;
 
