@@ -16,7 +16,7 @@
 .\" Copyright (c) 2026, Mateusz Piotrowski <0mp@FreeBSD.org>
 .\" Copyright (c) 2026, TrueNAS.
 .\"
-.Dd September 9, 2026
+.Dd December 22, 2026
 .Dt ZFS 4
 .Os
 .
@@ -787,6 +787,9 @@ size.
 Sizes higher than 128KiB will be clamped to 128KiB unless the
 .Sy large_microzap
 feature is enabled.
+.
+.It Sy zap_tiny_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
+Allow promotion of MicroZAP directories to TinyZAP.
 .
 .It Sy zap_shrink_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
 If set, adjacent empty ZAP blocks will be collapsed, reducing disk space.
