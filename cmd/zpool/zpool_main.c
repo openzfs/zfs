@@ -6798,7 +6798,7 @@ typedef struct list_cbdata {
  * If `vdev_name` is NULL, we print a line of the headers.
  */
 static void
-print_line(list_cbdata_t *cb, const char *vdev_name)
+print_line(list_cbdata_t *cb, const char *vdev_name, int depth)
 {
 	zprop_list_t *pl = cb->cb_proplist;
 	char headerbuf[ZPOOL_MAXPROPLEN];
@@ -6809,14 +6809,22 @@ print_line(list_cbdata_t *cb, const char *vdev_name)
 
 	boolean_t print_header = (vdev_name == NULL);
 
+	if (!print_header && !cb->cb_json && !cb->cb_scripted && depth > 0) {
+		(void) printf("%*s", depth, "");
+	} else {
+		/* Zap it, no more need. */
+		depth = 0;
+	}
+
 	for (; pl != NULL; pl = pl->pl_next) {
 		width = pl->pl_width;
 		if (first && cb->cb_verbose) {
 			/*
-			 * Reset the width to accommodate the verbose listing
-			 * of devices.
+			 * Reset the width to accommodate the verbose listing of
+			 * devices.  depth is accounted for to avoid offseting
+			 * our line of dashes.
 			 */
-			width = cb->cb_namewidth;
+			width = cb->cb_namewidth - depth;
 		}
 
 		if (!first)
@@ -7087,6 +7095,7 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 	char *vname;
 	boolean_t scripted = cb->cb_scripted;
 	uint64_t islog = B_FALSE;
+	int normal_depth;
 	nvlist_t *props, *ent, *ch, *obj, *l2c, *sp;
 	props = ent = ch = obj = sp = l2c = NULL;
 
@@ -7261,6 +7270,11 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 		ch = fnvlist_alloc();
 	}
 
+	/* Only the root's children are nested under a "normal" heading. */
+	normal_depth = (name == NULL) ? depth + 4 : depth + 2;
+	if (name == NULL && !cb->cb_json && !scripted)
+		(void) printf("%*s%s\n", depth + 2, "", "normal");
+
 	/* list the normal vdevs first */
 	for (c = 0; c < children; c++) {
 		uint64_t ishole = B_FALSE;
@@ -7280,11 +7294,11 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 		    cb->cb_name_flags | VDEV_NAME_TYPE_ID);
 
 		if (name == NULL || cb->cb_json != B_TRUE)
-			collect_list_stats(zhp, vname, child[c], cb, depth + 2,
-			    B_FALSE, item);
+			collect_list_stats(zhp, vname, child[c], cb,
+			    normal_depth, B_FALSE, item);
 		else if (cb->cb_json) {
-			collect_list_stats(zhp, vname, child[c], cb, depth + 2,
-			    B_FALSE, ch);
+			collect_list_stats(zhp, vname, child[c], cb,
+			    normal_depth, B_FALSE, ch);
 		}
 		free(vname);
 	}
@@ -7319,12 +7333,12 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 				continue;
 
 			if (!printed && !cb->cb_json) {
-				print_line(cb, class_name[n]);
+				print_line(cb, class_name[n], depth + 2);
 				printed = B_TRUE;
 			}
 			vname = zpool_vdev_name(g_zfs, zhp, child[c],
 			    cb->cb_name_flags | VDEV_NAME_TYPE_ID);
-			collect_list_stats(zhp, vname, child[c], cb, depth + 2,
+			collect_list_stats(zhp, vname, child[c], cb, depth + 4,
 			    B_FALSE, obj);
 			free(vname);
 		}
@@ -7340,12 +7354,12 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 		if (cb->cb_json) {
 			l2c = fnvlist_alloc();
 		} else {
-			print_line(cb, "cache");
+			print_line(cb, "cache", depth + 2);
 		}
 		for (c = 0; c < children; c++) {
 			vname = zpool_vdev_name(g_zfs, zhp, child[c],
 			    cb->cb_name_flags);
-			collect_list_stats(zhp, vname, child[c], cb, depth + 2,
+			collect_list_stats(zhp, vname, child[c], cb, depth + 4,
 			    B_FALSE, l2c);
 			free(vname);
 		}
@@ -7361,12 +7375,12 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 		if (cb->cb_json) {
 			sp = fnvlist_alloc();
 		} else {
-			print_line(cb, "spare");
+			print_line(cb, "spare", depth + 2);
 		}
 		for (c = 0; c < children; c++) {
 			vname = zpool_vdev_name(g_zfs, zhp, child[c],
 			    cb->cb_name_flags);
-			collect_list_stats(zhp, vname, child[c], cb, depth + 2,
+			collect_list_stats(zhp, vname, child[c], cb, depth + 4,
 			    B_TRUE, sp);
 			free(vname);
 		}
@@ -7440,10 +7454,22 @@ static int
 get_namewidth_list(zpool_handle_t *zhp, void *data)
 {
 	list_cbdata_t *cb = data;
+	nvlist_t *config, *nvroot;
 	int width;
 
 	width = get_namewidth(zhp, cb->cb_namewidth,
-	    cb->cb_name_flags | VDEV_NAME_TYPE_ID, cb->cb_verbose);
+	    cb->cb_name_flags | VDEV_NAME_TYPE_ID, B_FALSE);
+
+	/*
+	 * Every vdev is nested under a class heading, so start one level
+	 * deeper than max_width() would on its own.
+	 */
+	if (cb->cb_verbose &&
+	    (config = zpool_get_config(zhp, NULL)) != NULL) {
+		nvroot = fnvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE);
+		width = max_width(zhp, nvroot, 2, width,
+		    cb->cb_name_flags | VDEV_NAME_TYPE_ID);
+	}
 
 	if (width < 9)
 		width = 9;
@@ -7604,7 +7630,7 @@ zpool_do_list(int argc, char **argv)
 
 		if (!cb.cb_scripted && (first || cb.cb_verbose) &&
 		    !cb.cb_json) {
-			print_line(&cb, NULL);
+			print_line(&cb, NULL, 0);
 			first = B_FALSE;
 		}
 		ret = pool_list_iter(list, B_TRUE, list_callback, &cb);
