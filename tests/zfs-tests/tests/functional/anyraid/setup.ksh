@@ -20,7 +20,7 @@
 
 verify_runnable "global"
 
-save_tunable ANYRAID_MIN_TILE_SIZE
+save_group_tunable ANYRAID_MIN_TILE_SIZE
 set_tunable64 ANYRAID_MIN_TILE_SIZE 1073741824
 
 log_pass
