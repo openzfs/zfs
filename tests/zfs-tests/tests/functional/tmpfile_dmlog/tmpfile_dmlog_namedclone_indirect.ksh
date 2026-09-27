@@ -36,6 +36,8 @@ verify_runnable "global"
 log_assert "Clone over a new named file, crash states: namedclone_indirect"
 log_onexit tmpfile_dmlog_cleanup
 
+# A named file is not published: its log must hold no TX_TMPFILE.
+DMLOG_FORBID_RECORD=TX_TMPFILE
 tmpfile_dmlog namedclone sa 0
 
 log_pass "Clone over a new named file, crash states: namedclone_indirect"
