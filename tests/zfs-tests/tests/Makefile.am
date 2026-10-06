@@ -427,6 +427,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/zvol/zvol_swap/zvol_swap.cfg \
 	functional/zstream/zstream.cfg \
 	functional/zstream/zstream.kshlib \
+	functional/zstream/zstream_resume.kshlib \
 	functional/zstream/big-endian-all-drr-types-base-NATIVE.zsend.bz2 \
 	functional/zstream/big-endian-all-drr-types-base-XDR.zsend.bz2 \
 	functional/zstream/big-endian-all-drr-types-incr-NATIVE.zsend.bz2 \
@@ -2689,6 +2690,11 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/zstream/zstream_recompress_004_pos.ksh \
 	functional/zstream/zstream_recompress_005_pos.ksh \
 	functional/zstream/zstream_redup_001_pos.ksh \
+	functional/zstream/zstream_resume_001_pos.ksh \
+	functional/zstream/zstream_resume_002_neg.ksh \
+	functional/zstream/zstream_resume_003_pos.ksh \
+	functional/zstream/zstream_resume_004_pos.ksh \
+	functional/zstream/zstream_resume_005_pos.ksh \
 	functional/zstream/zstream_validate_001_neg.ksh \
 	functional/zstream/zstream_validate_002_neg.ksh \
 	functional/zstream/zstream_selftest_queue_001_pos.ksh \
