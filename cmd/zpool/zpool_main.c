@@ -57,6 +57,7 @@
 #include <sys/zfs_ioctl.h>
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
+#include <sys/list.h>
 #include <string.h>
 #include <math.h>
 
@@ -467,7 +468,12 @@ get_usage(zpool_help_t idx)
 		    "\timport [-o mntopts] [-o property=value] ... \n"
 		    "\t    [-d dir | -c cachefile] [-D] [-l] [-f] [-m] [-N] "
 		    "[-R root] [-F [-n]]\n"
-		    "\t    [--rewind-to-checkpoint] <pool | id> [newpool]\n");
+		    "\t    [--rewind-to-checkpoint] <pool | id> [newpool]\n"
+		    "\timport [-o mntopts] [-o property=value] ... \n"
+		    "\t    [-d dir] [-D] [-l] [-f] [-m] [-N] "
+		    "[-R root] [-F [-n]]\n"
+		    "\t    [--rewind-to-checkpoint] -b <pool | id> "
+		    "[pool | id] ...\n");
 	case HELP_IOSTAT:
 		return ("\tiostat [[[-c [script1,script2,...]"
 		    "[-lq]]|[-rw]] [-T d | u] [-ghHLpPvy]\n"
@@ -3944,18 +3950,124 @@ typedef struct import_parameters {
 	nvlist_t *ip_props;
 	int ip_flags;
 	uint_t ip_mntthreads;
-	int *ip_err;
+	int ip_err;
+	list_node_t ip_node;
 } import_parameters_t;
 
 static void
 do_import_task(void *arg)
 {
 	import_parameters_t *ip = arg;
-	*ip->ip_err |= do_import(ip->ip_config, NULL, ip->ip_mntopts,
+	ip->ip_err |= do_import(ip->ip_config, NULL, ip->ip_mntopts,
 	    ip->ip_props, ip->ip_flags, ip->ip_mntthreads);
-	free(ip);
 }
 
+static boolean_t
+name_or_guid_match(nvpair_t *elem, const char *cfg_name, uint64_t cfg_guid)
+{
+	data_type_t dtype = nvpair_type(elem);
+
+	if (dtype == DATA_TYPE_UINT64 && cfg_guid != 0) {
+		uint64_t pool_guid;
+
+		VERIFY0(nvpair_value_uint64(elem, &pool_guid));
+		if (pool_guid == cfg_guid)
+			return (B_TRUE);
+	} else if (cfg_name != NULL) {
+		const char *pool_name;
+
+		ASSERT3U(dtype, ==, DATA_TYPE_STRING);
+		VERIFY0(nvpair_value_string(elem, &pool_name));
+		if (strcmp(pool_name, cfg_name) == 0)
+			return (B_TRUE);
+	}
+
+	return (B_FALSE);
+}
+
+static void
+remove_pool_config(nvlist_t *config, nvlist_t *pool_list)
+{
+	nvpair_t *elem = NULL;
+	nvpair_t *next;
+	const char *name;
+	uint64_t guid;
+
+	if (nvlist_lookup_string(config, ZPOOL_CONFIG_POOL_NAME, &name) != 0)
+		name = NULL;
+	if (nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_GUID, &guid) != 0)
+		guid = 0;
+
+	/*
+	 * We'll loop over the whole list, even after we found an entry,
+	 * as it's possible the user could give both a name and a guid
+	 * that refer to the same pool.
+	 */
+	for (elem = nvlist_next_nvpair(pool_list, NULL); elem != NULL;
+	    elem = next) {
+		next = nvlist_next_nvpair(pool_list, elem);
+		if (name_or_guid_match(elem, name, guid))
+			nvlist_remove_nvpair(pool_list, elem);
+	}
+}
+
+static boolean_t
+should_import(nvlist_t *config, nvlist_t *pool_list)
+{
+	nvpair_t *elem = NULL;
+	const char *name;
+	uint64_t guid;
+
+	if (pool_list == NULL)
+		return (B_TRUE);
+
+	if (nvlist_lookup_string(config, ZPOOL_CONFIG_POOL_NAME, &name) != 0)
+		name = NULL;
+	if (nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_GUID, &guid) != 0)
+		guid = 0;
+
+	while ((elem = nvlist_next_nvpair(pool_list, elem)) != NULL) {
+		if (name_or_guid_match(elem, name, guid))
+			return (B_TRUE);
+	}
+
+	return (B_FALSE);
+}
+
+static void
+report_name_or_guid(nvpair_t *elem)
+{
+	data_type_t dtype = nvpair_type(elem);
+
+	if (dtype == DATA_TYPE_UINT64) {
+		(void) fprintf(stderr, "  pool '%llu' not imported\n",
+		    (u_longlong_t)fnvpair_value_uint64(elem));
+	} else {
+		ASSERT3U(dtype, ==, DATA_TYPE_STRING);
+		(void) fprintf(stderr, "  pool '%s' not imported\n",
+		    fnvpair_value_string(elem));
+	}
+}
+
+static boolean_t
+report_missing_pool_imports(nvlist_t *pool_list)
+{
+	nvpair_t *elem = NULL;
+	boolean_t print_header = B_TRUE;
+	boolean_t err = B_FALSE;
+
+	while ((elem = nvlist_next_nvpair(pool_list, elem)) != NULL) {
+		if (print_header) {
+			(void) fprintf(stderr,
+			    "Not all pools were imported:\n");
+			print_header = B_FALSE;
+		}
+		report_name_or_guid(elem);
+		err = B_TRUE;
+	}
+
+	return (err);
+}
 
 static int
 import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
@@ -3967,13 +4079,15 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 	boolean_t pool_specified = (import->poolname != NULL ||
 	    import->guid != 0);
 	uint_t npools = 0;
-
+	list_t work;
 
 	taskq_t *tq = NULL;
 	if (import->do_all) {
 		tq = taskq_create("zpool_import_all",
 		    5 * sysconf(_SC_NPROCESSORS_ONLN), minclsyspri, 1, INT_MAX,
 		    TASKQ_DYNAMIC);
+		list_create(&work, sizeof (import_parameters_t),
+		    offsetof(import_parameters_t, ip_node));
 	}
 
 	/*
@@ -3982,24 +4096,25 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 	 * post-process the list to deal with pool state and possible
 	 * duplicate names.
 	 */
+	if (!pool_specified && import->do_all) {
+		if (import->pool_list != NULL)
+			npools = fnvlist_num_pairs(import->pool_list);
+		else
+			npools = fnvlist_num_pairs(pools);
+	}
+
 	int err = 0;
 	nvpair_t *elem = NULL;
 	boolean_t first = B_TRUE;
-	if (!pool_specified && import->do_all) {
-		while ((elem = nvlist_next_nvpair(pools, elem)) != NULL)
-			npools++;
-	}
 	while ((elem = nvlist_next_nvpair(pools, elem)) != NULL) {
 
 		verify(nvpair_value_nvlist(elem, &config) == 0);
 
 		verify(nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_STATE,
 		    &pool_state) == 0);
-		if (!import->do_destroyed &&
-		    pool_state == POOL_STATE_DESTROYED)
+		if (!import->do_destroyed && pool_state == POOL_STATE_DESTROYED)
 			continue;
-		if (import->do_destroyed &&
-		    pool_state != POOL_STATE_DESTROYED)
+		if (import->do_destroyed && pool_state != POOL_STATE_DESTROYED)
 			continue;
 
 		verify(nvlist_add_nvlist(config, ZPOOL_LOAD_POLICY,
@@ -4012,15 +4127,20 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 				(void) fputc('\n', stdout);
 
 			if (import->do_all) {
-				import_parameters_t *ip = safe_malloc(
-				    sizeof (import_parameters_t));
+				import_parameters_t *ip;
+
+				if (!should_import(config, import->pool_list))
+					continue;
+
+				ip = safe_malloc(sizeof (import_parameters_t));
 
 				ip->ip_config = config;
 				ip->ip_mntopts = mntopts;
 				ip->ip_props = props;
 				ip->ip_flags = flags;
 				ip->ip_mntthreads = mount_tp_nthr / npools;
-				ip->ip_err = &err;
+				ip->ip_err = 0;
+				list_insert_tail(&work, ip);
 
 				(void) taskq_dispatch(tq, do_import_task,
 				    (void *)ip, TQ_SLEEP);
@@ -4071,9 +4191,26 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 				found_config = config;
 		}
 	}
+
 	if (import->do_all) {
+		import_parameters_t *ip;
+
 		taskq_wait(tq);
 		taskq_destroy(tq);
+
+		while ((ip = list_remove_head(&work)) != NULL) {
+			if (ip->ip_err) {
+				err = B_TRUE;
+			} else if (import->pool_list != NULL) {
+				remove_pool_config(ip->ip_config,
+				    import->pool_list);
+			}
+			free(ip);
+		}
+		list_destroy(&work);
+
+		if (import->pool_list != NULL)
+			err |= report_missing_pool_imports(import->pool_list);
 	}
 
 	/*
@@ -4135,6 +4272,78 @@ name_or_guid_exists(zpool_handle_t *zhp, void *data)
 
 	return (found);
 }
+
+static boolean_t
+check_pool_exists(importargs_t *idata, const char *name)
+{
+	const char *searchname = NULL;
+	uint64_t searchguid = 0;
+	char *endptr;
+
+	errno = 0;
+	searchguid = strtoull(name, &endptr, 10);
+	if (name[0] == '\0' || errno != 0 || *endptr != '\0') {
+		searchname = name;
+		searchguid = 0;
+	}
+	idata->poolname = searchname;
+	idata->guid = searchguid;
+
+	/*
+	 * User specified a name or guid.  Ensure it's unique.
+	 */
+	target_exists_args_t search = {searchname, searchguid};
+	return (zpool_iter(g_zfs, name_or_guid_exists, &search));
+}
+
+enum pool_check_result {
+	POOL_CHECK_OK,
+	POOL_CHECK_FOUND,
+	POOL_CHECK_MULTI_FOUND
+};
+
+static enum pool_check_result
+validate_pool_list(importargs_t *idata, boolean_t do_some,
+    int name_count, char *names[])
+{
+	idata->pool_list = NULL;
+
+	ASSERT3U(name_count, >=, 1);
+
+	if (do_some) {
+		nvlist_t *pool_list;
+
+		VERIFY0(nvlist_alloc(&pool_list, NV_UNIQUE_NAME, 0));
+
+		for (int i = 0; i < name_count; i++) {
+			if (check_pool_exists(idata, names[i])) {
+				idata->poolname = NULL;
+				idata->guid = 0;
+				idata->pool_list = pool_list;
+				return (POOL_CHECK_MULTI_FOUND);
+			}
+
+			/* silently ignore duplicate pool names/guids */
+			if (idata->guid != 0) {
+				fnvlist_add_uint64(pool_list, names[i],
+				    idata->guid);
+			} else {
+				fnvlist_add_string(pool_list, names[i],
+				    idata->poolname);
+			}
+		}
+
+		idata->poolname = NULL;
+		idata->guid = 0;
+		idata->pool_list = pool_list;
+
+		return (POOL_CHECK_OK);
+	}
+
+	return (check_pool_exists(idata, names[0]) ?
+	    POOL_CHECK_FOUND : POOL_CHECK_OK);
+}
+
 /*
  * zpool checkpoint <pool>
  *       checkpoint --discard <pool>
@@ -4298,6 +4507,16 @@ zpool_do_prefetch(int argc, char **argv)
 	return (err);
 }
 
+static void
+exclusive(boolean_t opt1, char optchar1, boolean_t opt2, char optchar2)
+{
+	if (opt1 && opt2) {
+		(void) fprintf(stderr, "-%c is incompatible with -%c\n",
+		    optchar1, optchar2);
+		usage(B_FALSE);
+	}
+}
+
 /*
  * zpool import [-d dir] [-D]
  *       import [-o mntopts] [-o prop=value] ... [-R root] [-D] [-l]
@@ -4305,6 +4524,9 @@ zpool_do_prefetch(int argc, char **argv)
  *       import [-o mntopts] [-o prop=value] ... [-R root] [-D] [-l]
  *              [-d dir | -c cachefile | -s] [-f] [-n] [-F] <pool | id>
  *              [newpool]
+ *       import [-o mntopts] [-o prop=value] ... [-R root] [-D] [-l]
+ *              [-d dir | -s] [-f] [-n] [-F] -b <pool | id>
+ *              [<pool | id> ...]
  *
  *	-c	Read pool information from a cachefile instead of searching
  *		devices. If importing from a cachefile config fails, then
@@ -4343,6 +4565,9 @@ zpool_do_prefetch(int argc, char **argv)
  *
  *	-a	Import all pools found.
  *
+ *	-b	Batch import: import only the pools specified on the command
+ *		line
+ *
  *	-l	Load encryption keys while importing.
  *
  *	-o	Set property=value and/or temporary mount options (without '=').
@@ -4366,10 +4591,9 @@ zpool_do_import(int argc, char **argv)
 	int err = 0;
 	nvlist_t *pools = NULL;
 	boolean_t do_all = B_FALSE;
+	boolean_t do_some = B_FALSE;
 	boolean_t do_destroyed = B_FALSE;
 	char *mntopts = NULL;
-	uint64_t searchguid = 0;
-	char *searchname = NULL;
 	char *propval;
 	nvlist_t *policy = NULL;
 	nvlist_t *props = NULL;
@@ -4392,11 +4616,14 @@ zpool_do_import(int argc, char **argv)
 	};
 
 	/* check options */
-	while ((c = getopt_long(argc, argv, ":aCc:d:DEfFlmMnNo:R:stT:VX",
+	while ((c = getopt_long(argc, argv, ":abc:d:DfFlmMnNo:R:stT:VX",
 	    long_options, NULL)) != -1) {
 		switch (c) {
 		case 'a':
 			do_all = B_TRUE;
+			break;
+		case 'b':
+			do_some = B_TRUE;
 			break;
 		case 'c':
 			cachefile = optarg;
@@ -4495,20 +4722,32 @@ zpool_do_import(int argc, char **argv)
 	argc -= optind;
 	argv += optind;
 
-	if (cachefile && nsearch != 0) {
-		(void) fprintf(stderr, "-c is incompatible with -d\n");
-		usage(B_FALSE);
-	}
+	/*
+	 * This is an extensive list of exclusions for -b, but
+	 * we want to keep batch-import as simple as possible, and not
+	 * have any unintended consequences. Things that would potentially
+	 * result in data loss (-f, -F, -m, and so on) are not going
+	 * to be good candidates for batching. Likewise, we'll exclude
+	 * the -l to avoid prompting for keys.
+	 */
+	exclusive(do_some, 'b', do_all, 'a');
+	exclusive(do_some, 'b', do_rewind, 'F');
+	exclusive(do_some, 'b', dryrun, 'n');
+	exclusive(do_some, 'b', xtreme_rewind, 'X');
+	exclusive(do_some, 'b', relax_meta, 'M');
+	exclusive(do_some, 'b', txg != -1ULL, 'T');
+	exclusive(do_some, 'b', !!(flags & ZFS_IMPORT_TEMP_NAME), 't');
+	exclusive(do_some, 'b', !!(flags & ZFS_IMPORT_CHECKPOINT), 'T');
+	exclusive(do_some, 'b', !!(flags & ZFS_IMPORT_LOAD_KEYS), 'l');
+	exclusive(do_some, 'b', !!(flags & ZFS_IMPORT_ANY_HOST), 'f');
+	exclusive(do_some, 'b', !!(flags & ZFS_IMPORT_VERBATIM), 'V');
+	exclusive(do_some, 'b', cachefile != NULL, 'c');
 
-	if (cachefile && do_scan) {
-		(void) fprintf(stderr, "-c is incompatible with -s\n");
-		usage(B_FALSE);
-	}
+	exclusive(cachefile != NULL, 'c', nsearch != 0, 'd');
+	exclusive(cachefile != NULL, 'c', do_scan, 's');
+	exclusive(!!(flags & ZFS_IMPORT_LOAD_KEYS), 'l',
+	    !!(flags & ZFS_IMPORT_ONLY), 'N');
 
-	if ((flags & ZFS_IMPORT_LOAD_KEYS) && (flags & ZFS_IMPORT_ONLY)) {
-		(void) fprintf(stderr, "-l is incompatible with -N\n");
-		usage(B_FALSE);
-	}
 
 	if ((flags & ZFS_IMPORT_LOAD_KEYS) && !do_all && argc == 0) {
 		(void) fprintf(stderr, "-l is only meaningful during "
@@ -4543,6 +4782,11 @@ zpool_do_import(int argc, char **argv)
 			(void) fprintf(stderr, "too many arguments\n");
 			usage(B_FALSE);
 		}
+	} else if (do_some) {
+		if (argc == 0) {
+			(void) fprintf(stderr, "missing pool arguments\n");
+			usage(B_FALSE);
+		}
 	} else {
 		if (argc > 2) {
 			(void) fprintf(stderr, "too many arguments\n");
@@ -4554,7 +4798,7 @@ zpool_do_import(int argc, char **argv)
 	 * Check for the effective uid.  We do this explicitly here because
 	 * otherwise any attempt to discover pools will silently fail.
 	 */
-	if (argc == 0 && geteuid() != 0) {
+	if ((argc == 0 || do_some) && geteuid() != 0) {
 		(void) fprintf(stderr, "cannot "
 		    "discover pools: permission denied\n");
 
@@ -4572,26 +4816,43 @@ zpool_do_import(int argc, char **argv)
 	 *
 	 *	-a	Iterate through all pools and try to import each one.
 	 *
-	 *	<id>	Find the pool that corresponds to the given GUID/pool
-	 *		name and import that one.
+	 *	-b	Try to import each pool in argv[]
+	 *
+	 *	<id>	Find the pool or pools that correspond to the given
+	 *		GUIDs/pool names and import them.
 	 *
 	 *	-D	Above options applies only to destroyed pools.
 	 */
 	if (argc != 0) {
-		char *endptr;
+		boolean_t stop_import = B_FALSE;
 
-		errno = 0;
-		searchguid = strtoull(argv[0], &endptr, 10);
-		if (errno != 0 || *endptr != '\0') {
-			searchname = argv[0];
-			searchguid = 0;
+		switch (validate_pool_list(&idata, do_some, argc, argv)) {
+		case POOL_CHECK_OK:
+			pool_exists = B_FALSE;
+			break;
+		case POOL_CHECK_FOUND:
+			pool_exists = B_TRUE;
+			break;
+		case POOL_CHECK_MULTI_FOUND:
+			(void) fprintf(stderr,
+			    "one or more pools already imported\n");
+			stop_import = B_TRUE;
+			break;
+
+		default:
+			(void) fprintf(stderr, "internal error: "
+			    "validate_pool_list() result unexpected\n");
+			stop_import = B_TRUE;
+			break;
 		}
 
-		/*
-		 * User specified a name or guid.  Ensure it's unique.
-		 */
-		target_exists_args_t search = {searchname, searchguid};
-		pool_exists = zpool_iter(g_zfs, name_or_guid_exists, &search);
+		if (stop_import) {
+			free(searchdirs);
+			nvlist_free(props);
+			nvlist_free(policy);
+			nvlist_free(idata.pool_list);
+			return (1);
+		}
 	}
 
 	/*
@@ -4611,15 +4872,14 @@ zpool_do_import(int argc, char **argv)
 		}
 	}
 
+	/* TODO: extend importargs_t to search for a list of pools */
 	idata.path = searchdirs;
 	idata.paths = nsearch;
-	idata.poolname = searchname;
-	idata.guid = searchguid;
 	idata.cachefile = cachefile;
 	idata.scan = do_scan;
 	idata.policy = policy;
 	idata.do_destroyed = do_destroyed;
-	idata.do_all = do_all;
+	idata.do_all = do_all || idata.pool_list != NULL;
 
 	libpc_handle_t lpch = {
 		.lpc_lib_handle = g_zfs,
@@ -4658,11 +4918,13 @@ zpool_do_import(int argc, char **argv)
 		nvlist_free(policy);
 		nvlist_free(pools);
 		nvlist_free(props);
+		nvlist_free(idata.pool_list);
 		return (1);
 	}
 
 	err = import_pools(pools, props, mntopts, flags,
-	    argc >= 1 ? argv[0] : NULL, argc >= 2 ? argv[1] : NULL, &idata);
+	    argc >= 1 ? argv[0] : NULL,
+	    (argc >= 2 && !do_some) ? argv[1] : NULL, &idata);
 
 	/*
 	 * If we're using the cachefile and we failed to import, then
@@ -4691,6 +4953,7 @@ error:
 	nvlist_free(props);
 	nvlist_free(pools);
 	nvlist_free(policy);
+	nvlist_free(idata.pool_list);
 	free(searchdirs);
 	free(envdup);
 
