@@ -4986,9 +4986,7 @@ static int
 zfs_ioc_bucket_create(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 {
 	const char *bucketname = fnvlist_lookup_string(innvl, ZFS_BUCKET);
-	printk(KERN_INFO "ZFS: Creating bucket: %s/%s\n", poolname, bucketname);
 	return create_bucket(poolname, bucketname);
-	//return 0;
 }
 
 static const zfs_ioc_key_t zfs_keys_bucket_delete[] = {
@@ -4999,7 +4997,6 @@ static int
 zfs_ioc_bucket_delete(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 {
 	const char *bucketname = fnvlist_lookup_string(innvl, ZFS_BUCKET);
-	printk(KERN_INFO "ZFS: Deleting bucket: %s/%s\n", poolname, bucketname);
 	return delete_bucket(poolname, bucketname);
 }
 
