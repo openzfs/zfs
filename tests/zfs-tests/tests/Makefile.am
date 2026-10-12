@@ -2377,6 +2377,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/rsend/recv_embedded_compress_neg.ksh \
 	functional/rsend/recv_embedded_uncompressed_neg.ksh \
 	functional/rsend/send_doall.ksh \
+	functional/rsend/send_dryrun_redirect.ksh \
 	functional/rsend/send_embedded_large_block.ksh \
 	functional/rsend/send_embedded_large_block_incremental.ksh \
 	functional/rsend/send_embedded_spill_block.ksh \
