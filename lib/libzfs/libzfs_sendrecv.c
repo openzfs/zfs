@@ -2060,6 +2060,15 @@ zfs_send_resume_impl(libzfs_handle_t *hdl, sendflags_t *flags, int outfd,
 		.flags = flags,
 		.resume_nvl = resume_nvl,
 	};
+	/*
+	 * A dry run writes no stream to outfd, so it needs no relay; and it
+	 * prints its summary to stdout, which is usually outfd.  On Linux the
+	 * relay's splice() moves outfd's file offset back to where it was when
+	 * splice() was called, so whatever is printed after the relay ends
+	 * would overwrite what was printed while it waited.
+	 */
+	if (flags->dryrun)
+		return (zfs_send_resume_impl_cb(outfd, &zsri));
 	return (lzc_send_wrapper(zfs_send_resume_impl_cb, outfd, &zsri));
 }
 
@@ -2584,6 +2593,9 @@ zfs_send(zfs_handle_t *zhp, const char *fromsnap, const char *tosnap,
 		.cb_arg = cb_arg,
 		.debugnvp = debugnvp,
 	};
+	/* No relay for a dry run: see zfs_send_resume_impl(). */
+	if (flags->dryrun)
+		return (zfs_send_cb(outfd, &arg));
 	return (lzc_send_wrapper(zfs_send_cb, outfd, &arg));
 }
 
@@ -2886,6 +2898,9 @@ zfs_send_one(zfs_handle_t *zhp, const char *from, int fd, sendflags_t *flags,
 		.flags = flags,
 		.redactbook = redactbook,
 	};
+	/* No relay for a dry run: see zfs_send_resume_impl(). */
+	if (flags->dryrun)
+		return (zfs_send_one_cb(fd, &zso));
 	return (lzc_send_wrapper(zfs_send_one_cb, fd, &zso));
 }
 

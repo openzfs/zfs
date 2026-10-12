@@ -960,10 +960,13 @@ lzc_send_resume_redacted(const char *snapname, const char *from, int fd,
  * an equivalent snapshot. This process is also used if redact_snaps is
  * non-null.
  *
- * Pre-wrapped.
+ * "fd", if not -1, is only used to find this estimate with
+ * lzc_send_progress(); nothing is written to it.  So unlike the lzc_send*()
+ * functions, this does not go through lzc_send_wrapper(), which would hand
+ * the kernel a different fd than the one lzc_send_progress() is given.
  */
-static int
-lzc_send_space_resume_redacted_cb_impl(const char *snapname, const char *from,
+int
+lzc_send_space_resume_redacted(const char *snapname, const char *from,
     enum lzc_send_flags flags, uint64_t resumeobj, uint64_t resumeoff,
     uint64_t resume_bytes, const char *redactbook, int fd, uint64_t *spacep)
 {
@@ -998,45 +1001,6 @@ lzc_send_space_resume_redacted_cb_impl(const char *snapname, const char *from,
 		*spacep = fnvlist_lookup_uint64(result, "space");
 	nvlist_free(result);
 	return (err);
-}
-
-struct lzc_send_space_resume_redacted {
-	const char *snapname;
-	const char *from;
-	enum lzc_send_flags flags;
-	uint64_t resumeobj;
-	uint64_t resumeoff;
-	uint64_t resume_bytes;
-	const char *redactbook;
-	uint64_t *spacep;
-};
-
-static int
-lzc_send_space_resume_redacted_cb(int fd, void *arg)
-{
-	struct lzc_send_space_resume_redacted *zssrr = arg;
-	return (lzc_send_space_resume_redacted_cb_impl(zssrr->snapname,
-	    zssrr->from, zssrr->flags, zssrr->resumeobj, zssrr->resumeoff,
-	    zssrr->resume_bytes, zssrr->redactbook, fd, zssrr->spacep));
-}
-
-int
-lzc_send_space_resume_redacted(const char *snapname, const char *from,
-    enum lzc_send_flags flags, uint64_t resumeobj, uint64_t resumeoff,
-    uint64_t resume_bytes, const char *redactbook, int fd, uint64_t *spacep)
-{
-	struct lzc_send_space_resume_redacted zssrr = {
-		.snapname = snapname,
-		.from = from,
-		.flags = flags,
-		.resumeobj = resumeobj,
-		.resumeoff = resumeoff,
-		.resume_bytes = resume_bytes,
-		.redactbook = redactbook,
-		.spacep = spacep,
-	};
-	return (lzc_send_wrapper(lzc_send_space_resume_redacted_cb,
-	    fd, &zssrr));
 }
 
 int
