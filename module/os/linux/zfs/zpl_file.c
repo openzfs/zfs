@@ -1119,15 +1119,24 @@ zpl_ioctl_setflags(struct file *filp, void __user *arg)
 	if (copy_from_user(&flags, arg, sizeof (flags)))
 		return (-EFAULT);
 
+	/*
+	 * Under the inode lock, as the VFS takes it for chmod, chown and
+	 * setxattr: linkat() of an O_TMPFILE holds it while it decides how to
+	 * publish the file and logs what the file then has.
+	 */
+	spl_inode_lock(ip);
 	err = __zpl_ioctl_setflags(ip, flags, &xva);
-	if (err)
+	if (err) {
+		spl_inode_unlock(ip);
 		return (err);
+	}
 
 	crhold(cr);
 	cookie = spl_fstrans_mark();
 	err = -zfs_setattr(ITOZ(ip), (vattr_t *)&xva, 0, cr);
 	spl_fstrans_unmark(cookie);
 	crfree(cr);
+	spl_inode_unlock(ip);
 
 	return (err);
 }
@@ -1163,9 +1172,17 @@ zpl_ioctl_setxattr(struct file *filp, void __user *arg)
 	if (!zpl_is_valid_projid(fsx.fsx_projid))
 		return (-EINVAL);
 
+	/*
+	 * Under the inode lock, as the VFS takes it for chmod, chown and
+	 * setxattr: linkat() of an O_TMPFILE holds it while it decides how to
+	 * publish the file and logs what the file then has.
+	 */
+	spl_inode_lock(ip);
 	err = __zpl_ioctl_setxflags(ip, fsx.fsx_xflags, &xva);
-	if (err)
+	if (err) {
+		spl_inode_unlock(ip);
 		return (err);
+	}
 
 	xoap = xva_getxoptattr(&xva);
 	XVA_SET_REQ(&xva, XAT_PROJID);
@@ -1176,6 +1193,7 @@ zpl_ioctl_setxattr(struct file *filp, void __user *arg)
 	err = -zfs_setattr(ITOZ(ip), (vattr_t *)&xva, 0, cr);
 	spl_fstrans_unmark(cookie);
 	crfree(cr);
+	spl_inode_unlock(ip);
 
 	return (err);
 }
@@ -1255,15 +1273,24 @@ zpl_ioctl_setdosflags(struct file *filp, void __user *arg)
 	if (copy_from_user(&dosflags, arg, sizeof (dosflags)))
 		return (-EFAULT);
 
+	/*
+	 * Under the inode lock, as the VFS takes it for chmod, chown and
+	 * setxattr: linkat() of an O_TMPFILE holds it while it decides how to
+	 * publish the file and logs what the file then has.
+	 */
+	spl_inode_lock(ip);
 	err = __zpl_ioctl_setdosflags(ip, dosflags, &xva);
-	if (err)
+	if (err) {
+		spl_inode_unlock(ip);
 		return (err);
+	}
 
 	crhold(cr);
 	cookie = spl_fstrans_mark();
 	err = -zfs_setattr(ITOZ(ip), (vattr_t *)&xva, 0, cr);
 	spl_fstrans_unmark(cookie);
 	crfree(cr);
+	spl_inode_unlock(ip);
 
 	return (err);
 }
