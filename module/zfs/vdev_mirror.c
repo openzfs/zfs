@@ -679,8 +679,12 @@ vdev_mirror_io_start_impl(zio_t *zio, mirror_map_t *mm)
 		if (mm->mm_retry_compare)
 			MIRROR_BUMP(vdev_mirror_stat_retry_compare);
 
-		if (((zio->io_flags & ZIO_FLAG_SCRUB) && !mm->mm_resilvering) ||
-		    mm->mm_retry_compare) {
+		boolean_t scrub = (zio->io_flags & ZIO_FLAG_SCRUB) &&
+		    !mm->mm_resilvering;
+		if (scrub || mm->mm_retry_compare) {
+			ASSERT(!scrub || zio->io_vd == NULL ||
+			    !(zio->io_flags & ZIO_FLAG_SCAN_THREAD) ||
+			    !zio->io_vd->vdev_top->vdev_rebuilding);
 			/*
 			 * For scrubbing reads we need to issue reads to all
 			 * children.  One child can reuse parent buffer, but
