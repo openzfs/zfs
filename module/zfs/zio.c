@@ -5013,6 +5013,66 @@ zio_dva_unallocate(zio_t *zio, zio_gang_node_t *gn, blkptr_t *bp)
 }
 
 /*
+ * Free the blocks of a failed write in the txg it was allocated, rather
+ * than making the space available immediately (zio_dva_unallocate()).
+ * zio_done() calls this for a failed write that won't be re-executed, such
+ * as a dmu_sync() write.
+ *
+ * The intent log may already point to these blocks: the ZIL writes a log
+ * block once the dmu_sync() writes of its WR_INDIRECT records are ready,
+ * potentially before they are done (persisted).  If we allowed another write
+ * in the same txg to use the space, there could be two logs with block
+ * pointers with the same DVA and birth txg.  After a crash, claim and replay
+ * could mistake one block for the other.
+ */
+static void
+zio_dva_free_failed(zio_t *zio, zio_gang_node_t *gn, blkptr_t *bp)
+{
+	spa_t *spa = zio->io_spa;
+
+	ASSERT(BP_GET_BIRTH(bp) == zio->io_txg || BP_IS_HOLE(bp));
+	ASSERT0P(zio->io_bp_override);
+	ASSERT(!BP_GET_DEDUP(bp));
+	ASSERT3U(zio->io_txg, >=, spa_syncing_txg(spa));
+	ASSERT3U(zio->io_txg, <, spa_syncing_txg(spa) + TXG_SIZE);
+
+	if (BP_IS_HOLE(bp)) {
+		ASSERT3P(gn, ==, NULL);
+		return;
+	}
+
+	blkptr_t fbp = *bp;
+	if (BP_IS_GANG(bp)) {
+		ASSERT3P(gn, !=, NULL);
+
+		/*
+		 * The write of the gang header may have failed, so we can't
+		 * read the header to find the gang members to free.  Instead,
+		 * free the header as a normal block, and then free the members
+		 * that the gang tree (gn) names.  A gang DVA's asize covers the
+		 * whole tree, so set it to the size of the header alone.
+		 */
+		spa_config_enter(spa, SCL_FREE, FTAG, RW_READER);
+		for (int d = 0; d < BP_GET_NDVAS(&fbp); d++) {
+			dva_t *dva = &fbp.blk_dva[d];
+
+			vdev_t *vd = vdev_lookup_top(spa, DVA_GET_VDEV(dva));
+			DVA_SET_ASIZE(dva, vdev_gang_header_asize(vd));
+			DVA_SET_GANG(dva, 0);
+		}
+		spa_config_exit(spa, SCL_FREE, FTAG);
+
+		for (int g = 0; g < gbh_nblkptrs(gn->gn_gangblocksize); g++) {
+			zio_dva_free_failed(zio, gn->gn_child[g],
+			    gbh_bp(gn->gn_gbh, g));
+		}
+	} else {
+		ASSERT3P(gn, ==, NULL);
+	}
+	bplist_append(&spa->spa_free_bplist[zio->io_txg & TXG_MASK], &fbp);
+}
+
+/*
  * Try to allocate an intent log block.  Return 0 on success, errno on failure.
  */
 int
@@ -6320,8 +6380,13 @@ zio_done(zio_t *zio)
 	if ((zio->io_error ||
 	    (zio->io_post & (ZIO_POST_REEXECUTE|ZIO_POST_SUSPEND))) &&
 	    IO_IS_ALLOCATING(zio) && zio->io_gang_leader == zio &&
-	    !(zio->io_flags & (ZIO_FLAG_IO_REWRITE | ZIO_FLAG_NOPWRITE)))
-		zio_dva_unallocate(zio, zio->io_gang_tree, zio->io_bp);
+	    !(zio->io_flags & (ZIO_FLAG_IO_REWRITE | ZIO_FLAG_NOPWRITE))) {
+		if ((zio->io_post & (ZIO_POST_REEXECUTE|ZIO_POST_SUSPEND)) ||
+		    (zio->io_flags & ZIO_FLAG_DDT_CHILD))
+			zio_dva_unallocate(zio, zio->io_gang_tree, zio->io_bp);
+		else
+			zio_dva_free_failed(zio, zio->io_gang_tree, zio->io_bp);
+	}
 
 	zio_gang_tree_free(&zio->io_gang_tree);
 

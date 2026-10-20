@@ -109,8 +109,8 @@ dmu_write_direct_done(zio_t *zio)
 
 		/*
 		 * In the event of an I/O error this block has been freed in
-		 * zio_done() through zio_dva_unallocate(). Calling
-		 * dmu_sync_done() above set dr_override_state to
+		 * zio_done(), in this txg, through zio_dva_free_failed().
+		 * Calling dmu_sync_done() above set dr_override_state to
 		 * DR_NOT_OVERRIDDEN. In this case when dbuf_undirty() calls
 		 * dbuf_unoverride(), it will skip doing zio_free() to free
 		 * this block as that was already taken care of.
