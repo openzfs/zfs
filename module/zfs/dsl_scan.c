@@ -768,11 +768,29 @@ dsl_scan_restarting(dsl_scan_t *scn, dmu_tx_t *tx)
 	    scn->scn_restart_txg <= tx->tx_txg);
 }
 
+static boolean_t
+dsl_scan_resilver_async(spa_t *spa)
+{
+	boolean_t pending;
+
+	mutex_enter(&spa->spa_async_lock);
+	pending = (spa->spa_async_tasks & SPA_ASYNC_RESILVER) != 0 ||
+	    spa->spa_async_resilver;
+	mutex_exit(&spa->spa_async_lock);
+
+	return (pending);
+}
+
+/*
+ * Check the async request and in-progress flag under spa_async_lock
+ * before scn_restart_txg: spa_async_thread() sets scn_restart_txg
+ * before clearing spa_async_resilver under that lock.
+ */
 boolean_t
 dsl_scan_resilver_scheduled(dsl_pool_t *dp)
 {
-	return ((dp->dp_scan && dp->dp_scan->scn_restart_txg != 0) ||
-	    (spa_async_tasks(dp->dp_spa) & SPA_ASYNC_RESILVER));
+	return (dsl_scan_resilver_async(dp->dp_spa) ||
+	    (dp->dp_scan != NULL && dp->dp_scan->scn_restart_txg != 0));
 }
 
 boolean_t
@@ -998,7 +1016,9 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 	 * Keep a restart scheduled for a later txg, e.g. the resilver that
 	 * spa_vdev_attach() scheduled in this txg.
 	 */
-	if (scn->scn_restart_txg <= tx->tx_txg)
+	boolean_t cleared_restart = (scn->scn_restart_txg != 0 &&
+	    scn->scn_restart_txg <= tx->tx_txg);
+	if (cleared_restart)
 		scn->scn_restart_txg = 0;
 	scn->scn_done_txg = 0;
 	scn->scn_last_checkpoint = 0;
@@ -1094,6 +1114,9 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 	    "func=%u mintxg=%llu maxtxg=%llu",
 	    setup_sync_arg->func, (u_longlong_t)scn->scn_phys.scn_min_txg,
 	    (u_longlong_t)scn->scn_phys.scn_max_txg);
+
+	if (cleared_restart && scn->scn_phys.scn_func != POOL_SCAN_RESILVER)
+		spa_notify_waiters(spa);
 }
 
 /*
