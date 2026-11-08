@@ -63,7 +63,7 @@ space_avail=`get_prop available $TESTPOOL`
 
 log_must zfs set reservation=$resv_size_set $TESTPOOL/$TESTFS
 
-((write_count = (RESV_FREE_SPACE + RESV_TOLERANCE) / BLOCK_SIZE))
+write_count=$(enospc_write_count $RESV_FREE_SPACE)
 
 file_write -o create -f $TESTDIR2/$TESTFILE1 -b $BLOCK_SIZE -c $write_count \
     -d 0

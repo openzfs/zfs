@@ -69,6 +69,23 @@ function within_limits
 }
 
 #
+# Return how many $BLOCK_SIZE writes it takes to get ENOSPC in a dataset
+# with the given available space.  The root dataset admits unsynced
+# writes until 24 times their size exceeds the free space plus 1/32 of
+# the pool (dsl_dir_tempreserve_impl()), and returns ENOSPC only after a
+# sync, so on a large pool writing just the available space can succeed.
+# avail plus 1/32 of the pool is a deliberately loose bound; the writes
+# stop at the first ENOSPC, so it only limits a failing test.
+#
+function enospc_write_count # avail
+{
+	typeset avail=$1
+	typeset size=$(get_pool_prop size $TESTPOOL)
+
+	echo $(((avail + size / 32 + RESV_TOLERANCE) / BLOCK_SIZE))
+}
+
+#
 # Function to create and mount multiple filesystems. The filesystem
 # will be named according to the name specified with a suffix value
 # taken from the loop counter.
