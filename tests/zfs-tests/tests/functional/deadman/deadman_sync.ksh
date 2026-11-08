@@ -22,7 +22,8 @@
 # STRATEGY:
 #	1. Reduce the zfs_deadman_synctime_ms to 5s.
 #	2. Reduce the zfs_deadman_checktime_ms to 1s.
-#	3. Inject a 10s zio delay to force long IOs.
+#	3. Inject a 10s zio delay to force long IOs, and queue the vdev's
+#	   IOs, where the deadman looks for them.
 #	4. Write enough data to force a long txg sync time due to the delay.
 #	5. Keep the delay in place, so the txg stays hung, until at least 3
 #	   "deadman" events for the pool have been posted.
@@ -58,6 +59,11 @@ log_must set_tunable64 DEADMAN_FAILMODE "wait"
 # Create a new pool in order to use the updated deadman settings.
 default_setup_noexit $DISK1
 log_must zpool events -c
+
+# The spa deadman only checks I/O in the vdev queue, which I/O to a
+# non-rotational disk bypasses by default, so it can't see a hung sync
+# there.  Queue the I/O so the test checks the deadman on any disk.
+log_must zpool set scheduler=on $TESTPOOL $DISK1
 
 # Force each IO to take 10s but allow them to run concurrently.
 log_must zinject -d $DISK1 -D10000:10 $TESTPOOL
