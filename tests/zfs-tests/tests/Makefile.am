@@ -1560,6 +1560,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_set/zpool_set_features.ksh \
 	functional/cli_root/zpool_set/zpool_set_feature_disable.ksh \
 	functional/cli_root/zpool_set/zpool_set_feature_disable_props.ksh \
+	functional/cli_root/zpool_set/zpool_set_feature_disable_recv.ksh \
 	functional/cli_root/zpool_set/zpool_set_clear_userprop.ksh \
 	functional/cli_root/zpool_split/cleanup.ksh \
 	functional/cli_root/zpool_split/setup.ksh \
