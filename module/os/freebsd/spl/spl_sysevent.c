@@ -177,24 +177,16 @@ log_sysevent(nvlist_t *event)
 			break;
 		}
 		case DATA_TYPE_STRING_ARRAY:
-		{
-			const char **strarr;
-			uint_t ii, nelem;
-
-			(void) nvpair_value_string_array(elem, &strarr, &nelem);
-
-			for (ii = 0; ii < nelem; ii++) {
-				if (strarr[ii] == NULL)  {
-					sbuf_printf(sb, " <NULL>");
-					continue;
-				}
-
-				sbuf_printf(sb, " %s", strarr[ii]);
-				if (strcmp(FM_CLASS, strarr[ii]) == 0)
-					type = strarr[ii];
-			}
-			break;
-		}
+			/*
+			 * XXX the devctl interface can't accurately report
+			 * values of this type.  There's no character that can
+			 * be used as a delimiter between array elements that
+			 * can't also be used within a single element.  There
+			 * also isn't any known software that cares about any
+			 * values that ZFS currently reports as
+			 * DATA_TYPE_STRING_ARRAY.  So we simply ignore this
+			 * element type.
+			 */
 		case DATA_TYPE_NVLIST:
 			/* XXX - requires recursing in log_sysevent */
 			break;
