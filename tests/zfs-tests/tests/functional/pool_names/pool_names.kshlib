@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 Tigerblue77
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+#
+# Create a pool named <name> on the file <vdev> and export it, as a release
+# that did not reserve <name> yet would have.  The pool is created under a
+# placeholder of the same length, then the name is replaced in the four
+# labels, which keeps the layout of the label nvlists, and zhack repairs
+# the label checksums.
+#
+function create_exported_pool_named # name vdev
+{
+	typeset name=$1
+	typeset vdev=$2
+	typeset tmp=x${name#?}
+	typeset i
+
+	log_must truncate -s $MINVDEVSIZE $vdev
+	log_must zpool create -m none $tmp $vdev
+	log_must zpool export $tmp
+
+	# only in the labels: the MOS has the name too, under checksums
+	typeset -i size=$((256 * 1024)) last=$((MINVDEVSIZE / (256 * 1024) - 1))
+	for i in 0 1 $((last - 1)) $last; do
+		log_must eval "dd if=$vdev bs=$size skip=$i count=1 |" \
+		    "LC_ALL=C sed 's/$tmp/$name/' |" \
+		    "dd of=$vdev bs=$size seek=$i conv=notrunc"
+	done
+	log_must zhack label repair -c $vdev
+}
