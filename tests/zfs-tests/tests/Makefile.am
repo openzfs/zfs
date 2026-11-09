@@ -513,6 +513,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/anyraid/anyraid_create_child_fails.ksh \
 	functional/anyraid/anyraid_faildisk_write_replace_resilver.ksh \
 	functional/anyraid/anyraid_import_ashift.ksh \
+	functional/anyraid/anyraid_missing_write_import.ksh \
 	functional/anyraid/anyraid_offline_write_enospc.ksh \
 	functional/anyraid/anyraid_offline_write_online_resilver.ksh \
 	functional/anyraid/anyraid_tile_capacity_max.ksh \
