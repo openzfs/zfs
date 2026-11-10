@@ -59,6 +59,16 @@ void gcm_impl_init(void);
  */
 const struct gcm_impl_ops *gcm_impl_get_ops(void);
 
+/*
+ * Checks an implementation against known answers; true if it passes
+ */
+boolean_t gcm_impl_selftest(const gcm_impl_ops_t *ops);
+
+/*
+ * Runs a test with each avx implementation, and disables those that fail
+ */
+void gcm_impl_selftest_avx(boolean_t (*test)(void));
+
 #ifdef	__cplusplus
 }
 #endif
