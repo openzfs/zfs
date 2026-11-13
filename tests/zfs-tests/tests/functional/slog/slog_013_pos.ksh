@@ -40,11 +40,11 @@ function cleanup_testenv
 	cleanup
 	if [[ -n $lofidev ]]; then
 		if is_linux; then
-			losetup -d $lofidev
+			log_must losetup -d /dev/$lofidev
 		elif is_freebsd; then
-			mdconfig -du ${lofidev#md}
+			log_must mdconfig -du ${lofidev#md}
 		else
-			lofiadm -d $lofidev
+			log_must lofiadm -d $lofidev
 		fi
 	fi
 }
@@ -69,9 +69,9 @@ log_must verify_slog_device $TESTPOOL $ldev 'ONLINE'
 
 # Add loop back device
 if is_linux; then
-	lofidev=$(losetup -f)
-	log_must losetup $lofidev ${LDEV2%% *}
-	lofidev=${lofidev##*/}
+	lodev=$(losetup -f)
+	log_must losetup $lodev ${LDEV2%% *}
+	lofidev=${lodev##*/}
 elif is_freebsd; then
 	lofidev=$(mdconfig -a ${LDEV2%% *})
 else
