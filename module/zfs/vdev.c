@@ -3406,13 +3406,19 @@ vdev_dtl_should_excise(vdev_t *vd, boolean_t rebuild_done)
 		 * was resilvering for the whole scan.  A device attached
 		 * later was not, and is not eligible for excision.  The scan
 		 * covers txgs before scn_max_txg; the rest of the DTL stays
-		 * for a later scan.  A scan resumed from disk may come from
-		 * an older release that did not cap scn_max_txg, so it keeps
-		 * the older rule: the whole DTL must be below scn_max_txg.
+		 * for a later scan.
+		 *
+		 * Any scan covered a DTL that ends by scn_max_txg, though,
+		 * and that is the only rule for a scan resumed from disk,
+		 * which may come from an older release that did not cap
+		 * scn_max_txg.  It also covers a device attached after
+		 * scn_max_txg: after a resilver whose repair writes to it
+		 * failed, its DTL is just those blocks' birth txgs, all
+		 * before the attach, and the next resilver ends there.
 		 */
-		if (scn->scn_max_txg_capped ?
-		    vd->vdev_resilver_txg <= scnp->scn_max_txg :
-		    vdev_dtl_max(vd) <= scnp->scn_max_txg) {
+		if (vdev_dtl_max(vd) <= scnp->scn_max_txg ||
+		    (scn->scn_max_txg_capped &&
+		    vd->vdev_resilver_txg <= scnp->scn_max_txg)) {
 			ASSERT3U(scnp->scn_min_txg, <=, vdev_dtl_min(vd));
 			return (B_TRUE);
 		}
