@@ -117,16 +117,17 @@ function read_gang_header
 	zdb -R $pool "${dva%:*}:$size:g" 2>&1 | grep -v "Found vdev:"
 }
 
-function preamble
-{
-	save_tunable METASLAB_FORCE_GANGING
-	save_tunable METASLAB_FORCE_GANGING_PCT
-}
+# The values setup.ksh sets for the group, and each test's cleanup sets back.
+FORCE_GANGING=16777217
+FORCE_GANGING_PCT=0
 
 function cleanup
 {
 	destroy_pool $TESTPOOL
 	rm -f $FILE_VDEVS
-	restore_tunable METASLAB_FORCE_GANGING
-	restore_tunable METASLAB_FORCE_GANGING_PCT
+	# Set these back to the group's values, not to the ones the system had
+	# before the group: setup.ksh saved those, and cleanup.ksh restores them
+	# after the group's last test.
+	log_must set_tunable64 METASLAB_FORCE_GANGING $FORCE_GANGING
+	log_must set_tunable32 METASLAB_FORCE_GANGING_PCT $FORCE_GANGING_PCT
 }

@@ -35,7 +35,6 @@ function cleanup2
 	cleanup
 }
 
-preamble
 log_onexit cleanup2
 
 log_must truncate -s $MINVDEVSIZE $FILE_VDEVS
