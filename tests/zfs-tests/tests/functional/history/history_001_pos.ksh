@@ -37,6 +37,7 @@ verify_runnable "global"
 
 function cleanup
 {
+	rm -f $OLD_HISTORY $TMP_HISTORY $NEW_HISTORY
 	destroy_pool $MPOOL
 	destroy_pool $upgrade_pool
 

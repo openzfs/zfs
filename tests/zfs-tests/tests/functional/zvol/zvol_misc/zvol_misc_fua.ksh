@@ -48,8 +48,10 @@ typeset DISK1=${DISKS%% *}
 typeset logdisk=$(echo $DISKS | awk '{print $2}')
 function cleanup
 {
-	log_must zpool remove $TESTPOOL $logdisk
-	rm "$datafile1" "$datafile2" "$datafile2"
+	restore_tunable VOL_USE_BLK_MQ
+	rm -f "$datafile1" "$datafile2"
+	vdevs_in_pool $TESTPOOL $logdisk &&
+	    log_must zpool remove $TESTPOOL $logdisk
 }
 
 # Prints the total number of sync writes for a vdev
@@ -100,6 +102,7 @@ function do_test {
 log_assert "Verify that a ZFS volume can do Force Unit Access (FUA)"
 log_onexit cleanup
 
+log_must save_tunable VOL_USE_BLK_MQ
 log_must zfs set compression=off $TESTPOOL/$TESTVOL
 log_must zpool add $TESTPOOL log $logdisk
 
