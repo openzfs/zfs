@@ -46,6 +46,10 @@ tags = ['functional', 'pam']
 tests = ['renameat2_noreplace', 'renameat2_exchange']
 tags = ['functional', 'renameat2']
 
+[tests/functional/slog:FreeBSD]
+tests = ['slog_replay_fs_removed_object']
+tags = ['functional', 'slog']
+
 [tests/functional/direct:FreeBSD]
 tests = ['dio_write_stable_pages']
 tags = ['functional', 'direct']
