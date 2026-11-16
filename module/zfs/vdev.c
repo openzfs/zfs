@@ -3482,16 +3482,14 @@ vdev_dtl_reassess_impl(vdev_t *vd, uint64_t txg, uint64_t scrub_txg,
 		 * If we've completed a scrub/resilver or a rebuild cleanly
 		 * then determine if this vdev should remove any DTLs. We
 		 * only want to excise regions on vdevs that were available
-		 * during the entire duration of this scan.
+		 * during the entire duration of this scan.  A rebuild that
+		 * completed with errors excises nothing.
 		 */
-		if (rebuild_done &&
-		    vr != NULL && vr->vr_rebuild_phys.vrp_errors == 0) {
+		if (rebuild_done) {
+			check_excise = (vr->vr_rebuild_phys.vrp_errors == 0);
+		} else if (spa->spa_scrub_started ||
+		    (scn != NULL && scn->scn_phys.scn_errors == 0)) {
 			check_excise = B_TRUE;
-		} else {
-			if (spa->spa_scrub_started ||
-			    (scn != NULL && scn->scn_phys.scn_errors == 0)) {
-				check_excise = B_TRUE;
-			}
 		}
 
 		if (scrub_txg && check_excise &&
