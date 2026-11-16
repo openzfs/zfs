@@ -3904,8 +3904,11 @@ dsl_scan_active(dsl_scan_t *scn)
 		return (B_FALSE);
 	if (spa_shutting_down(spa))
 		return (B_FALSE);
-	if ((dsl_scan_is_running(scn) && !dsl_scan_is_paused_scrub(scn)) ||
-	    (scn->scn_async_destroying && !scn->scn_async_stalled))
+	if (dsl_scan_is_running(scn) && !dsl_scan_is_paused_scrub(scn))
+		return (B_TRUE);
+	if (spa_suspend_async_destroy(spa))
+		return (B_FALSE);
+	if (scn->scn_async_destroying && !scn->scn_async_stalled)
 		return (B_TRUE);
 
 	if (spa_version(scn->scn_dp->dp_spa) >= SPA_VERSION_DEADLISTS) {
@@ -4621,6 +4624,17 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 	 */
 	if (spa->spa_syncing_txg < spa->spa_first_txg + zfs_import_defer_txgs)
 		return;
+
+	/*
+	 * Livelist deletion sleeps with no timer while async destroy is
+	 * suspended, and dsl_scan_active() ignores it in that state so the
+	 * sync thread can idle.  Wake it here, before the inactive return,
+	 * so the next sync resumes deletion once there is space.
+	 */
+	if (spa_livelist_delete_check(spa) &&
+	    !spa_suspend_async_destroy(spa) &&
+	    spa->spa_livelist_delete_zthr != NULL)
+		zthr_wakeup(spa->spa_livelist_delete_zthr);
 
 	/*
 	 * If the scan is inactive due to a stalled async destroy, try again.
