@@ -3969,6 +3969,14 @@ dsl_process_async_destroys(dsl_pool_t *dp, dmu_tx_t *tx)
 	if (spa_suspend_async_destroy(spa))
 		return (0);
 
+	/*
+	 * The livelist deletion thread sleeps while async destroy is
+	 * suspended, and it has no timer.  Wake it here so deletion
+	 * resumes on the next txg once there is space to continue.
+	 */
+	if (spa_livelist_delete_check(spa))
+		zthr_wakeup(spa->spa_livelist_delete_zthr);
+
 	if (zfs_free_bpobj_enabled &&
 	    spa_version(spa) >= SPA_VERSION_DEADLISTS) {
 		scn->scn_is_bptree = B_FALSE;

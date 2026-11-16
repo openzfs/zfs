@@ -3301,7 +3301,8 @@ spa_livelist_delete_cb_check(void *arg, zthr_t *z)
 {
 	(void) z;
 	spa_t *spa = arg;
-	return (spa_livelist_delete_check(spa));
+	return (!spa_suspend_async_destroy(spa) &&
+	    spa_livelist_delete_check(spa));
 }
 
 static int
@@ -3429,7 +3430,7 @@ spa_livelist_delete_cb(void *arg, zthr_t *z)
 			    (u_longlong_t)ll_obj, (longlong_t)count - 1);
 			VERIFY0(dsl_sync_task(spa_name(spa), NULL,
 			    sublist_delete_sync, &sync_arg, 0,
-			    ZFS_SPACE_CHECK_DESTROY));
+			    ZFS_SPACE_CHECK_NONE));
 		} else {
 			VERIFY3U(err, ==, EINTR);
 		}
@@ -3446,7 +3447,7 @@ spa_livelist_delete_cb(void *arg, zthr_t *z)
 		zfs_dbgmsg("deletion of livelist %llu completed",
 		    (u_longlong_t)ll_obj);
 		VERIFY0(dsl_sync_task(spa_name(spa), NULL, livelist_delete_sync,
-		    &sync_arg, 0, ZFS_SPACE_CHECK_DESTROY));
+		    &sync_arg, 0, ZFS_SPACE_CHECK_NONE));
 	}
 }
 
