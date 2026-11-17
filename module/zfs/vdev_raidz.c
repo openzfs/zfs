@@ -4665,6 +4665,7 @@ raidz_reflow_impl(vdev_t *vd, vdev_raidz_expand_t *vre, zfs_range_tree_t *rt,
 	rra->rra_writes = writes;
 
 	raidz_reflow_record_progress(vre, offset + size, tx);
+	(void) ZINJECT_POINT(spa, "raidz_reflow_impl:locked", NULL);
 
 	/*
 	 * SCL_STATE will be released when the read and write are done,
