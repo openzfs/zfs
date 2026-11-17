@@ -4925,6 +4925,7 @@ io_error_exit:
 	    (long long)logical_size);
 
 	raidz_expand_pause(RAIDZ_EXPAND_PAUSE_PRE_SCRATCH_3);
+	(void) ZINJECT_POINT(spa, "raidz_reflow_scratch_sync:written", NULL);
 
 	/*
 	 * Update uberblock to indicate that scratch space is valid.  This is
@@ -4987,6 +4988,7 @@ overwrite:
 	kmem_free(abds, raidvd->vdev_children * sizeof (abd_t *));
 
 	raidz_expand_pause(RAIDZ_EXPAND_PAUSE_SCRATCH_REFLOWED);
+	(void) ZINJECT_POINT(spa, "raidz_reflow_scratch_sync:reflowed", NULL);
 
 	/*
 	 * Update uberblock to indicate that the initial part has been
