@@ -1163,8 +1163,8 @@ post =
 tags = ['functional', 'test_runner']
 
 [tests/functional/trim]
-tests = ['autotrim_integrity', 'autotrim_config', 'autotrim_trim_integrity',
-    'trim_integrity', 'trim_config', 'trim_l2arc']
+tests = ['autotrim_integrity', 'autotrim_config', 'autotrim_off_exit',
+    'autotrim_trim_integrity', 'trim_integrity', 'trim_config', 'trim_l2arc']
 tags = ['functional', 'trim']
 
 [tests/functional/truncate]
