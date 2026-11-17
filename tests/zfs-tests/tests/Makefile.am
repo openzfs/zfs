@@ -2300,6 +2300,7 @@ ZTS_SCRIPT_FILES = \
 	functional/removal/removal_cancel.ksh \
 	functional/removal/removal_check_space.ksh \
 	functional/removal/removal_condense_export.ksh \
+	functional/removal/removal_dry_run.ksh \
 	functional/removal/removal_gaps_unallocated.ksh \
 	functional/removal/removal_indirect_class.ksh \
 	functional/removal/removal_indirect_mapping_size.ksh \
