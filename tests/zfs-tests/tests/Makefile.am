@@ -2855,9 +2855,11 @@ ZTS_SCRIPT_FILES = \
 	functional/zvol/zvol_misc/zvol_misc_006_pos.ksh \
 	functional/zvol/zvol_misc/zvol_misc_fua.ksh \
 	functional/zvol/zvol_misc/zvol_misc_hierarchy.ksh \
+	functional/zvol/zvol_misc/zvol_misc_nowait.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_inuse.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_open.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_write.ksh \
+	functional/zvol/zvol_misc/zvol_misc_rollback_io.ksh \
 	functional/zvol/zvol_misc/zvol_misc_snapdev.ksh \
 	functional/zvol/zvol_misc/zvol_misc_snapdev_held.ksh \
 	functional/zvol/zvol_misc/zvol_misc_trim.ksh \

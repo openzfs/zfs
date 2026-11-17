@@ -130,3 +130,55 @@ function verify_partition # device
 		is_disk_device "${devname}s0"
 	fi
 }
+
+#
+# The fio engine that nowait_io uses: io_uring where the kernel allows it,
+# pvsync2 otherwise.  Prints nothing if fio has no nowait option, which
+# fio 3.20 added.
+#
+function nowait_ioengine
+{
+	if grep -q "CONFIG_IO_URING=y" /boot/config-$(uname -r) 2>/dev/null &&
+	    [[ "$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null)" != 2 ]] &&
+	    fio --name=nowait --ioengine=io_uring --nowait=1 --parse-only \
+	    >/dev/null 2>&1; then
+		echo io_uring
+	elif fio --name=nowait --ioengine=pvsync2 --nowait=1 --parse-only \
+	    >/dev/null 2>&1; then
+		echo pvsync2
+	fi
+}
+
+#
+# Issue 4 KiB O_DIRECT I/Os with RWF_NOWAIT to a zvol, one fio run each, and
+# print one line per I/O: the I/O and its result ("ok" or "failed").  An I/O is
+# w<offset> for a write of a pattern that depends on the offset, and
+# r<offset> for a read that checks it.
+#
+function nowait_io # ioengine volume io...
+{
+	typeset engine=$1
+	typeset dev=$ZVOL_DEVDIR/$2
+	typeset io off rw out res
+	shift 2
+
+	block_device_wait "$dev"
+	for io in "$@"; do
+		off=${io#?}
+		if [[ $io == w* ]]; then
+			rw="--rw=write --do_verify=0"
+		else
+			rw="--rw=write --verify_only=1"
+		fi
+		if out=$(fio --name=nowait --filename="$dev" \
+		    --ioengine=$engine --nowait=1 --direct=1 --bs=4k --size=4k \
+		    --offset=$off $rw --verify=pattern --verify_pattern=$(printf \
+		    "0x%02x" $((off / 4096 % 255 + 1))) 2>&1); then
+			res=ok
+		else
+			res=failed
+			echo "$out" >&2
+		fi
+		echo "$io $res"
+	done
+}

@@ -38,7 +38,7 @@
 #include <linux/workqueue.h>
 #include <linux/blk-mq.h>
 
-static void zvol_request_impl(zvol_state_t *zv, struct bio *bio,
+static boolean_t zvol_request_impl(zvol_state_t *zv, struct bio *bio,
     struct request *rq, boolean_t force_sync);
 
 static unsigned int zvol_major = ZVOL_MAJOR;
@@ -119,7 +119,9 @@ static blk_status_t zvol_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
 		return (BLK_STS_IOERR);
 	}
 
-	zvol_request_impl(zv, NULL, rq, 0);
+	/* zvol_request_enter() was busy: blk-mq dispatches it again later. */
+	if (!zvol_request_impl(zv, NULL, rq, 0))
+		return (BLK_STS_RESOURCE);
 
 	/* Acknowledge to the kernel that we got this request */
 	return (BLK_STS_OK);
@@ -141,11 +143,12 @@ static int zvol_blk_mq_alloc_tag_set(zvol_state_t *zv)
 	zso->tag_set.nr_hw_queues = zvol_blk_mq_actual_threads;
 	zso->tag_set.queue_depth = zvol_actual_blk_mq_queue_depth;
 	zso->tag_set.numa_node = NUMA_NO_NODE;
-	zso->tag_set.cmd_size = 0;
+	/* Each request carries the task that queues it, see zvol_rq_task(). */
+	zso->tag_set.cmd_size = sizeof (zv_request_task_t);
 
 	/*
-	 * We need BLK_MQ_F_BLOCKING here since we do blocking calls in
-	 * zvol_request_impl()
+	 * We need BLK_MQ_F_BLOCKING here since zvol_request_impl() processes
+	 * requests in place with zvol_request_sync=1 or volthreading=off.
 	 */
 	zso->tag_set.flags = BLK_MQ_F_BLOCKING;
 
@@ -283,12 +286,45 @@ zvol_write(zv_request_t *zvr)
 	zvol_end_io(bio, rq, error);
 }
 
+/*
+ * Return the task to queue a request with.  A blk-mq request carries one in
+ * its driver data (tag_set.cmd_size), so queuing it allocates nothing; a BIO
+ * gets a newly allocated one.
+ */
+static zv_request_task_t *
+zvol_rq_task(zv_request_t *zvr)
+{
+	zv_request_task_t *task;
+
+	if (zvr->rq == NULL)
+		return (zv_request_task_create(*zvr));
+
+	task = blk_mq_rq_to_pdu(zvr->rq);
+	taskq_init_ent(&task->ent);
+	task->zvr = *zvr;
+	return (task);
+}
+
+/*
+ * Take the request out of its task, and free the task of a BIO. A blk-mq
+ * request, and its driver data, may be reused as soon as it completes, so
+ * the task is not touched after this.
+ */
+static zv_request_t
+zvol_rq_task_take(zv_request_task_t *task)
+{
+	zv_request_t zvr = task->zvr;
+
+	if (zvr.rq == NULL)
+		zv_request_task_free(task);
+	return (zvr);
+}
+
 static void
 zvol_write_task(void *arg)
 {
-	zv_request_task_t *task = arg;
-	zvol_write(&task->zvr);
-	zv_request_task_free(task);
+	zv_request_t zvr = zvol_rq_task_take(arg);
+	zvol_write(&zvr);
 }
 
 static void
@@ -382,9 +418,8 @@ unlock:
 static void
 zvol_discard_task(void *arg)
 {
-	zv_request_task_t *task = arg;
-	zvol_discard(&task->zvr);
-	zv_request_task_free(task);
+	zv_request_t zvr = zvol_rq_task_take(arg);
+	zvol_discard(&zvr);
 }
 
 static void
@@ -460,9 +495,8 @@ zvol_read(zv_request_t *zvr)
 static void
 zvol_read_task(void *arg)
 {
-	zv_request_task_t *task = arg;
-	zvol_read(&task->zvr);
-	zv_request_task_free(task);
+	zv_request_t zvr = zvol_rq_task_take(arg);
+	zvol_read(&zvr);
 }
 
 /*
@@ -486,6 +520,50 @@ zvol_read_task(void *arg)
 #define	ZVOL_OP(bio, rq) (bio != NULL ? bio_op(bio) : req_op(rq))
 
 /*
+ * Take zv_suspend_lock as reader, which prevents the zvol from being
+ * suspended until the request completes and releases it, and open the ZIL on
+ * the first write.  With 'nowait', return B_FALSE instead of sleeping on a
+ * lock.
+ */
+static boolean_t
+zvol_request_enter(zvol_state_t *zv, int rw, boolean_t nowait)
+{
+	if (!nowait)
+		rw_enter(&zv->zv_suspend_lock, RW_READER);
+	else if (!rw_tryenter(&zv->zv_suspend_lock, RW_READER))
+		return (B_FALSE);
+
+	/*
+	 * Open a ZIL if this is the first time we have written to this
+	 * zvol.  zv_state_lock serializes the writers that get here, and is
+	 * not needed again once zv_zilog is set.  Taking zv_suspend_lock as
+	 * writer instead would wait for every request in progress.
+	 */
+	if (rw == WRITE && zv->zv_zilog == NULL &&
+	    !(zv->zv_flags & ZVOL_RESUME_FAILED)) {
+		if (!nowait) {
+			mutex_enter(&zv->zv_state_lock);
+		} else if (!mutex_tryenter(&zv->zv_state_lock)) {
+			rw_exit(&zv->zv_suspend_lock);
+			return (B_FALSE);
+		}
+		if (zv->zv_zilog == NULL) {
+			zilog_t *zilog = zil_open(zv->zv_objset,
+			    zvol_get_data, &zv->zv_kstat.dk_zil_sums);
+			zv->zv_flags |= ZVOL_WRITTEN_TO;
+			/* replay / destroy done in zvol_create_minor */
+			VERIFY0((zilog->zl_header->zh_flags &
+			    ZIL_REPLAY_NEEDED));
+			/* zv_zilog is checked above without zv_state_lock. */
+			membar_producer();
+			zv->zv_zilog = zilog;
+		}
+		mutex_exit(&zv->zv_state_lock);
+	}
+	return (B_TRUE);
+}
+
+/*
  * Process a BIO or request
  *
  * Either 'bio' or 'rq' should be set depending on if we are processing a
@@ -493,14 +571,18 @@ zvol_read_task(void *arg)
  *
  * force_sync:	Set to 0 to defer processing to a background taskq
  *			Set to 1 to process data synchronously
+ *
+ * Returns B_FALSE, without having touched the request, if a blk-mq request
+ * would have to wait for a lock.
  */
-static void
+static boolean_t
 zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
     boolean_t force_sync)
 {
 	fstrans_cookie_t cookie = spl_fstrans_mark();
 	uint64_t offset = io_offset(bio, rq);
 	uint64_t size = io_size(bio, rq);
+	boolean_t entered = B_TRUE;
 	int rw;
 
 	if (unlikely(!ZVOL_OP_IS_SUPPORTED(ZVOL_OP(bio, rq)))) {
@@ -548,6 +630,13 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 	if (force_sync && rq != NULL && io_is_nowait(bio, rq))
 		force_sync = 0;
 
+	/*
+	 * queue_rq() may run in a non-blocking submitter's task, also for the
+	 * requests of other tasks that it dispatches, so it must not sleep on
+	 * a lock, for as long as a receive or rollback suspends the zvol.
+	 */
+	boolean_t nowait = (rq != NULL);
+
 	zv_request_t zvr = {
 		.zv = zv,
 		.bio = bio,
@@ -586,34 +675,9 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 			goto out;
 		}
 
-		/*
-		 * Prevents the zvol from being suspended, or the ZIL being
-		 * concurrently opened.  Will be released after the i/o
-		 * completes.
-		 */
-		rw_enter(&zv->zv_suspend_lock, RW_READER);
-
-		/*
-		 * Open a ZIL if this is the first time we have written to this
-		 * zvol. We protect zv->zv_zilog with zv_suspend_lock rather
-		 * than zv_state_lock so that we don't need to acquire an
-		 * additional lock in this path.
-		 */
-		if (zv->zv_zilog == NULL &&
-		    !(zv->zv_flags & ZVOL_RESUME_FAILED)) {
-			rw_exit(&zv->zv_suspend_lock);
-			rw_enter(&zv->zv_suspend_lock, RW_WRITER);
-			if (zv->zv_zilog == NULL &&
-			    !(zv->zv_flags & ZVOL_RESUME_FAILED)) {
-				zv->zv_zilog = zil_open(zv->zv_objset,
-				    zvol_get_data, &zv->zv_kstat.dk_zil_sums);
-				zv->zv_flags |= ZVOL_WRITTEN_TO;
-				/* replay / destroy done in zvol_create_minor */
-				VERIFY0((zv->zv_zilog->zl_header->zh_flags &
-				    ZIL_REPLAY_NEEDED));
-			}
-			rw_downgrade(&zv->zv_suspend_lock);
-		}
+		entered = zvol_request_enter(zv, rw, nowait);
+		if (!entered)
+			goto out;
 
 		if (unlikely(zv->zv_flags & ZVOL_RESUME_FAILED)) {
 			rw_exit(&zv->zv_suspend_lock);
@@ -655,7 +719,7 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 			if (force_sync) {
 				zvol_discard(&zvr);
 			} else {
-				task = zv_request_task_create(zvr);
+				task = zvol_rq_task(&zvr);
 				taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx],
 				    zvol_discard_task, task, 0, &task->ent);
 			}
@@ -663,7 +727,7 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 			if (force_sync) {
 				zvol_write(&zvr);
 			} else {
-				task = zv_request_task_create(zvr);
+				task = zvol_rq_task(&zvr);
 				taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx],
 				    zvol_write_task, task, 0, &task->ent);
 			}
@@ -679,7 +743,9 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 			goto out;
 		}
 
-		rw_enter(&zv->zv_suspend_lock, RW_READER);
+		entered = zvol_request_enter(zv, rw, nowait);
+		if (!entered)
+			goto out;
 
 		if (unlikely(zv->zv_flags & ZVOL_RESUME_FAILED)) {
 			rw_exit(&zv->zv_suspend_lock);
@@ -691,7 +757,7 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 		if (force_sync) {
 			zvol_read(&zvr);
 		} else {
-			task = zv_request_task_create(zvr);
+			task = zvol_rq_task(&zvr);
 			taskq_dispatch_ent(ztqs->tqs_taskq[tq_idx],
 			    zvol_read_task, task, 0, &task->ent);
 		}
@@ -699,6 +765,7 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 
 out:
 	spl_fstrans_unmark(cookie);
+	return (entered);
 }
 
 #ifdef HAVE_SUBMIT_BIO_IN_BLOCK_DEVICE_OPERATIONS
@@ -723,7 +790,7 @@ zvol_request(struct request_queue *q, struct bio *bio)
 #endif
 	zvol_state_t *zv = q->queuedata;
 
-	zvol_request_impl(zv, bio, NULL, 0);
+	(void) zvol_request_impl(zv, bio, NULL, 0);
 #if defined(HAVE_MAKE_REQUEST_FN_RET_QC) || \
 	defined(HAVE_SUBMIT_BIO_IN_BLOCK_DEVICE_OPERATIONS) && \
 	!defined(HAVE_BDEV_SUBMIT_BIO_RETURNS_VOID)
