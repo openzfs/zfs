@@ -1237,6 +1237,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zhack/zhack_label_repair_003.ksh \
 	functional/cli_root/zhack/zhack_label_repair_004.ksh \
 	functional/cli_root/zhack/zhack_mos_scan_reclaim.ksh \
+	functional/cli_root/zhack/zhack_metaslab_append.ksh \
 	functional/cli_root/zhack/zhack_metaslab_leak.ksh \
 	functional/cli_root/zpool_add/add_nested_replacing_spare.ksh \
 	functional/cli_root/zpool_add/add-o_ashift.ksh \
