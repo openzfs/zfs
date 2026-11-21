@@ -565,13 +565,15 @@ zpl_xattr_set_dir(struct inode *ip, const char *name, const void *value,
 	ASSERT(xzp != NULL);
 
 	/*
-	 * Where the mode that goes with an access ACL is logged, write the
-	 * owner's pending records ahead of the ACL's, so that a commit for
-	 * another file cannot leave the new ACL on an inode whose earlier
-	 * chown(2) it did not write.  A default ACL goes with no mode.
+	 * Every commit writes the xattr file's records (below).  Where the
+	 * mode that goes with an access ACL is logged, write the owner's
+	 * pending records ahead of an access or default ACL's: a commit for
+	 * another file cannot then leave the ACL without an earlier chown(2),
+	 * or a new directory's default ACL without its creation.
 	 */
 	if (zpl_acl_mode_logged(ip) &&
-	    strcmp(name, XATTR_NAME_POSIX_ACL_ACCESS) == 0)
+	    (strcmp(name, XATTR_NAME_POSIX_ACL_ACCESS) == 0 ||
+	    strcmp(name, XATTR_NAME_POSIX_ACL_DEFAULT) == 0))
 		zil_async_to_sync(ITOZSB(ip)->z_log, ITOZ(ip)->z_id);
 
 	/*
@@ -1432,9 +1434,24 @@ zpl_apply_acl(struct inode *ip, struct inode *dir,
 		if (error)
 			return (error);
 	}
-	if (init->access_acl)
-		return (zpl_set_posix_acl(ip, init->access_acl,
-		    ACL_TYPE_ACCESS, idmap));
+	if (init->access_acl) {
+		error = zpl_set_posix_acl(ip, init->access_acl,
+		    ACL_TYPE_ACCESS, idmap);
+		if (error)
+			return (error);
+	}
+
+	/*
+	 * Every commit writes the create, with the mode these ACLs give.
+	 * Where replay of later ACL changes is supported, see
+	 * zpl_acl_mode_logged(), have every commit write the ACLs' records
+	 * too, so that a commit of the parent cannot leave the inode with
+	 * that mode and without its ACLs.  Whatever else the inode has
+	 * pending goes with them.
+	 */
+	if ((init->default_acl || init->access_acl) &&
+	    zpl_acl_mode_logged(ip))
+		zil_async_to_sync(ITOZSB(ip)->z_log, ITOZ(ip)->z_id);
 
 	return (0);
 }
