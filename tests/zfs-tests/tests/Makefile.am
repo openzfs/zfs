@@ -2169,6 +2169,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/raidz/raidz_expand_013_pos.ksh \
 	functional/raidz/raidz_expand_bad_copy.ksh \
 	functional/raidz/raidz_expand_boundary_repair.ksh \
+	functional/raidz/raidz_expand_inflight_read.ksh \
 	functional/raidz/raidz_expand_rewrite.ksh \
 	functional/raidz/raidz_expand_scrub_repair.ksh \
 	functional/raidz/raidz_zinject.ksh \
