@@ -732,6 +732,23 @@ retry:
 		return (-SET_ERROR(ENXIO));
 	}
 
+#ifdef ZFS_INJECT_POINTS
+	/*
+	 * Nothing holds zv until zv_state_lock is taken: its removal must wait
+	 * for this open to return.  zv has no spa_t at hand before it is open,
+	 * but the pool is the first component of its name.
+	 */
+	if (zio_injection_enabled) {
+		char pool[ZFS_MAX_DATASET_NAME_LEN];
+		int ignored = 0;
+
+		(void) strlcpy(pool, zv->zv_name, sizeof (pool));
+		pool[strcspn(pool, "/")] = '\0';
+		(void) zio_handle_func_injection_pool(pool, "zvol_open:found",
+		    &ignored);
+	}
+#endif
+
 	mutex_enter(&zv->zv_state_lock);
 	if (unlikely(zv->zv_flags & ZVOL_REMOVING)) {
 		mutex_exit(&zv->zv_state_lock);
