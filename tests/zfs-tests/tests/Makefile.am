@@ -1779,6 +1779,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/events/zed_diagnose_multiple.ksh \
 	functional/events/zed_fd_spill.ksh \
 	functional/events/zed_io_config.ksh \
+	functional/events/zed_late_pool.ksh \
 	functional/events/zed_rc_filter.ksh \
 	functional/events/zed_reaper_stop.ksh \
 	functional/events/zed_slow_io.ksh \
