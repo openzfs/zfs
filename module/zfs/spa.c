@@ -9939,6 +9939,7 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 	spa_config_exit(spa, SCL_STATE_ALL, spa);
 
 	zio_handle_panic_injection(spa, FTAG, 3);
+	(void) ZINJECT_POINT(spa, "spa_vdev_split_mirror:committed", NULL);
 
 	/* split is complete; log a history record */
 	spa_history_log_internal(newspa, "split", NULL,
