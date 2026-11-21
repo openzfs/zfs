@@ -14,3 +14,4 @@
 /test_indirect_mapping
 /test_nvpair_stress
 /test_fmd_timer
+/test_zio_crypt
