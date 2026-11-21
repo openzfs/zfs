@@ -181,6 +181,7 @@ tags = ['functional', 'cli_root', 'json']
 
 [tests/functional/cli_root/zinject]
 tests = ['zinject_args', 'zinject_counts', 'zinject_point_delay',
+    'zinject_point_pause',
     'zinject_probe', 'zinject_wait']
 pre =
 post =

@@ -3200,6 +3200,30 @@ function inject_point_field # id field
 	    t && $1 == id { print $col[f] }'
 }
 
+#
+# Wait up to $3 seconds (default 30) until injection point handler $1 has
+# acted at least $2 times (default 1).  For '-A pause', that many threads
+# have then reached the point and are held there.  'zinject -w' sleeps
+# until the next injection event, so this doesn't poll.
+#
+function wait_inject_point # id [count] [timeout]
+{
+	typeset id=$1
+	typeset -i want=${2:-1}
+	typeset -i deadline=$((SECONDS + ${3:-30}))
+	typeset state next n
+
+	state=$(zinject -w 0) || return 1
+	while ((SECONDS < deadline)); do
+		n=$(inject_point_field $id INJECT)
+		[[ -n $n ]] && ((n >= want)) && return 0
+		next=$(zinject -w $state -W 1000)
+		[[ $next == +([0-9]) ]] && state=$next
+	done
+	n=$(inject_point_field $id INJECT)
+	[[ -n $n ]] && ((n >= want))
+}
+
 function get_objnum
 {
 	typeset pathname=$1
