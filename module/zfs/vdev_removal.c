@@ -1408,6 +1408,7 @@ vdev_remove_complete(spa_t *spa)
 	 * vdev_metaslab_fini()
 	 */
 	txg_wait_synced(spa->spa_dsl_pool, 0);
+	(void) ZINJECT_POINT(spa, "vdev_remove_complete:start", NULL);
 	txg = spa_vdev_enter(spa);
 	vdev_t *vd = vdev_lookup_top(spa, spa->spa_vdev_removal->svr_vdev_id);
 	ASSERT0P(vd->vdev_initialize_thread);
