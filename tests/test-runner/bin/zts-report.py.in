@@ -338,6 +338,8 @@ elif sys.platform.startswith('linux'):
         'io/io_uring': ['SKIP', 'io_uring support required'],
         'stat/statx_dioalign': ['SKIP', 'statx_reason'],
         'zoned_uid/setup': ['SKIP', user_ns_reason],
+        'zvol/zvol_misc/zvol_misc_open_contended':
+            ['SKIP', 'Linux 5.10 or older needed'],
     })
 
 
