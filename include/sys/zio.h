@@ -756,6 +756,8 @@ extern int zio_handle_func_injection(spa_t *spa, const char *tag,
     int *error);
 extern int zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp,
     int *error);
+extern int zio_handle_func_injection_pool(const char *pool, const char *tag,
+    int *error);
 #else
 /*
  * Without ZFS_INJECT_POINTS (see sys/zfs_debug.h), no handler can exist for
@@ -772,6 +774,13 @@ static inline int
 zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 {
 	(void) spa, (void) zp, (void) error;
+	return (0);
+}
+
+static inline int
+zio_handle_func_injection_pool(const char *pool, const char *tag, int *error)
+{
+	(void) pool, (void) tag, (void) error;
 	return (0);
 }
 #endif

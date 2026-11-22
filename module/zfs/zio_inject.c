@@ -286,7 +286,7 @@ zio_inject_pause_expired(int id)
 }
 
 /*
- * The injection point zp has been reached in pool spa.  If a
+ * The injection point zp has been reached in the pool named pool.  If a
  * ZINJECT_FUNC_FAULT ("zinject -n") handler for the point matches, perform
  * its action:
  *
@@ -307,8 +307,9 @@ zio_inject_pause_expired(int id)
  * Each action taken is an injection event, so "zinject -w" returns once a
  * thread has reached the point; for a pause, the thread is then blocked.
  */
-int
-zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
+static int
+zio_handle_point_injection_pool(const char *pool, zio_inject_point_t *zp,
+    int *error)
 {
 	const char *tag = zp->zp_name;
 	inject_handler_t *handler;
@@ -323,7 +324,7 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 	    handler = list_next(&inject_handlers, handler)) {
 		if (handler->zi_record.zi_cmd != ZINJECT_FUNC_FAULT ||
 		    handler->zi_spa_name == NULL ||
-		    strcmp(spa_name(spa), handler->zi_spa_name) != 0 ||
+		    strcmp(pool, handler->zi_spa_name) != 0 ||
 		    strcmp(tag, handler->zi_record.zi_func) != 0)
 			continue;
 
@@ -383,6 +384,16 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 }
 
 /*
+ * The injection point zp has been reached in pool spa.  See
+ * zio_handle_point_injection_pool().
+ */
+int
+zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
+{
+	return (zio_handle_point_injection_pool(spa_name(spa), zp, error));
+}
+
+/*
  * The injection point named tag has been reached in pool spa.  See
  * zio_handle_point_injection().
  */
@@ -392,6 +403,20 @@ zio_handle_func_injection(spa_t *spa, const char *tag, int *error)
 	zio_inject_point_t zp = { .zp_name = tag };
 
 	return (zio_handle_point_injection(spa, &zp, error));
+}
+
+/*
+ * The injection point named tag has been reached where no spa_t is at
+ * hand, but the name of the pool is known: handlers are matched by pool
+ * name (see zio_handle_point_injection()), so a point there passes the
+ * name and acts only for handlers on that pool.
+ */
+int
+zio_handle_func_injection_pool(const char *pool, const char *tag, int *error)
+{
+	zio_inject_point_t zp = { .zp_name = tag };
+
+	return (zio_handle_point_injection_pool(pool, &zp, error));
 }
 #endif	/* ZFS_INJECT_POINTS */
 
