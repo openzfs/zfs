@@ -2224,6 +2224,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/removal/removal_scrub_after_replace.ksh \
 	functional/removal/removal_spare_damage.ksh \
 	functional/removal/removal_split_resilver.ksh \
+	functional/removal/removal_suspended_load.ksh \
 	functional/removal/removal_with_add.ksh \
 	functional/removal/removal_with_create_fs.ksh \
 	functional/removal/removal_with_dedup.ksh \
