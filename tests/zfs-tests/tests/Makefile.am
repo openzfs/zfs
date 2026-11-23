@@ -534,11 +534,13 @@ ZTS_SCRIPT_FILES = \
 	functional/acl/posix/posix_008_pos.ksh \
 	functional/acl/posix/posix_009_pos.ksh \
 	functional/acl/posix/posix_010_pos.ksh \
+	functional/acl/posix/posix_011_pos.ksh \
 	functional/acl/posix-sa/cleanup.ksh \
 	functional/acl/posix-sa/posix_001_pos.ksh \
 	functional/acl/posix-sa/posix_002_pos.ksh \
 	functional/acl/posix-sa/posix_003_pos.ksh \
 	functional/acl/posix-sa/posix_004_pos.ksh \
+	functional/acl/posix-sa/posix_011_pos.ksh \
 	functional/acl/posix-sa/setup.ksh \
 	functional/acl/posix/setup.ksh \
 	functional/alloc_class/alloc_class_001_pos.ksh \
