@@ -887,7 +887,13 @@ vdev_trim_thread(void *arg)
 	vd->vdev_trim_partial = 0;
 	vd->vdev_trim_secure = 0;
 
-	VERIFY0(vdev_trim_load(vd));
+	/*
+	 * If the vdev was detached while we waited, it no longer has a parent
+	 * or a leaf ZAP, so its progress can't be loaded.  The loop below
+	 * won't run either.
+	 */
+	if (!vd->vdev_detached)
+		VERIFY0(vdev_trim_load(vd));
 
 	ta.trim_vdev = vd;
 	ta.trim_extent_bytes_max = zfs_trim_extent_bytes_max;
@@ -971,7 +977,7 @@ vdev_trim_thread(void *arg)
 	zfs_range_tree_destroy(ta.trim_tree);
 
 	mutex_enter(&vd->vdev_trim_lock);
-	if (!vd->vdev_trim_exit_wanted) {
+	if (!vd->vdev_trim_exit_wanted && !vd->vdev_detached) {
 		if (vdev_writeable(vd)) {
 			vdev_trim_change_state(vd, VDEV_TRIM_COMPLETE,
 			    vd->vdev_trim_rate, vd->vdev_trim_partial,

@@ -558,9 +558,18 @@ vdev_initialize_thread(void *arg)
 	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 
 	vd->vdev_initialize_last_offset = 0;
-	VERIFY0(vdev_initialize_load(vd));
 
-	abd_t *deadbeef = vdev_initialize_block_alloc(vd);
+	/*
+	 * If the vdev was detached since we were started, it no longer has a
+	 * parent or a leaf ZAP, so its progress can't be loaded, and its
+	 * vdev_top may already have been freed.  The loop below won't run
+	 * either, so skip its setup too.
+	 */
+	abd_t *deadbeef = NULL;
+	if (!vd->vdev_detached) {
+		VERIFY0(vdev_initialize_load(vd));
+		deadbeef = vdev_initialize_block_alloc(vd);
+	}
 
 	vd->vdev_initialize_tree = zfs_range_tree_create_flags(
 	    NULL, ZFS_RANGE_SEG64, NULL, 0, 0,
@@ -622,11 +631,12 @@ vdev_initialize_thread(void *arg)
 	mutex_exit(&vd->vdev_initialize_io_lock);
 
 	zfs_range_tree_destroy(vd->vdev_initialize_tree);
-	vdev_initialize_block_free(deadbeef);
+	if (deadbeef != NULL)
+		vdev_initialize_block_free(deadbeef);
 	vd->vdev_initialize_tree = NULL;
 
 	mutex_enter(&vd->vdev_initialize_lock);
-	if (!vd->vdev_initialize_exit_wanted) {
+	if (!vd->vdev_initialize_exit_wanted && !vd->vdev_detached) {
 		if (vdev_writeable(vd)) {
 			vdev_initialize_change_state(vd,
 			    VDEV_INITIALIZE_COMPLETE);
