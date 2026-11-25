@@ -87,8 +87,7 @@ log_must truncate -s $MINVDEVSIZE $DEVICE_DIR/disk
 log_must zpool create -f -O mountpoint=none -O snapdev=visible \
     $TESTPOOL2 $DEVICE_DIR/disk
 # Set volmode on the parents rather than with zfs create -o, which creates
-# each zvol and then switches its volmode. On FreeBSD a switch from geom to
-# dev can lose the device node (#16668).
+# each zvol and then switches its volmode.
 log_must zfs create -o volmode=dev $TESTPOOL2/dev
 log_must zfs create $TESTPOOL2/default
 for (( i = 1; i <= NUM_VOLS; i++ )); do
