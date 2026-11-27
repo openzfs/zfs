@@ -3767,7 +3767,7 @@ dsl_deadlist_entry_count_refd(void *arg, dsl_deadlist_entry_t *dle)
 {
 	spa_t *spa = arg;
 	uint64_t empty_bpobj = spa->spa_dsl_pool->dp_empty_bpobj;
-	if (dle->dle_bpobj.bpo_object != empty_bpobj)
+	if (!dle->dle_missing && dle->dle_bpobj.bpo_object != empty_bpobj)
 		bpobj_count_refd(&dle->dle_bpobj);
 	return (0);
 }
@@ -3776,6 +3776,11 @@ static int
 dsl_deadlist_entry_dump(void *arg, dsl_deadlist_entry_t *dle)
 {
 	ASSERT0P(arg);
+	if (dle->dle_missing) {
+		(void) printf("mintxg %llu -> obj missing\n",
+		    (longlong_t)dle->dle_mintxg);
+		return (0);
+	}
 	if (dump_opt['d'] >= 5) {
 		char buf[128];
 		(void) snprintf(buf, sizeof (buf),
