@@ -29,7 +29,7 @@
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\" Copyright (c) 2022 Hewlett Packard Enterprise Development LP.
 .\"
-.Dd November 28, 2026
+.Dd November 29, 2026
 .Dt ZFSPROPS 7
 .Os
 .
@@ -1366,10 +1366,12 @@ is at least
 .Sy recordsize ,
 larger than
 .Sy special_small_blocks .
-The ioctl also carries the project ID, so it needs the
+The ioctl also carries the project ID; without the
 .Sy project_quota
-pool feature.
+pool feature, it must pass the file's current one.
 This suits files with a fixed internal page size, such as databases.
+See
+.Xr zfs-fileblocksize 8 .
 With
 .Sy off ,
 new settings are refused with
