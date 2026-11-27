@@ -25,7 +25,7 @@
 # After trimming, the disk is actually trimmed.
 #
 # STRATEGY:
-# 1. Create a one-disk pool using a sparse file.
+# 1. Create a one-disk pool using a sparse file, on a pool of its own.
 # 2. Initialize the pool and verify the file vdev is no longer sparse.
 # 3. Trim the pool and verify the file vdev is again sparse.
 #
@@ -42,25 +42,34 @@ function cleanup
 		destroy_pool $TESTPOOL
 	fi
 
-        if [[ -d "$TESTDIR" ]]; then
-                rm -rf "$TESTDIR"
-        fi
+	if poolexists $TESTPOOL1; then
+		destroy_pool $TESTPOOL1
+	fi
 
 	log_must set_tunable64 TRIM_EXTENT_BYTES_MIN $trim_extent_bytes_min
 }
 log_onexit cleanup
 
+#
+# Keep the file vdev on a pool of our own, on a dataset with zle compression,
+# so that its size on disk does not depend on where $TESTDIR is or on how that
+# pool compresses.  zle stores the pattern zpool initialize writes at full
+# size, since the pattern has no zero bytes.  du reports the blocks a file had
+# at its pool's last txg sync, so sync that pool before each du.
+#
+DISK1=${DISKS%% *}
 LARGESIZE=$((MINVDEVSIZE * 4))
-LARGEFILE="$TESTDIR/largefile"
+LARGEFILE="/$TESTPOOL1/largefile"
 
 # Reduce trim size to allow for tighter tolerance below when checking.
 typeset trim_extent_bytes_min=$(get_tunable TRIM_EXTENT_BYTES_MIN)
 log_must set_tunable64 TRIM_EXTENT_BYTES_MIN 512
 
-log_must mkdir "$TESTDIR"
+log_must zpool create -f -O compression=zle $TESTPOOL1 $DISK1
 log_must truncate -s $LARGESIZE "$LARGEFILE"
 log_must zpool create $TESTPOOL "$LARGEFILE"
 
+sync_pool $TESTPOOL1
 original_size=$(du -k "$LARGEFILE" | awk '{print $1 * 1024}')
 
 log_must zpool initialize $TESTPOOL
@@ -69,6 +78,7 @@ while [[ "$(initialize_progress $TESTPOOL $LARGEFILE)" -lt "100" ]]; do
         sleep 0.5
 done
 
+sync_pool $TESTPOOL1
 new_size=$(du -k "$LARGEFILE" | awk '{print $1 * 1024}')
 log_must within_tolerance $new_size $LARGESIZE $((200 * 1024 * 1024))
 
@@ -78,6 +88,7 @@ while [[ "$(trim_progress $TESTPOOL $LARGEFILE)" -lt "100" ]]; do
         sleep 0.5
 done
 
+sync_pool $TESTPOOL1
 new_size=$(du -k "$LARGEFILE" | awk '{print $1 * 1024}')
 log_must within_tolerance $new_size $original_size $((128 * 1024 * 1024))
 
