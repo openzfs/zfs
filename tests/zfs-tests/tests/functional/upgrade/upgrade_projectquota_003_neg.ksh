@@ -31,7 +31,8 @@
 #	2. Enable project quota, then export and import the pool so that
 #	   nothing has read the spill block.
 #	3. Inject EIO on reads of that spill block only.
-#	4. "zfs project -p" must fail with "Input/output error" and leave
+#	4. "zfs project -p" must fail with EIO ("Input/output error",
+#	   musl "I/O error") and leave
 #	   the project ID unchanged.
 #	5. Clear the injection: the pool must sync, and a retry must set
 #	   the project ID, charge it to the project, and keep it across
@@ -80,7 +81,7 @@ log_must zinject -a -b $(printf '%x:%x:0:fffffffffffffffe' $objset $obj) \
 # 4. The project ID can't be set, and the error reaches the caller.
 log_mustnot eval "zfs project -p $projid $file > $out 2>&1"
 cat $out
-log_must grep -q "Input/output error" $out
+log_must grep -Eq "Input/output error|I/O error" $out
 log_must zinject -c all
 log_must eval "zfs project $file | grep -q '^ *0 '"
 

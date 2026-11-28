@@ -117,7 +117,7 @@ log_must zinject -a -b $(printf '%x:%x:0:fffffffffffffffe' $objset $obj2) \
     -e io $TESTPOOL
 log_mustnot eval "zfs project -p 305 $f2 > $out 2>&1"
 cat $out
-log_must grep -q "Input/output error" $out
+log_must grep -Eq "Input/output error|I/O error" $out
 log_must zinject -c all
 check_projid $f2 0
 
