@@ -28,9 +28,11 @@
 #	moved the xattr dir and then failed on the file.
 #
 # STRATEGY:
-#	1. Create a pool with all features disabled and xattr=dir, and on it
-#	   f1 (no xattrs yet) and f2 (an xattr dir, plus an xattr=sa xattr
-#	   in its spill block).  The files belong to a regular user.
+#	1. Create a pool with all features disabled, and on it f1 (no xattr
+#	   dir yet) and f2 (an xattr dir, plus an xattr=sa xattr in its spill
+#	   block).  The files are created with xattr=sa, so an xattr set at
+#	   creation (an SELinux label) goes in the SA, not an xattr dir.  The
+#	   files belong to a regular user.
 #	2. Enable project quota, export and import the pool, and give f1 an
 #	   xattr: its xattr dir is created with a project ID slot.
 #	3. Set f2's project ID with EIO injected on its spill block: the
@@ -89,8 +91,9 @@ log_must add_user $group $user
 
 # 1. Pre-project-quota files owned by $user.
 log_must zpool create -d -m $TESTDIR $TESTPOOL $TMPDEV
-log_must zfs set xattr=dir $TESTPOOL
+log_must zfs set xattr=sa $TESTPOOL
 log_must touch $f1 $f2
+log_must zfs set xattr=dir $TESTPOOL
 log_must set_xattr small 1 $f2
 log_must zfs set xattr=sa $TESTPOOL
 # Random data, so the spill block is not embedded in its block pointer.
