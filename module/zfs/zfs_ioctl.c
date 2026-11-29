@@ -2900,6 +2900,27 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 	const char *strval = NULL;
 	int err = -1;
 
+	/*
+	 * A per-slot key location names a source for key material, so it gets
+	 * slot 1's crypto checks (encryption root only, and no 'none' on an
+	 * encrypted dataset) before the value is written generically.
+	 */
+	if (zfs_prop_keyslot_location(propname, NULL)) {
+		if (nvpair_type(pair) == DATA_TYPE_NVLIST) {
+			nvlist_t *attrs;
+
+			VERIFY0(nvpair_value_nvlist(pair, &attrs));
+			VERIFY0(nvlist_lookup_nvpair(attrs, ZPROP_VALUE,
+			    &pair));
+		}
+
+		if (nvpair_value_string(pair, &strval) != 0)
+			return (SET_ERROR(EINVAL));
+
+		err = dsl_crypto_can_set_keylocation(dsname, strval);
+		return (err == 0 ? -1 : err);
+	}
+
 	if (prop == ZPROP_USERPROP) {
 		if (zfs_prop_userquota(propname))
 			return (zfs_prop_set_userquota(dsname, pair));
@@ -3168,6 +3189,9 @@ retry:
 			} else if (zfs_prop_userquota(propname)) {
 				if (nvpair_type(propval) !=
 				    DATA_TYPE_UINT64_ARRAY)
+					err = SET_ERROR(EINVAL);
+			} else if (zfs_prop_keyslot_location(propname, NULL)) {
+				if (nvpair_type(propval) != DATA_TYPE_STRING)
 					err = SET_ERROR(EINVAL);
 			} else {
 				err = SET_ERROR(EINVAL);
@@ -5308,7 +5332,21 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 	uint64_t intval, compval;
 	int err;
 
+	/*
+	 * A per-slot location is an unregistered name, so it looks like a user
+	 * property here and cannot reach the zfs_prop_to_name() calls below,
+	 * which assert. It is checked exactly as slot 1's keylocation is:
+	 * refused on a snapshot, then granted by the same delegation
+	 * permission.
+	 */
 	if (prop == ZPROP_USERPROP) {
+		if (zfs_prop_keyslot_location(propname, NULL)) {
+			if (issnap)
+				return (SET_ERROR(EINVAL));
+			return (zfs_secpolicy_setprop(dsname,
+			    ZFS_PROP_KEYLOCATION, pair, cr));
+		}
+
 		if (zfs_prop_user(propname)) {
 			zone_admin_result_t zone_result;
 			zone_result = zone_dataset_admin_check(dsname,
@@ -5709,21 +5747,36 @@ extract_delay_props(nvlist_t *props)
 	for (nvp = nvlist_next_nvpair(props, NULL); nvp != NULL;
 	    nvp = nvlist_next_nvpair(props, nvp)) {
 		/*
-		 * strcmp() is safe because zfs_prop_to_name() always returns
-		 * a bounded string.
+		 * A per-slot location waits for the same reason keylocation
+		 * does: the dataset may not be the encryption root until the
+		 * hierarchy fixup has run, and the family's crypto check
+		 * requires it. It is not in the table, so it is matched by
+		 * the predicate rather than zfs_prop_to_name().
 		 */
-		for (i = 0; delayable[i] != 0; i++) {
-			if (strcmp(zfs_prop_to_name(delayable[i]),
-			    nvpair_name(nvp)) == 0) {
-				break;
+		boolean_t delay = zfs_prop_keyslot_location(nvpair_name(nvp),
+		    NULL);
+
+		if (!delay) {
+			/*
+			 * strcmp() is safe because zfs_prop_to_name() always
+			 * returns a bounded string.
+			 */
+			for (i = 0; delayable[i] != 0; i++) {
+				if (strcmp(zfs_prop_to_name(delayable[i]),
+				    nvpair_name(nvp)) == 0) {
+					break;
+				}
 			}
+			delay = (delayable[i] != 0);
 		}
-		if (delayable[i] != 0) {
-			tmp = nvlist_prev_nvpair(props, nvp);
-			VERIFY0(nvlist_add_nvpair(delayprops, nvp));
-			VERIFY0(nvlist_remove_nvpair(props, nvp));
-			nvp = tmp;
-		}
+
+		if (!delay)
+			continue;
+
+		tmp = nvlist_prev_nvpair(props, nvp);
+		VERIFY0(nvlist_add_nvpair(delayprops, nvp));
+		VERIFY0(nvlist_remove_nvpair(props, nvp));
+		nvp = tmp;
 	}
 
 	if (nvlist_empty(delayprops)) {
