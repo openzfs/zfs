@@ -245,6 +245,10 @@ post =
 tests = ['simd_supported']
 tags = ['functional', 'simd']
 
+[tests/functional/slog:Linux]
+tests = ['slog_replay_fs_xattr_dir']
+tags = ['functional', 'slog']
+
 [tests/functional/snapdir:Linux]
 tests = ['snapdir_admin_create_destroy', 'snapdir_admin_rename_destroy',
     'snapdir_admin_disabled', 'snapdir_mount_expire_idle',
