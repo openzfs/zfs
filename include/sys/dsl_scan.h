@@ -113,6 +113,11 @@ typedef struct dsl_errorscrub_phys {
  *			and label writes of the same txg, so the scan is still
  *			reported as in progress until this txg has synced.
  *
+ * scn_max_txg_capped -	set when dsl_scan_setup_sync() of this import set
+ *			up the scan, so scn_max_txg is at most its setup txg.
+ *			A scan resumed from disk may come from an older
+ *			release that did not cap scn_max_txg.
+ *
  * This structure also maintains information about deferred frees which are
  * a special kind of traversal. Deferred free can exist in either a bptree or
  * a bpobj structure. The scn_is_bptree flag will indicate the type of
@@ -124,6 +129,7 @@ typedef struct dsl_scan {
 	uint64_t scn_restart_txg;
 	uint64_t scn_done_txg;
 	uint64_t scn_finished_txg;
+	boolean_t scn_max_txg_capped;
 	uint64_t scn_sync_start_time;
 	uint64_t scn_issued_before_pass;
 

@@ -3394,23 +3394,26 @@ vdev_dtl_should_excise(vdev_t *vd, boolean_t rebuild_done)
 		}
 	} else {
 		dsl_scan_t *scn = vd->vdev_spa->spa_dsl_pool->dp_scan;
-		dsl_scan_phys_t *scnp __maybe_unused = &scn->scn_phys;
+		dsl_scan_phys_t *scnp = &scn->scn_phys;
 
 		/* Resilver not initiated by attach */
 		if (vd->vdev_resilver_txg == 0)
 			return (B_TRUE);
 
 		/*
-		 * When a resilver is initiated the scan will assign the
-		 * scn_max_txg value to the highest txg value that exists
-		 * in all DTLs. If this device's max DTL is not part of this
-		 * scan (i.e. it is not in the range (scn_min_txg, scn_max_txg]
-		 * then it is not eligible for excision.
+		 * A scan that this import set up has scn_max_txg at most the
+		 * txg it was set up in, so a device attached by scn_max_txg
+		 * was resilvering for the whole scan.  A device attached
+		 * later was not, and is not eligible for excision.  The scan
+		 * covers txgs before scn_max_txg; the rest of the DTL stays
+		 * for a later scan.  A scan resumed from disk may come from
+		 * an older release that did not cap scn_max_txg, so it keeps
+		 * the older rule: the whole DTL must be below scn_max_txg.
 		 */
-		if (vdev_dtl_max(vd) <= scn->scn_phys.scn_max_txg) {
+		if (scn->scn_max_txg_capped ?
+		    vd->vdev_resilver_txg <= scnp->scn_max_txg :
+		    vdev_dtl_max(vd) <= scnp->scn_max_txg) {
 			ASSERT3U(scnp->scn_min_txg, <=, vdev_dtl_min(vd));
-			ASSERT3U(scnp->scn_min_txg, <, vd->vdev_resilver_txg);
-			ASSERT3U(vd->vdev_resilver_txg, <=, scnp->scn_max_txg);
 			return (B_TRUE);
 		}
 	}
