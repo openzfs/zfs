@@ -983,6 +983,80 @@ dsl_crypto_key_slot_add_sync(dsl_dataset_t *ds,
 	}
 }
 
+typedef struct spa_keystore_keyslot_args {
+	const char *skka_dsname;
+	dsl_crypto_key_slot_args_t *skka_args;
+	int (*skka_check)(dsl_dataset_t *, dsl_crypto_key_slot_args_t *);
+	void (*skka_sync)(dsl_dataset_t *, dsl_crypto_key_slot_args_t *,
+	    dmu_tx_t *);
+} spa_keystore_keyslot_args_t;
+
+static int
+spa_keystore_keyslot_check(void *arg, dmu_tx_t *tx)
+{
+	spa_keystore_keyslot_args_t *skka = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+	int ret;
+
+	ret = dsl_dataset_hold(dp, skka->skka_dsname, FTAG, &ds);
+	if (ret != 0)
+		return (ret);
+
+	ret = skka->skka_check(ds, skka->skka_args);
+	dsl_dataset_rele(ds, FTAG);
+
+	return (ret);
+}
+
+static void
+spa_keystore_keyslot_sync(void *arg, dmu_tx_t *tx)
+{
+	spa_keystore_keyslot_args_t *skka = arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_dataset_t *ds;
+
+	VERIFY0(dsl_dataset_hold(dp, skka->skka_dsname, FTAG, &ds));
+	skka->skka_sync(ds, skka->skka_args, tx);
+	dsl_dataset_rele(ds, FTAG);
+}
+
+/*
+ * Run a key slot operation in syncing context. Every failure condition lives in
+ * the check pass, so the sync pass cannot fail.
+ */
+static int
+spa_keystore_keyslot_task(const char *dsname,
+    dsl_crypto_key_slot_args_t *args,
+    int (*check)(dsl_dataset_t *, dsl_crypto_key_slot_args_t *),
+    void (*sync)(dsl_dataset_t *, dsl_crypto_key_slot_args_t *, dmu_tx_t *))
+{
+	spa_keystore_keyslot_args_t skka;
+
+	skka.skka_dsname = dsname;
+	skka.skka_args = args;
+	skka.skka_check = check;
+	skka.skka_sync = sync;
+
+	return (dsl_sync_task(dsname, spa_keystore_keyslot_check,
+	    spa_keystore_keyslot_sync, &skka, 15, ZFS_SPACE_CHECK_RESERVED));
+}
+
+int
+spa_keystore_keyslot_add(const char *dsname, dsl_crypto_key_slot_args_t *args)
+{
+	return (spa_keystore_keyslot_task(dsname, args,
+	    dsl_crypto_key_slot_add_check, dsl_crypto_key_slot_add_sync));
+}
+
+int
+spa_keystore_keyslot_remove(const char *dsname,
+    dsl_crypto_key_slot_args_t *args)
+{
+	return (spa_keystore_keyslot_task(dsname, args,
+	    dsl_crypto_key_slot_remove_check, dsl_crypto_key_slot_remove_sync));
+}
+
 /*
  * Read a whole slot entry, rejecting a stored value whose byte length is not
  * exactly len. zap_length() reports the stored encoding, so a truncated entry
