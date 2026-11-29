@@ -1597,6 +1597,20 @@ zfs_crypto_verify_keyslot_nvlist(zfs_handle_t *zhp, nvlist_t *props,
 }
 
 /*
+ * One refusal for any slot verb aimed below the encryption root. The verb and
+ * its preposition are the only part that differs, so the sentence lives here
+ * rather than being duplicated at each site.
+ */
+static void
+zfs_crypto_keyslot_root_error(zfs_handle_t *zhp, const char *verb,
+    const char *encroot)
+{
+	zfs_error_aux(zhp->zfs_hdl,
+	    "Key slots must be %s the encryption root of '%s' (%s).",
+	    verb, zfs_get_name(zhp), encroot);
+}
+
+/*
  * Add a key slot to an encryption root. `props` carries the slot's derivation
  * parameters as the CLI's raw `-o` values (keyformat, and optionally
  * keylocation and pbkdf2iters), which are converted and validated here exactly
@@ -1674,9 +1688,7 @@ zfs_crypto_add_keyslot(zfs_handle_t *zhp, uint64_t slot, nvlist_t *props,
 		    zfs_get_name(zhp));
 		goto error;
 	} else if (!is_encroot) {
-		zfs_error_aux(zhp->zfs_hdl,
-		    "Key slots must be added to the encryption root of '%s' "
-		    "(%s).", zfs_get_name(zhp), prop_encroot);
+		zfs_crypto_keyslot_root_error(zhp, "added to", prop_encroot);
 		ret = EINVAL;
 		goto error;
 	}
@@ -1816,9 +1828,8 @@ zfs_crypto_remove_keyslot(zfs_handle_t *zhp, uint64_t slot)
 		    zfs_get_name(zhp));
 		goto error;
 	} else if (!is_encroot) {
-		zfs_error_aux(zhp->zfs_hdl,
-		    "Key slots must be removed from the encryption root of "
-		    "'%s' (%s).", zfs_get_name(zhp), prop_encroot);
+		zfs_crypto_keyslot_root_error(zhp, "removed from",
+		    prop_encroot);
 		ret = EINVAL;
 		goto error;
 	}
@@ -2025,6 +2036,63 @@ error:
 	return (ret);
 }
 
+/*
+ * Refuse a key change on an encryption root that holds alternate slots. Every
+ * slot is wrapped under the primary wrapping key, so replacing it would make
+ * all of them unusable. The kernel enforces this as well; this is the half that
+ * runs before any key is prompted for, kept in one place so that the condition
+ * and the message cannot drift between callers.
+ *
+ * Reports its own error, so callers must not report it again.
+ */
+int
+zfs_crypto_change_key_slots_check(zfs_handle_t *zhp)
+{
+	int ret;
+	uint_t count = 0;
+	boolean_t is_encroot;
+	nvlist_t *slots = NULL;
+	nvpair_t *elem;
+
+	ret = zfs_crypto_get_encryption_root(zhp, &is_encroot, NULL);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "Failed to get encryption root for '%s'.",
+		    zfs_get_name(zhp));
+		zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, "Key change error");
+		return (ret);
+	}
+
+	/* a non-root rewrap leaves the root's primary key alone */
+	if (!is_encroot)
+		return (0);
+
+	ret = zfs_crypto_get_keyslots(zhp, &slots);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl, "Failed to get key slots for '%s'.",
+		    zfs_get_name(zhp));
+		zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, "Key change error");
+		return (ret);
+	}
+
+	for (elem = nvlist_next_nvpair(slots, NULL); elem != NULL;
+	    elem = nvlist_next_nvpair(slots, elem))
+		count++;
+	nvlist_free(slots);
+
+	if (count == 0)
+		return (0);
+
+	zfs_error_aux(zhp->zfs_hdl,
+	    "cannot change key: '%s' has %llu extra key slot(s); changing the "
+	    "primary key would make them unusable; remove them with "
+	    "'zfs keyslot remove -S <n>' first",
+	    zfs_get_name(zhp), (u_longlong_t)count);
+	zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, "Key change error");
+
+	return (EINVAL);
+}
+
 int
 zfs_crypto_rewrap(zfs_handle_t *zhp, nvlist_t *raw_props, boolean_t inheritkey)
 {
@@ -2081,6 +2149,17 @@ zfs_crypto_rewrap(zfs_handle_t *zhp, nvlist_t *raw_props, boolean_t inheritkey)
 		ret = EINVAL;
 		goto error;
 	}
+
+	/*
+	 * Refuse before anything prompts for a key: on an encryption root
+	 * that holds alternate slots the kernel would refuse anyway, but only
+	 * after the user had typed a new passphrase. The helper reports its
+	 * own error, so return directly: the error label would print a second
+	 * message.
+	 */
+	ret = zfs_crypto_change_key_slots_check(zhp);
+	if (ret != 0)
+		return (ret);
 
 	/* validate the provided properties */
 	ret = zfs_crypto_verify_rewrap_nvlist(zhp, raw_props, inheritkey,

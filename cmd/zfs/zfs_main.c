@@ -8910,6 +8910,19 @@ zfs_do_change_key(int argc, char **argv)
 		usage(B_FALSE);
 
 	if (loadkey) {
+		/*
+		 * Refuse before the old key is loaded, because that load can
+		 * prompt: on a root with alternate slots the rewrap cannot
+		 * succeed, so the prompt would be wasted. The helper reports
+		 * its own error.
+		 */
+		ret = zfs_crypto_change_key_slots_check(zhp);
+		if (ret != 0) {
+			nvlist_free(props);
+			zfs_close(zhp);
+			return (-1);
+		}
+
 		keystatus = zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS);
 		if (keystatus != ZFS_KEYSTATUS_AVAILABLE) {
 			ret = zfs_crypto_load_key(zhp, B_FALSE, NULL);
@@ -9044,6 +9057,20 @@ keyslot_emit_row(nvlist_t *json, uint64_t slot, uint64_t keyformat,
 }
 
 /*
+ * One refusal for any slot verb aimed below the encryption root, mirroring
+ * libzfs's helper so the sentence cannot drift between the two layers (design
+ * P5 §7). This group prints directly rather than through zfs_error_aux.
+ */
+static void
+keyslot_root_error(const zfs_handle_t *zhp, const char *verb,
+    const char *encroot)
+{
+	(void) fprintf(stderr,
+	    "Key slots must be %s the encryption root of '%s' (%s).\n",
+	    verb, zfs_get_name(zhp), encroot);
+}
+
+/*
  * Print one row per key slot of an encryption root, slot 1 included, sorted by
  * slot number. Parameters come from the stats channel and sources from the
  * property layer; the channel carries no sealed material, so no key or
@@ -9087,9 +9114,7 @@ zfs_do_keyslot_list(zfs_handle_t *zhp, boolean_t scripted, boolean_t parsable,
 		return (-1);
 	}
 	if (!is_encroot) {
-		(void) fprintf(stderr,
-		    "Key slots must be listed for the encryption root of '%s' "
-		    "(%s).\n", zfs_get_name(zhp), encroot);
+		keyslot_root_error(zhp, "listed for", encroot);
 		return (-1);
 	}
 
@@ -9214,9 +9239,7 @@ zfs_do_keyslot_set(zfs_handle_t *zhp, uint64_t slot, nvlist_t *props)
 		return (-1);
 	}
 	if (!is_encroot) {
-		(void) fprintf(stderr,
-		    "Key slots must be set for the encryption root of '%s' "
-		    "(%s).\n", zfs_get_name(zhp), encroot);
+		keyslot_root_error(zhp, "set for", encroot);
 		return (-1);
 	}
 
