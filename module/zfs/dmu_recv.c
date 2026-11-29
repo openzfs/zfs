@@ -466,15 +466,6 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 			return (error);
 
 		/*
-		 * dmu_recv_begin_sync() has to own the snapshot, which fails
-		 * while it has another owner, such as a mount or an open zvol.
-		 */
-		if (dsl_dataset_has_owner(snap)) {
-			dsl_dataset_rele(snap, FTAG);
-			return (SET_ERROR(EBUSY));
-		}
-
-		/*
 		 * When not doing best effort corrective recv healing can only
 		 * be done if the send stream is for the same snapshot as the
 		 * one we are trying to heal.
@@ -484,6 +475,17 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		    dsl_dataset_phys(snap)->ds_guid) {
 			dsl_dataset_rele(snap, FTAG);
 			return (SET_ERROR(ENOTSUP));
+		}
+
+		/*
+		 * dmu_recv_begin_sync() has to own the snapshot, which fails
+		 * while it has another owner, such as a mount or an open zvol.
+		 * This comes after the stream check, so that a stream that
+		 * cannot heal the snapshot is not reported as a busy dataset.
+		 */
+		if (dsl_dataset_has_owner(snap)) {
+			dsl_dataset_rele(snap, FTAG);
+			return (SET_ERROR(EBUSY));
 		}
 		dsl_dataset_rele(snap, FTAG);
 	} else if (fromguid != 0) {
