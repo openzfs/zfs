@@ -2937,7 +2937,7 @@ If
 generate a system-dependent value close to 6 threads per taskq.
 Set value only applies to pools imported/created after that.
 .
-.It Sy zio_taskq_write_tpq Ns = Ns Sy 16 Pq uint
+.It Sy zio_taskq_write_tpq Ns = Ns Sy 8 Pq uint
 Determines the minimum number of threads per write issue taskq.
 Higher values improve CPU utilization on high throughput,
 while lower reduce taskq locks contention on high IOPS.
