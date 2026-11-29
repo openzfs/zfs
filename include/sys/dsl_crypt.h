@@ -237,6 +237,10 @@ int dsl_crypto_key_slot_add_check(struct dsl_dataset *ds,
     dsl_crypto_key_slot_args_t *args);
 void dsl_crypto_key_slot_add_sync(struct dsl_dataset *ds,
     dsl_crypto_key_slot_args_t *args, dmu_tx_t *tx);
+int spa_keystore_keyslot_add(const char *dsname,
+    dsl_crypto_key_slot_args_t *args);
+int spa_keystore_keyslot_remove(const char *dsname,
+    dsl_crypto_key_slot_args_t *args);
 int dsl_crypto_key_slot_remove_check(struct dsl_dataset *ds,
     dsl_crypto_key_slot_args_t *args);
 void dsl_crypto_key_slot_remove_sync(struct dsl_dataset *ds,
