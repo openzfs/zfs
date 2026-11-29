@@ -660,6 +660,487 @@ dsl_crypto_key_slot_write(objset_t *mos, uint64_t dckobj, uint64_t slot,
 	    tx));
 }
 
+/*
+ * Validate a slot's key derivation parameters with the same rules
+ * dmu_objset_create_crypt_check() applies when a dataset is created.
+ */
+boolean_t
+dsl_crypto_key_slot_params_valid(zfs_keyformat_t keyformat, uint64_t salt,
+    uint64_t iters)
+{
+	if (keyformat >= ZFS_KEYFORMAT_FORMATS ||
+	    keyformat == ZFS_KEYFORMAT_NONE)
+		return (B_FALSE);
+
+	if (keyformat == ZFS_KEYFORMAT_PASSPHRASE) {
+		if (salt == 0 || iters < MIN_PBKDF2_ITERATIONS)
+			return (B_FALSE);
+	} else if (salt != 0 || iters != 0) {
+		return (B_FALSE);
+	}
+
+	return (B_TRUE);
+}
+
+/*
+ * Copy the encryption root's in-memory wrapping key into wkey1. Returns
+ * EACCES when the key is not loaded.
+ */
+static int
+dsl_crypto_key_slot_hold_wkey1(dsl_dir_t *dd, uint8_t *wkey1)
+{
+	int ret;
+	dsl_wrapping_key_t *wkey = NULL;
+
+	ret = spa_keystore_wkey_hold_dd(dd->dd_pool->dp_spa, dd, FTAG, &wkey);
+	if (ret != 0)
+		return (SET_ERROR(EACCES));
+
+	ASSERT3U(wkey->wk_key.ck_length, ==,
+	    CRYPTO_BYTES2BITS(WRAPPING_KEY_LEN));
+	memcpy(wkey1, wkey->wk_key.ck_data, WRAPPING_KEY_LEN);
+
+	dsl_wrapping_key_rele(wkey, FTAG);
+	return (0);
+}
+
+/*
+ * Does the key object already hold a slot with this number? A slot exists iff
+ * its DSL_CRYPTO_WRAP_<n> entry does.
+ */
+static int
+dsl_crypto_key_slot_exists(objset_t *mos, uint64_t dckobj, uint64_t slot,
+    boolean_t *exists)
+{
+	char name[DSL_CRYPTO_KEY_SLOT_NAME_MAX];
+	uint64_t integer_size, num_integers;
+	int ret;
+
+	VERIFY(dsl_crypto_key_slot_name(name, sizeof (name), slot,
+	    DSL_CRYPTO_KEY_SLOT_WRAP) != NULL);
+
+	ret = zap_length(mos, dckobj, name, &integer_size, &num_integers);
+	if (ret == 0) {
+		*exists = B_TRUE;
+		return (0);
+	}
+	if (ret == ENOENT) {
+		*exists = B_FALSE;
+		return (0);
+	}
+
+	return (ret);
+}
+
+/*
+ * Pick the lowest free slot number. Slot numbers are reused, so the first free
+ * number is reached after at most the number of slots currently in use.
+ */
+static int
+dsl_crypto_key_slot_alloc(objset_t *mos, uint64_t dckobj, uint64_t *slot_out)
+{
+	boolean_t exists;
+	uint64_t slot;
+	int ret;
+
+	for (slot = 2; ; slot++) {
+		ret = dsl_crypto_key_slot_exists(mos, dckobj, slot, &exists);
+		if (ret != 0)
+			return (ret);
+		if (!exists) {
+			*slot_out = slot;
+			return (0);
+		}
+	}
+}
+
+/*
+ * Check that a slot can be added to ds. Every failure condition lives here;
+ * the sync pass may only do work that cannot fail.
+ */
+int
+dsl_crypto_key_slot_add_check(dsl_dataset_t *ds,
+    dsl_crypto_key_slot_args_t *args)
+{
+	int ret;
+	dsl_dir_t *dd = ds->ds_dir;
+	spa_t *spa = dd->dd_pool->dp_spa;
+	objset_t *mos = dd->dd_pool->dp_meta_objset;
+	uint64_t rddobj;
+
+	/* a snapshot shares its filesystem's key object; it is not a target */
+	if (dsl_dataset_is_snapshot(ds))
+		return (SET_ERROR(EINVAL));
+
+	/* the target must be the encryption root, as for load-key */
+	ret = dsl_dir_get_encryption_root_ddobj(dd, &rddobj);
+	if (ret != 0 || rddobj != dd->dd_object)
+		return (SET_ERROR(EINVAL));
+
+	/* slots require the feature on the pool */
+	if (!spa_feature_is_enabled(spa, SPA_FEATURE_KEYSLOTS))
+		return (SET_ERROR(ENOTSUP));
+
+	/* a pre-0.8 key object has no slot entries and cannot gain any */
+	if (dsl_dir_incompatible_encryption_version(dd))
+		return (SET_ERROR(ENOTSUP));
+
+	/*
+	 * Wrapping the root's wrapping key requires it in memory. This also
+	 * captures it for the sync pass.
+	 */
+	ret = dsl_crypto_key_slot_hold_wkey1(dd, args->dcks_wkey_1);
+	if (ret != 0)
+		return (ret);
+
+	/* parameters must match what zfs create accepts */
+	if (!dsl_crypto_key_slot_params_valid(args->dcks_keyformat,
+	    args->dcks_salt, args->dcks_iters))
+		return (SET_ERROR(EINVAL));
+
+	/*
+	 * An optional location must be usable and must fit: the sync pass
+	 * turns it into a ZAP value, where an over-long one has no way to
+	 * report failure.
+	 */
+	if (args->dcks_keylocation != NULL) {
+		if (!zfs_prop_valid_keylocation(args->dcks_keylocation, B_TRUE))
+			return (SET_ERROR(EINVAL));
+		if (strlen(args->dcks_keylocation) >= ZAP_MAXVALUELEN)
+			return (SET_ERROR(E2BIG));
+	}
+
+	/* resolve or allocate the slot number */
+	if (args->dcks_slot != 0) {
+		boolean_t exists;
+
+		if (args->dcks_slot < 2)
+			return (SET_ERROR(EINVAL));
+		ret = dsl_crypto_key_slot_exists(mos, dd->dd_crypto_obj,
+		    args->dcks_slot, &exists);
+		if (ret != 0)
+			return (ret);
+		if (exists)
+			return (SET_ERROR(EEXIST));
+	} else {
+		ret = dsl_crypto_key_slot_alloc(mos, dd->dd_crypto_obj,
+		    &args->dcks_slot);
+		if (ret != 0)
+			return (ret);
+	}
+
+	args->dcks_dckobj = dd->dd_crypto_obj;
+
+	/*
+	 * The sync pass seals the slot with these, so read them here where a
+	 * failure can still be reported. They are fixed for the life of the key
+	 * object.
+	 */
+	ret = zap_lookup(mos, args->dcks_dckobj, DSL_CRYPTO_KEY_GUID, 8, 1,
+	    &args->dcks_guid);
+	if (ret != 0)
+		return (ret);
+
+	ret = zap_lookup(mos, args->dcks_dckobj, DSL_CRYPTO_KEY_CRYPTO_SUITE,
+	    8, 1, &args->dcks_crypt);
+	if (ret != 0)
+		return (ret);
+
+	return (0);
+}
+
+/*
+ * Write the slot's six entries into the root's key object. Runs in syncing
+ * context, so every write is VERIFY0().
+ */
+void
+dsl_crypto_key_slot_add_sync(dsl_dataset_t *ds,
+    dsl_crypto_key_slot_args_t *args, dmu_tx_t *tx)
+{
+	objset_t *mos = ds->ds_dir->dd_pool->dp_meta_objset;
+	uint64_t dckobj = args->dcks_dckobj;
+	/*
+	 * The slot entries are 64-bit integers, and dcks_keyformat is a 4-byte
+	 * zfs_keyformat_t whose neighbours in the struct are other write
+	 * sources, so the value is widened before the write reads it.
+	 */
+	uint64_t keyformat = args->dcks_keyformat;
+	crypto_key_t slot_key;
+	uint8_t iv[WRAPPING_IV_LEN];
+	uint8_t mac[WRAPPING_MAC_LEN];
+	uint8_t cipher[WRAPPING_KEY_LEN];
+
+	ASSERT(dmu_tx_is_syncing(tx));
+	ASSERT3U(args->dcks_slot, >=, 2);
+	ASSERT3U(args->dcks_dckobj, !=, 0);
+
+	slot_key.ck_length = CRYPTO_BYTES2BITS(WRAPPING_KEY_LEN);
+	slot_key.ck_data = args->dcks_wkey_n;
+
+	VERIFY0(zio_crypt_slot_wrap(args->dcks_crypt, &slot_key,
+	    args->dcks_guid, ZIO_CRYPT_KEY_CURRENT_VERSION, args->dcks_slot,
+	    args->dcks_wkey_1, iv, mac, cipher));
+
+	VERIFY0(dsl_crypto_key_slot_write(mos, dckobj, args->dcks_slot,
+	    DSL_CRYPTO_KEY_SLOT_WRAP, 1, WRAPPING_KEY_LEN, cipher, tx));
+	VERIFY0(dsl_crypto_key_slot_write(mos, dckobj, args->dcks_slot,
+	    DSL_CRYPTO_KEY_SLOT_IV, 1, WRAPPING_IV_LEN, iv, tx));
+	VERIFY0(dsl_crypto_key_slot_write(mos, dckobj, args->dcks_slot,
+	    DSL_CRYPTO_KEY_SLOT_MAC, 1, WRAPPING_MAC_LEN, mac, tx));
+	VERIFY0(dsl_crypto_key_slot_write(mos, dckobj, args->dcks_slot,
+	    DSL_CRYPTO_KEY_SLOT_KEYFORMAT, 8, 1, &keyformat, tx));
+	VERIFY0(dsl_crypto_key_slot_write(mos, dckobj, args->dcks_slot,
+	    DSL_CRYPTO_KEY_SLOT_PBKDF2SALT, 8, 1, &args->dcks_salt, tx));
+	VERIFY0(dsl_crypto_key_slot_write(mos, dckobj, args->dcks_slot,
+	    DSL_CRYPTO_KEY_SLOT_PBKDF2ITERS, 8, 1, &args->dcks_iters, tx));
+
+	/*
+	 * The slot's source is user-facing config, so it lives in the
+	 * property layer like slot 1's keylocation. Writing it in this
+	 * transaction keeps the property and the entries in step.
+	 */
+	if (args->dcks_keylocation != NULL) {
+		char name[DSL_CRYPTO_KEY_SLOT_NAME_MAX];
+
+		(void) snprintf(name, sizeof (name), "keylocation_%llu",
+		    (u_longlong_t)args->dcks_slot);
+		dsl_prop_set_sync_impl(ds, name, ZPROP_SRC_LOCAL, 1,
+		    strlen(args->dcks_keylocation) + 1,
+		    args->dcks_keylocation, tx);
+	}
+
+	/* the first slot write activates the feature on this dataset */
+	if (!dsl_dataset_feature_is_active(ds, SPA_FEATURE_KEYSLOTS)) {
+		dsl_dataset_activate_feature(ds->ds_object,
+		    SPA_FEATURE_KEYSLOTS, (void *)B_TRUE, tx);
+		ds->ds_feature[SPA_FEATURE_KEYSLOTS] = (void *)B_TRUE;
+	}
+}
+
+/*
+ * Read a whole slot entry, rejecting a stored value whose byte length is not
+ * exactly len. zap_length() reports the stored encoding, so a truncated entry
+ * is rejected here, before the AEAD check; the object-level read path leaves
+ * that case to the MAC.
+ */
+static int
+dsl_crypto_key_slot_read_checked(objset_t *mos, uint64_t dckobj, uint64_t slot,
+    dsl_crypto_key_slot_field_t field, uint64_t len, void *buf)
+{
+	char name[DSL_CRYPTO_KEY_SLOT_NAME_MAX];
+	uint64_t integer_size, num_integers;
+	int ret;
+
+	VERIFY(dsl_crypto_key_slot_name(name, sizeof (name), slot, field) !=
+	    NULL);
+
+	ret = zap_length(mos, dckobj, name, &integer_size, &num_integers);
+	if (ret != 0)
+		return (ret);
+
+	if (integer_size * num_integers != len)
+		return (SET_ERROR(EINVAL));
+
+	return (zap_lookup(mos, dckobj, name, integer_size, num_integers, buf));
+}
+
+/*
+ * Read slot n's sealed entries and unwrap the root's wrapping key with the
+ * slot's key. Returns ENOENT when the slot does not exist, EINVAL for a
+ * partial or wrongly sized slot, and ECKSUM when the slot key is wrong; the
+ * helper zeroes wkey1_out on failure.
+ */
+int
+dsl_crypto_key_slot_unwrap(objset_t *mos, uint64_t dckobj, uint64_t slot,
+    crypto_key_t *wkey_n, uint8_t *wkey1_out)
+{
+	int ret;
+	uint64_t guid, crypt;
+	uint8_t cipher[WRAPPING_KEY_LEN];
+	uint8_t iv[WRAPPING_IV_LEN];
+	uint8_t mac[WRAPPING_MAC_LEN];
+
+	if (slot < 2 || wkey_n == NULL || wkey1_out == NULL)
+		return (SET_ERROR(EINVAL));
+
+	/* a slot exists iff WRAP_<n> does; ENOENT means no such slot */
+	ret = dsl_crypto_key_slot_read_checked(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_WRAP, WRAPPING_KEY_LEN, cipher);
+	if (ret != 0)
+		return (ret);
+
+	/* with WRAP present, a missing or short IV or MAC is corruption */
+	ret = dsl_crypto_key_slot_read_checked(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_IV, WRAPPING_IV_LEN, iv);
+	if (ret == ENOENT)
+		return (SET_ERROR(EINVAL));
+	if (ret != 0)
+		return (ret);
+
+	ret = dsl_crypto_key_slot_read_checked(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_MAC, WRAPPING_MAC_LEN, mac);
+	if (ret == ENOENT)
+		return (SET_ERROR(EINVAL));
+	if (ret != 0)
+		return (ret);
+
+	ret = zap_lookup(mos, dckobj, DSL_CRYPTO_KEY_GUID, 8, 1, &guid);
+	if (ret != 0)
+		return (ret);
+
+	ret = zap_lookup(mos, dckobj, DSL_CRYPTO_KEY_CRYPTO_SUITE, 8, 1,
+	    &crypt);
+	if (ret != 0)
+		return (ret);
+
+	return (zio_crypt_slot_unwrap(crypt, wkey_n, guid,
+	    ZIO_CRYPT_KEY_CURRENT_VERSION, slot, cipher, iv, mac, wkey1_out));
+}
+
+/*
+ * Confirm the encryption root's wrapping key is loaded. Removal is
+ * metadata-only, so this is a policy check (D15): it stops a recovery slot
+ * from being removed without the primary key.
+ */
+static int
+dsl_crypto_key_slot_check_wkey_loaded(dsl_dir_t *dd)
+{
+	int ret;
+	dsl_wrapping_key_t *wkey = NULL;
+
+	ret = spa_keystore_wkey_hold_dd(dd->dd_pool->dp_spa, dd, FTAG, &wkey);
+	if (ret != 0)
+		return (SET_ERROR(EACCES));
+
+	dsl_wrapping_key_rele(wkey, FTAG);
+	return (0);
+}
+
+/*
+ * Remove one slot entry from the key object. Syncing context only, so the
+ * caller turns a failure into a VERIFY0().
+ */
+static int
+dsl_crypto_key_slot_remove(objset_t *mos, uint64_t dckobj, uint64_t slot,
+    dsl_crypto_key_slot_field_t field, dmu_tx_t *tx)
+{
+	char name[DSL_CRYPTO_KEY_SLOT_NAME_MAX];
+	int ret;
+
+	if (dsl_crypto_key_slot_name(name, sizeof (name), slot, field) == NULL)
+		return (SET_ERROR(ENOTSUP));
+
+	ret = zap_remove(mos, dckobj, name, tx);
+
+	/* a corrupt slot may be missing entries; clearing it is enough */
+	if (ret == ENOENT)
+		return (0);
+
+	return (ret);
+}
+
+/*
+ * Delete a whole slot. Its six entries are written together, so they are
+ * removed together. Syncing context only.
+ */
+static void
+dsl_crypto_key_slot_delete(objset_t *mos, uint64_t dckobj, uint64_t slot,
+    dmu_tx_t *tx)
+{
+	ASSERT3U(slot, >=, 2);
+
+	VERIFY0(dsl_crypto_key_slot_remove(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_WRAP, tx));
+	VERIFY0(dsl_crypto_key_slot_remove(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_IV, tx));
+	VERIFY0(dsl_crypto_key_slot_remove(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_MAC, tx));
+	VERIFY0(dsl_crypto_key_slot_remove(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_KEYFORMAT, tx));
+	VERIFY0(dsl_crypto_key_slot_remove(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_PBKDF2SALT, tx));
+	VERIFY0(dsl_crypto_key_slot_remove(mos, dckobj, slot,
+	    DSL_CRYPTO_KEY_SLOT_PBKDF2ITERS, tx));
+}
+
+/*
+ * Check that slot n can be removed from ds. Every failure condition lives
+ * here; the sync pass may only do work that cannot fail.
+ */
+int
+dsl_crypto_key_slot_remove_check(dsl_dataset_t *ds,
+    dsl_crypto_key_slot_args_t *args)
+{
+	int ret;
+	dsl_dir_t *dd = ds->ds_dir;
+	spa_t *spa = dd->dd_pool->dp_spa;
+	objset_t *mos = dd->dd_pool->dp_meta_objset;
+	uint64_t rddobj;
+	boolean_t exists;
+
+	/* a snapshot shares its filesystem's key object; it is not a target */
+	if (dsl_dataset_is_snapshot(ds))
+		return (SET_ERROR(EINVAL));
+
+	/* the target must be the encryption root, as for load-key */
+	ret = dsl_dir_get_encryption_root_ddobj(dd, &rddobj);
+	if (ret != 0 || rddobj != dd->dd_object)
+		return (SET_ERROR(EINVAL));
+
+	/* slots require the feature on the pool */
+	if (!spa_feature_is_enabled(spa, SPA_FEATURE_KEYSLOTS))
+		return (SET_ERROR(ENOTSUP));
+
+	/* slot 1 is the compatibility floor (D4); slot 0 is not a slot */
+	if (args->dcks_slot < 2)
+		return (SET_ERROR(EINVAL));
+
+	/* removal requires the key loaded (D15) */
+	ret = dsl_crypto_key_slot_check_wkey_loaded(dd);
+	if (ret != 0)
+		return (ret);
+
+	/* the slot must exist */
+	ret = dsl_crypto_key_slot_exists(mos, dd->dd_crypto_obj,
+	    args->dcks_slot, &exists);
+	if (ret != 0)
+		return (ret);
+	if (!exists)
+		return (SET_ERROR(ENOENT));
+
+	args->dcks_dckobj = dd->dd_crypto_obj;
+	return (0);
+}
+
+/*
+ * Delete the slot's six entries from the root's key object in one transaction.
+ * The feature stays active: there is no spa_feature_decr in v1.
+ */
+void
+dsl_crypto_key_slot_remove_sync(dsl_dataset_t *ds,
+    dsl_crypto_key_slot_args_t *args, dmu_tx_t *tx)
+{
+	objset_t *mos = ds->ds_dir->dd_pool->dp_meta_objset;
+	uint64_t dckobj = args->dcks_dckobj;
+	uint64_t slot = args->dcks_slot;
+	char name[DSL_CRYPTO_KEY_SLOT_NAME_MAX];
+
+	ASSERT(dmu_tx_is_syncing(tx));
+	ASSERT3U(slot, >=, 2);
+	ASSERT3U(args->dcks_dckobj, !=, 0);
+
+	dsl_crypto_key_slot_delete(mos, dckobj, slot, tx);
+
+	/*
+	 * The slot's source is a property, and a location must not outlive its
+	 * slot, so it goes in the same transaction. ZPROP_SRC_NONE tolerates a
+	 * missing entry: a slot may have been created without a location.
+	 */
+	(void) snprintf(name, sizeof (name), "keylocation_%llu",
+	    (u_longlong_t)slot);
+	dsl_prop_set_sync_impl(ds, name, ZPROP_SRC_NONE, 0, 0, NULL, tx);
+}
+
 static int
 dsl_crypto_key_open(objset_t *mos, dsl_wrapping_key_t *wkey,
     uint64_t dckobj, const void *tag, dsl_crypto_key_t **dck_out)
