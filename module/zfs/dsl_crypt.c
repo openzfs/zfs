@@ -877,7 +877,7 @@ dsl_crypto_key_slot_add_check(dsl_dataset_t *ds,
 	}
 
 	/* resolve or allocate the slot number */
-	if (args->dcks_slot != 0) {
+	if (!args->dcks_auto) {
 		boolean_t exists;
 
 		if (args->dcks_slot < 2)
@@ -889,6 +889,13 @@ dsl_crypto_key_slot_add_check(dsl_dataset_t *ds,
 		if (exists)
 			return (SET_ERROR(EEXIST));
 	} else {
+		/*
+		 * An auto request means any free slot, not the number the
+		 * preliminary check picked. This check also runs in syncing
+		 * context, after any other task in the same txg has written
+		 * its slot, so resolve again instead of validating the old
+		 * choice.
+		 */
 		ret = dsl_crypto_key_slot_alloc(mos, dd->dd_crypto_obj,
 		    &args->dcks_slot);
 		if (ret != 0)
@@ -1275,12 +1282,17 @@ dsl_crypto_key_slot_remove_sync(dsl_dataset_t *ds,
 
 	/*
 	 * The slot's source is a property, and a location must not outlive its
-	 * slot, so it goes in the same transaction. ZPROP_SRC_NONE tolerates a
-	 * missing entry: a slot may have been created without a location.
+	 * slot, so it goes in the same transaction. Clearing local as well as
+	 * received removes the value in every layer; ZPROP_SRC_NONE alone would
+	 * revert to a received value instead, leaving a location behind for a
+	 * slot that no longer exists. Missing entries are tolerated in both
+	 * cases, so a slot created without a location still removes cleanly.
 	 */
 	(void) snprintf(name, sizeof (name), "keylocation_%llu",
 	    (u_longlong_t)slot);
-	dsl_prop_set_sync_impl(ds, name, ZPROP_SRC_NONE, 0, 0, NULL, tx);
+	dsl_prop_set_sync_impl(ds, name,
+	    ZPROP_SRC_NONE | ZPROP_SRC_LOCAL | ZPROP_SRC_RECEIVED, 0, 0, NULL,
+	    tx);
 }
 
 static int
