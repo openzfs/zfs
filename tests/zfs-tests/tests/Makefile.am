@@ -2245,6 +2245,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/replacement/replace_resilver.ksh \
 	functional/replacement/replace_resilver_sit_out.ksh \
 	functional/replacement/replace_write_errors.ksh \
+	functional/replacement/resilver_read_errors.ksh \
 	functional/replacement/resilver_restart_001.ksh \
 	functional/replacement/resilver_restart_002.ksh \
 	functional/replacement/resilver_unreadable_detach.ksh \
