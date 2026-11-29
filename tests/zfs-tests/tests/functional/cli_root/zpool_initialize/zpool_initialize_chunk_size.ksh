@@ -26,9 +26,13 @@
 #    and suspend the operation.
 # 3. Change the tunable while suspended, resume, change it again while active,
 #    and verify the same.
+# 4. Attach a second disk to a pool with ashift=12, and initialize the new
+#    leaf, whose own ashift can be smaller, with a 512-byte chunk size.
+#    Verify that it writes no less than a top-level sector at a time.
 #
 
 DISK1="$(echo $DISKS | cut -d' ' -f1)"
+DISK2="$(echo $DISKS | cut -d' ' -f2)"
 
 function cleanup
 {
@@ -58,6 +62,17 @@ function verify_initialize_healthy
 	(( errors == 0 )) || log_fail "Initializing reported $errors errors"
 	(( bytes % sector_sz == 0 )) || \
 	    log_fail "Initialized $bytes bytes, not a multiple of $sector_sz"
+}
+
+#
+# Print the number of writes smaller than a sector issued to a leaf, as counted
+# by its request size histogram. Initializing writes count as async writes.
+#
+function small_writes # disk
+{
+	zpool iostat -pHr $TESTPOOL $1 | \
+	    awk -v sz=$sector_sz '$1 ~ /^[0-9]+$/ && $1 < sz { n += $8 }
+	    END { print n + 0 }'
 }
 
 function start_initialize
@@ -137,5 +152,17 @@ log_must set_tunable64 INITIALIZE_CHUNK_SIZE $((2 * sector_sz + 1))
 start_initialize
 log_mustnot eval "initialize_prog_line $TESTPOOL $DISK1 | grep suspended"
 change_while_active 0
+log_must zinject -c all
+log_must zpool destroy -f $TESTPOOL
+
+log_must set_tunable64 INITIALIZE_CHUNK_SIZE 512
+log_must zpool create -f -m none -o ashift=12 $TESTPOOL $DISK1
+log_must zpool attach -w $TESTPOOL $DISK1 $DISK2
+small_before=$(small_writes $DISK2)
+log_must zpool initialize $TESTPOOL $DISK2
+wait_for_write $DISK2
+small=$(( $(small_writes $DISK2) - small_before ))
+(( small == 0 )) || \
+    log_fail "Initializing issued $small writes smaller than $sector_sz bytes"
 
 log_pass "Initializing bounds, aligns, and snapshots its chunk size"
