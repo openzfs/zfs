@@ -1063,9 +1063,9 @@ tests = ['attach_import', 'attach_multiple', 'attach_rebuild',
     'rebuild_reopen', 'replace_dead_unreadable', 'replace_faulted_unreadable',
     'replace_import', 'replace_rebuild', 'replace_resilver',
     'replace_resilver_sit_out', 'replace_write_errors',
-    'resilver_restart_001', 'resilver_restart_002',
-    'resilver_unreadable_detach', 'resilver_unreadable_removed',
-    'scrub_cancel']
+    'resilver_read_errors', 'resilver_restart_001',
+    'resilver_restart_002', 'resilver_unreadable_detach',
+    'resilver_unreadable_removed', 'scrub_cancel']
 tags = ['functional', 'replacement']
 
 [tests/functional/reservation]
