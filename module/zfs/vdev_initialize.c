@@ -213,7 +213,7 @@ vdev_initialize_cb(zio_t *zio)
 		 */
 		uint64_t *off =
 		    &vd->vdev_initialize_offset[zio->io_txg & TXG_MASK];
-		*off = MIN(*off, zio->io_offset);
+		*off = MIN(*off, zio->io_offset - VDEV_LABEL_START_SIZE);
 	} else {
 		/*
 		 * Since initializing is best-effort, we ignore I/O errors and
@@ -280,7 +280,13 @@ vdev_initialize_write(vdev_t *vd, uint64_t start, uint64_t size, abd_t *data)
 	}
 	mutex_exit(&vd->vdev_initialize_lock);
 
-	vd->vdev_initialize_offset[txg & TXG_MASK] = start + size;
+	/*
+	 * The recorded offset is in the allocatable space coordinates that
+	 * vdev_xlate() returns and that resume compares it with, while start
+	 * is a physical offset which includes the front labels.
+	 */
+	vd->vdev_initialize_offset[txg & TXG_MASK] =
+	    start + size - VDEV_LABEL_START_SIZE;
 	zio_nowait(zio_write_phys(spa->spa_txg_zio[txg & TXG_MASK], vd, start,
 	    size, data, ZIO_CHECKSUM_OFF, vdev_initialize_cb, NULL,
 	    ZIO_PRIORITY_INITIALIZING, ZIO_FLAG_CANFAIL, B_FALSE));
