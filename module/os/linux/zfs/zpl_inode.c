@@ -27,6 +27,7 @@
 #include <sys/vfs.h>
 #include <sys/zpl.h>
 #include <sys/file.h>
+#include <linux/pagemap.h>
 
 static struct dentry *
 zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
@@ -291,6 +292,17 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_tmpfile, 3,
 	cookie = spl_fstrans_mark();
 	error = -zfs_tmpfile_idmap(dir, vap, 0, mode, &ip, cr, 0, NULL, idmap);
 	if (error == 0) {
+		/*
+		 * zfs_znode_alloc() leaves links == 0 inodes unhashed and
+		 * locked with I_NEW to avoid hash collisions during unlinked
+		 * drain after rollback. Fake-hash ip before d_tmpfile()
+		 * (which marks ip I_DIRTY_SYNC via inode_dec_link_count())
+		 * and clear I_NEW once initialized so Linux VFS writeback
+		 * and syncfs() flush mmap-dirtied pages both before and
+		 * after linkat(). Use hlist_add_fake() directly for 4.18
+		 * compatibility (inode_fake_hash() was added in 4.19).
+		 */
+		hlist_add_fake(&ip->i_hash);
 		/* d_tmpfile will do drop_nlink, so we should set it first */
 		set_nlink(ip, 1);
 #ifdef HAVE_TMPFILE_FILE
@@ -305,6 +317,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_tmpfile, 3,
 #endif
 		if (error == 0)
 			error = zpl_init_acl(ip, dir);
+		unlock_new_inode(ip);
 #ifdef HAVE_TMPFILE_FILE
 		error = finish_open_simple(file, error);
 #endif
@@ -684,6 +697,20 @@ zpl_link(struct dentry *old_dentry, struct inode *dir, struct dentry *dentry)
 
 	if (ip->i_nlink >= ZFS_LINK_MAX)
 		return (-EMLINK);
+
+	/*
+	 * zfs_link() skips ZIL for O_TMPFILE inodes and relies on
+	 * txg_wait_synced_flags() for durability. Flush any dirty mmap pages
+	 * from the Linux page cache into the DMU before entering zfs_link()
+	 * so the synced TXG contains both the file data and the directory
+	 * entry.
+	 */
+	if (ip->i_nlink == 0 &&
+	    (inode_state_read_once(ip) & I_LINKABLE)) {
+		error = filemap_write_and_wait(ip->i_mapping);
+		if (error != 0)
+			return (error);
+	}
 
 	crhold(cr);
 	zpl_inode_set_ctime_to_ts(ip, current_time(ip));
