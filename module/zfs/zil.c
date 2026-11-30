@@ -4581,6 +4581,23 @@ zil_close(zilog_t *zilog)
 	mutex_exit(&zilog->zl_lock);
 }
 
+/*
+ * Undo a zil_open() after which nothing was logged, without the commit
+ * and the txg wait of zil_close().  The objset and its intent log outlive
+ * the owner while anybody else holds the dataset, and the next zil_open()
+ * must find the log closed.
+ */
+void
+zil_close_unused(zilog_t *zilog)
+{
+	ASSERT0P(zilog->zl_last_lwb_opened);
+	ASSERT(list_is_empty(&zilog->zl_lwb_list));
+	ASSERT(!zilog_is_dirty(zilog));
+
+	zilog->zl_get_data = NULL;
+	zilog->zl_sums = NULL;
+}
+
 static const char *suspend_tag = "zil suspending";
 
 /*
