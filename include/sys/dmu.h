@@ -1147,6 +1147,22 @@ int dmu_offset_next(objset_t *os, uint64_t object, boolean_t hole,
 int dmu_offset_next_nowait(objset_t *os, uint64_t object,
     boolean_t hole, uint64_t *off);
 
+/*
+ * The top of an object's synced data tree: its geometry and its top-level
+ * block pointers, each copied as 16 64-bit words.
+ */
+#define	DMU_DATA_ROOT_MAX_BLKPTR	3
+typedef struct dmu_data_root {
+	uint64_t	ddr_maxblkid;
+	uint16_t	ddr_datablkszsec;
+	uint8_t		ddr_nlevels;
+	uint8_t		ddr_nblkptr;
+	uint8_t		ddr_indblkshift;
+	uint64_t	ddr_blkptr[DMU_DATA_ROOT_MAX_BLKPTR][16];
+} dmu_data_root_t;
+
+int dmu_object_data_root(objset_t *os, uint64_t object, dmu_data_root_t *ddr);
+
 int dmu_read_l0_bps(objset_t *os, uint64_t object, uint64_t offset,
     uint64_t length, struct blkptr *bps, size_t *nbpsp);
 int dmu_brt_clone(objset_t *os, uint64_t object, uint64_t offset,

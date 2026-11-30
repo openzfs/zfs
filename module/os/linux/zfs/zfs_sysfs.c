@@ -368,6 +368,7 @@ static const char *const zfs_kernel_features[] = {
 	"com.delphix:vdev_initialize",
 	"org.zfsonlinux:vdev_trim",
 	"org.openzfs:l2arc_persistent",
+	"org.openzfs:content_fingerprint",
 };
 
 #define	KERNEL_FEATURE_COUNT	ARRAY_SIZE(zfs_kernel_features)
