@@ -21,7 +21,7 @@
 .\" Copyright 2019 Joyent, Inc.
 .\" Copyright 2023 Klara, Inc.
 .\"
-.Dd October 2, 2024
+.Dd December 1, 2026
 .Dt ZFSCONCEPTS 7
 .Os
 .
@@ -245,3 +245,121 @@ yet written to disk, or if they are encrypted, or the source and destination
 properties differ.
 The OS may add additional restrictions;
 for example, most versions of Linux will not allow clones across datasets.
+.Ss Content fingerprints
+On Linux, every regular file has a read-only
+.Sy trusted.zfs.content_fingerprint
+extended attribute that lets a program tell whether the file's content has
+changed without reading it.
+Its 32-byte value is a SHA-256 hash derived from the pool's GUID, the file's
+size and the block pointers that describe the file's data on disk.
+Changes to metadata alone, such as the owner, mode or other extended
+attributes, leave the value unchanged.
+.Pp
+The attribute is not listed and is available regardless of the
+.Sy xattr
+property.
+If a file has an attribute of that name stored by an older version of ZFS, the
+name is still listed, but the stored value can no longer be read, changed or
+removed.
+Like other trusted attributes, it can be read only by a process with
+.Dv CAP_SYS_ADMIN
+in the initial user namespace; other processes get
+.Er ENODATA .
+The value is an unkeyed, content-derived identifier.
+Applications should protect stored values as they would the file's content.
+The fingerprint guarantees apply to files accessed directly on ZFS.
+The running ZFS provides the attribute if the directory
+.Pa org.openzfs:content_fingerprint
+exists in
+.Pa /sys/module/zfs/features.kernel ,
+or in
+.Pa /sys/fs/zfs/features.kernel
+when ZFS is built into the kernel; an older version returns any attribute
+stored under that name.
+.Pp
+Equal values read from one pool mean that the files held the same data at
+both reads, barring a hash collision, for data written with a checksum
+.Po not
+.Sy checksum Ns = Ns Sy off
+or
+.Sy noparity Pc .
+Equal values say nothing about the time in between: a change undone within one
+transaction group, a rollback, a forced receive or a rewind can restore an
+earlier value.
+Unequal values do not mean that the data differs: files with the same data
+written separately usually have different values, and rewriting,
+deduplicating, recompressing or relocating data can change its value.
+.Pp
+Values are returned only for data that is on disk, so the value of an
+unchanged file stays the same across export and import, reboots, crashes and
+failover.
+Soon after a change that writes no data, such as extending a file of more than
+one block with
+.Xr ftruncate 2 ,
+or after a device removal, a crash can still bring back an earlier value.
+.Nm zpool Cm reguid
+changes every value, and a later version of ZFS may compute different values
+for the same data.
+.Pp
+Reading the attribute fails with
+.Er EAGAIN ,
+rather than waiting for writers or forcing a sync, while the value could miss
+a change or describe data that is not yet on disk:
+.Bl -bullet -compact
+.It
+while the file is being written;
+.It
+until its latest change, including a metadata change such as an access time
+update, has been written out with its transaction group;
+.It
+while a page changed through a memory mapping has not been written back.
+.El
+A change to another file can also cause a brief failure while the block that
+holds both files' metadata on disk is being written.
+Pages that were only read, mapped or not, do not cause failures.
+Data written into a cached page without the kernel marking it dirty, such as by
+a Direct I/O read into a mapping of the file, may not cause one.
+.Pp
+Transaction groups are written out regularly, usually within
+.Sy zfs_txg_timeout
+seconds
+.Pq see Xr zfs 4 ,
+and
+.Nm zpool Cm sync
+writes out the open one.
+.Xr fsync 2
+and
+.Xr sync 2
+commit the intent log, which does not end the failure by itself.
+A page changed through a memory mapping is written back by the kernel after a
+delay, or when
+.Xr msync 2
+with
+.Dv MS_SYNC ,
+.Xr fsync 2
+or
+.Xr sync 2
+is called, after which its transaction group must still be written out.
+.Pp
+For example, a program can read the value with
+.Xr fgetxattr 2
+and then the content with
+.Xr read 2
+through the same file descriptor, keep a digest of the content with the value,
+and skip reading the file while the value stays the same.
+The digest matches the value only if nothing changed the file's content from
+the
+.Xr fgetxattr 2
+call to the end of the last
+.Xr read 2 ,
+which an equal value read afterwards does not show.
+Reusing the digest also assumes, as
+.Xr read 2
+does, that clean cached pages hold the file's data.
+Reading the content can update the access time and make the next read of the
+value fail with
+.Er EAGAIN
+until that update is written out, unless the
+.Sy atime
+property is off or the file is opened with
+.Dv O_NOATIME .
