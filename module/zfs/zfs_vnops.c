@@ -1859,6 +1859,12 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 		 * extends the file past it. A dirty source is probed
 		 * again at the next chunk, and any other lookup error
 		 * stops the probing.
+		 *
+		 * Running the last block also protects writes into it:
+		 * its first dirtier may hold a range lock beyond the
+		 * locked range and not have counted the dnode yet, so
+		 * dnode_is_dirty() can miss the block's dirty record,
+		 * but dmu_read_l0_bps() finds it.
 		 */
 		if (!dedup && inoff >= probed && len > inblksz &&
 		    outoff >= outzp->z_size &&

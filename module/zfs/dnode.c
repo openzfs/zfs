@@ -1826,12 +1826,19 @@ dnode_try_claim(objset_t *os, uint64_t object, int slots)
 }
 
 /*
- * Test if the dnode is dirty, or carrying uncommitted records.
+ * Test if the dnode has been counted dirty in any txg.
  *
  * dn_dirtycnt is the number of txgs this dnode is dirty on. It's incremented
- * in dnode_setdirty() the first time the dnode is dirtied on a txg, and
- * decremented in either dnode_rele_task() or userquota_updates_task() when the
- * txg is synced out.
+ * in dnode_setdirty(), under the dirty list's lock, the first time the dnode
+ * is dirtied on a txg, and decremented in either dnode_rele_task() or
+ * userquota_updates_task() once that txg's blocks are written.
+ *
+ * A record that dbuf_dirty() has created is not counted until that thread
+ * reaches dnode_setdirty(), and a thread that redirties the same buffer
+ * returns without counting.  A caller that must not miss a finished change
+ * to an object's data has to keep its writers away, as the ZPL does with a
+ * range lock: the first dirtier of a data block holds one until it has
+ * counted the dnode.
  */
 boolean_t
 dnode_is_dirty(dnode_t *dn)
@@ -1890,8 +1897,6 @@ dnode_setdirty(dnode_t *dn, dmu_tx_t *tx)
 
 	multilist_sublist_insert_head(mls, dn);
 
-	multilist_sublist_unlock(mls);
-
 	/*
 	 * The dnode maintains a hold on its containing dbuf as
 	 * long as there are holds on it.  Each instantiated child
@@ -1900,12 +1905,18 @@ dnode_setdirty(dnode_t *dn, dmu_tx_t *tx)
 	 * containing dbuf. We add a "dirty hold" here so that the
 	 * dnode will hang around after we finish processing its
 	 * children.
+	 *
+	 * Take the hold and the count before unlocking the list: another
+	 * dirtier in this txg returns as soon as it finds the dnode on the
+	 * list, and dnode_is_dirty() must already report its change.
 	 */
 	mutex_enter(&dn->dn_mtx);
 	VERIFY(dnode_add_ref_locked(dn, (void *)(uintptr_t)tx->tx_txg));
 	dn->dn_dirtycnt++;
 	ASSERT3U(dn->dn_dirtycnt, <=, 3);
 	mutex_exit(&dn->dn_mtx);
+
+	multilist_sublist_unlock(mls);
 
 	(void) dbuf_dirty(dn->dn_dbuf, tx);
 
