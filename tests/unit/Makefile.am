@@ -29,7 +29,9 @@ UNIT_TESTS = \
 	%D%/test_indirect_mapping \
 	%D%/test_zio_crypt_slot \
 	%D%/test_dsl_crypt_slot_name \
-	%D%/test_dsl_crypt_slot_params
+	%D%/test_dsl_crypt_slot_params \
+	%D%/test_dsl_crypt_slot_wrap_parse \
+	%D%/test_zfs_prop_keyslot_location
 if BUILD_LINUX
 UNIT_TESTS += %D%/test_fmd_timer
 endif
@@ -227,6 +229,30 @@ nodist_%C%_test_indirect_mapping_SOURCES = \
 	%D%/test_dsl_crypt_slot_params.c
 
 %C%_test_dsl_crypt_slot_params_LDADD = \
+	libzpool.la \
+	libzfs_core.la \
+	libspl.la \
+	libunit.la
+
+
+%C%_test_dsl_crypt_slot_wrap_parse_CFLAGS = $(AM_CFLAGS) $(LIBTIRPC_CFLAGS)
+
+%C%_test_dsl_crypt_slot_wrap_parse_SOURCES = \
+	%D%/test_dsl_crypt_slot_wrap_parse.c
+
+%C%_test_dsl_crypt_slot_wrap_parse_LDADD = \
+	libzpool.la \
+	libzfs_core.la \
+	libspl.la \
+	libunit.la
+
+
+%C%_test_zfs_prop_keyslot_location_CFLAGS = $(AM_CFLAGS) $(LIBTIRPC_CFLAGS)
+
+%C%_test_zfs_prop_keyslot_location_SOURCES = \
+	%D%/test_zfs_prop_keyslot_location.c
+
+%C%_test_zfs_prop_keyslot_location_LDADD = \
 	libzpool.la \
 	libzfs_core.la \
 	libspl.la \
