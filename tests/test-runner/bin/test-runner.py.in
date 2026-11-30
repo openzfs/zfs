@@ -188,21 +188,13 @@ Timeout: %d
 User: %s
 ''' % (self.pathname, self.identifier, self.outputdir, self.timeout, self.user)
 
-    def kill_cmd(self, proc, options, kmemleak, keyboard_interrupt=False):
-
+    def dump_debug_info(self):
         """
-        We're about to kill a command due to a timeout.
-        If we're running with the -O option, then dump debug info about the
-        process with the highest CPU usage to /dev/kmsg (Linux only).  This can
-        help debug the timeout.
-
-        Debug info includes:
-        - 30 lines from 'top'
-        - /proc/<PID>/stack output of process with highest CPU usage
-        - Last lines strace-ing process with highest CPU usage
+        Collect the debug info described in kill_cmd() and write it to
+        /dev/kmsg, one line per write since the kernel refuses a write
+        longer than 1024 bytes.  Keep this compatible with Python 3.6.
         """
-        if exists("/dev/kmsg"):
-            c = """
+        c = """
 TOP_OUT="$(COLUMNS=160 top -b -n 1 | head -n 30)"
 read -r PID CMD <<< $(echo "$TOP_OUT" | /usr/bin/awk \
 "/COMMAND/{
@@ -229,21 +221,39 @@ tail -n 30 $TMPFILE
 rm "$TMPFILE"
 echo "##### /proc/sysrq-trigger stack #####"
 """
-            c = "sudo bash -c '" + c + "'"
-            try:
-                data = run(c, stdout=PIPE, stderr=PIPE, shell=True,
-                           universal_newlines=True)
-                out = data.stdout
-                kp = Popen([SUDO, "sh", "-c",
-                            "echo '" + out + "' > /dev/kmsg"])
-                kp.wait()
+        c = "sudo bash -c '" + c + "'"
+        data = run(c, stdout=PIPE, stderr=PIPE, shell=True,
+                   universal_newlines=True, timeout=60)
+        out = data.stdout
 
-                """
-                Trigger kernel stack traces
-                """
-                kp = Popen([SUDO, "sh", "-c",
-                            "echo l > /proc/sysrq-trigger"])
-                kp.wait()
+        kp = Popen([SUDO, "sh", "-c",
+                    "while IFS= read -r l; do echo \"$l\" > /dev/kmsg; "
+                    "done"], stdin=PIPE, universal_newlines=True)
+        kp.communicate(out, timeout=30)
+
+        """
+        Trigger kernel stack traces
+        """
+        kp = Popen([SUDO, "sh", "-c", "echo l > /proc/sysrq-trigger"])
+        kp.wait()
+
+    def kill_cmd(self, proc, options, kmemleak, keyboard_interrupt=False):
+
+        """
+        We're about to kill a command due to a timeout.
+        If we're running with the -O option, then dump debug info about the
+        process with the highest CPU usage to /dev/kmsg (Linux only).  This can
+        help debug the timeout.
+
+        Debug info includes:
+        - 30 lines from 'top'
+        - /proc/<PID>/stack output of process with highest CPU usage
+        - Last lines strace-ing process with highest CPU usage
+        """
+        if options.timeout_debug and not keyboard_interrupt and \
+                exists("/dev/kmsg"):
+            try:
+                self.dump_debug_info()
             except Exception:
                 pass
 
