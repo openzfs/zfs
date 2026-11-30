@@ -230,9 +230,10 @@ rm "$TMPFILE"
 echo "##### /proc/sysrq-trigger stack #####"
 """
             c = "sudo bash -c '" + c + "'"
-            data = run(c, capture_output=True, shell=True, text=True)
-            out = data.stdout
             try:
+                data = run(c, stdout=PIPE, stderr=PIPE, shell=True,
+                           universal_newlines=True)
+                out = data.stdout
                 kp = Popen([SUDO, "sh", "-c",
                             "echo '" + out + "' > /dev/kmsg"])
                 kp.wait()
