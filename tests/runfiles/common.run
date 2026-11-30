@@ -1165,7 +1165,7 @@ tags = ['functional', 'suid']
 
 [tests/functional/test_runner]
 tests = ['test_runner_by_name', 'test_runner_report', 'test_runner_rerun',
-    'test_runner_selection']
+    'test_runner_selection', 'test_runner_timeout']
 pre =
 post =
 tags = ['functional', 'test_runner']
