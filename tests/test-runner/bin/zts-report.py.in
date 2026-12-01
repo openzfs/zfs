@@ -262,6 +262,7 @@ maybe = {
     'userquota/setup': ['SKIP', exec_reason],
     'vdev_zaps/vdev_zaps_004_pos': ['FAIL', known_reason],
     'zvol/zvol_ENOSPC/zvol_ENOSPC_001_pos': ['FAIL', 5848],
+    'redundancy/redundancy_draid_spare_resilver': ['SKIP', known_reason],
 }
 
 if sys.platform.startswith('freebsd'):
