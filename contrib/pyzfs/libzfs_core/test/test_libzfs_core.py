@@ -2933,6 +2933,20 @@ class ZFSTest(unittest.TestCase):
             self.assertEqual(fs.getProperty("compression"), b"on")
             self.assertEqual(fs.getProperty("ns:prop"), b"val")
 
+    def test_recv_with_heal_resumable(self):
+        snap = ZFSTest.pool.makeName(b"fs1@snap_heal_resumable")
+
+        lzc.lzc_snapshot([snap])
+        with tempfile.TemporaryFile(suffix='.zstream') as stream:
+            lzc.lzc_send(snap, None, stream.fileno())
+            stream.seek(0)
+            (header, c_header) = lzc.receive_header(stream.fileno())
+            # The kernel refuses it with EINVAL, which this binding
+            # reports as BadStream.
+            with self.assertRaises(lzc_exc.BadStream):
+                lzc.lzc_receive_with_heal(
+                    snap, stream.fileno(), c_header, resumable=True)
+
     def test_recv_with_cmdprops_and_recvprops(self):
         fromsnap = ZFSTest.pool.makeName(b"fs1@snap1")
         fs = ZFSTest.pool.getFilesystem(b"recv")

@@ -454,6 +454,13 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		if (drba->drba_cookie->drc_force)
 			return (SET_ERROR(EINVAL));
 
+		/*
+		 * Nor is a resumable receive, whose resume state would be
+		 * stored in the snapshot being healed.
+		 */
+		if (drba->drba_cookie->drc_resumable)
+			return (SET_ERROR(EINVAL));
+
 		/* Must have keys loaded if doing encrypted non-raw recv. */
 		if (encrypted && !raw) {
 			if (spa_keystore_lookup_key(dp->dp_spa, ds->ds_object,
