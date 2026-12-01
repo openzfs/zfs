@@ -405,6 +405,7 @@ function verify_fs_receive
 	typeset newvol=$fs/newvol.$stamp
 	typeset bak_user=$TEST_BASE_DIR/bak.$user.$stamp
 	typeset bak_root=$TEST_BASE_DIR/bak.root.$stamp
+	log_onexit_push rm -f $bak_user $bak_root
 
 	log_must zfs create $newfs
 	typeset datasets="$newfs"
@@ -414,7 +415,9 @@ function verify_fs_receive
 		datasets="$newfs $newvol"
 	fi
 
+	typeset -i ret=0
 	for dtst in $datasets ; do
+		ret=1
 
 		typeset dtstsnap=$dtst@snap.$stamp
 		log_must zfs snapshot $dtstsnap
@@ -424,28 +427,28 @@ function verify_fs_receive
 
 		user_run $user eval "zfs receive $dtst < $bak_root"
 		if datasetexists $dtstsnap ; then
-			return 1
+			break
 		fi
 
 		log_must zfs allow $user create $fs
 		user_run $user eval "zfs receive $dtst < $bak_root"
 		log_must zfs unallow $user create $fs
 		if datasetexists $dtstsnap ; then
-			return 1
+			break
 		fi
 
 		log_must zfs allow $user mount $fs
 		user_run $user eval "zfs receive $dtst < $bak_root"
 		log_must zfs unallow $user mount $fs
 		if datasetexists $dtstsnap ; then
-			return 1
+			break
 		fi
 
 		log_must zfs allow $user mount,create $fs
 		user_run $user eval "zfs receive $dtst < $bak_root"
 		log_must zfs unallow $user mount,create $fs
 		if ! datasetexists $dtstsnap ; then
-			return 1
+			break
 		fi
 
 		# check the data integrity
@@ -455,14 +458,15 @@ function verify_fs_receive
 		log_must eval "zfs send $dtstsnap > $bak_root"
 		log_must_busy zfs destroy -rf $dtst
 		if [ "$(cksum < $bak_user)" != "$(cksum < $bak_root)" ]; then
-			return 1
+			break
 		fi
 
-		rm -rf $bak_user $bak_root
-
+		ret=0
 	done
 
-	return 0
+	rm -f $bak_user $bak_root
+	log_onexit_pop
+	return $ret
 }
 
 function verify_fs_receive_append
@@ -475,6 +479,7 @@ function verify_fs_receive_append
 	typeset stamp=${perm}.${user}.$RANDOM
 	typeset newfs=$fs/newfs.$stamp
 	typeset bak_user=$TEST_BASE_DIR/bak.$user.$stamp
+	log_onexit_push rm -f $bak_user
 
 	log_must zfs create $newfs
 	typeset dtst="$newfs"
@@ -485,23 +490,21 @@ function verify_fs_receive_append
 	log_must eval "zfs send $dtstsnap > $bak_user"
 	log_must_busy zfs destroy -rf $dtst
 
+	typeset -i ret=1
 	log_must zfs allow $user create,mount,canmount $fs
 	user_run $user eval "zfs receive -o canmount=off -F $dtst < $bak_user"
 	log_must zfs unallow $user create,mount,canmount $fs
-	if datasetexists $dtstsnap ; then
-		return 1
-	fi
-
-	log_must zfs allow $user create,mount,canmount $fs
-	user_run $user eval "zfs receive -o canmount=off $dtst < $bak_user"
-	log_must zfs unallow $user create,mount,canmount $fs
 	if ! datasetexists $dtstsnap ; then
-		return 1
+		log_must zfs allow $user create,mount,canmount $fs
+		user_run $user eval \
+		    "zfs receive -o canmount=off $dtst < $bak_user"
+		log_must zfs unallow $user create,mount,canmount $fs
+		datasetexists $dtstsnap && ret=0
 	fi
 
-	rm -rf $bak_user
-
-	return 0
+	rm -f $bak_user
+	log_onexit_pop
+	return $ret
 }
 
 function verify_userprop
