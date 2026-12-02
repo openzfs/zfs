@@ -288,6 +288,20 @@ vdev_rebuild_initiate(vdev_t *vd, uint64_t txg)
 }
 
 /*
+ * spa_async_thread() does not start a healing resilver while a rebuild is
+ * active.  Request it again once the last rebuild has ended, if a device
+ * still needs it.
+ */
+static void
+vdev_rebuild_request_resilver(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+
+	if (!vdev_rebuild_active(rvd) && vdev_resilver_needed(rvd, NULL, NULL))
+		spa_async_request(spa, SPA_ASYNC_RESILVER);
+}
+
+/*
  * Update the on-disk state to completed when a rebuild finishes.
  */
 static void
@@ -334,13 +348,21 @@ vdev_rebuild_complete_sync(void *arg, dmu_tx_t *tx)
 	/*
 	 * While we're in syncing context take the opportunity to
 	 * setup the scrub when there are no more active rebuilds.
+	 * A device which still misses data, e.g. one onlined while the
+	 * rebuild ran, gets a healing resilver instead, which could not
+	 * start while the rebuild was active.  As when a resilver
+	 * preempts a scrub, no scrub follows it.
 	 */
 	setup_sync_arg_t setup_sync_arg = {
 		.func = POOL_SCAN_SCRUB,
 		.txgstart = 0,
 		.txgend = 0,
 	};
-	if (dsl_scan_setup_check(&setup_sync_arg.func, tx) == 0 &&
+	if (vdev_resilver_needed(spa->spa_root_vdev, NULL, NULL))
+		setup_sync_arg.func = POOL_SCAN_RESILVER;
+	if (dsl_scan_setup_check(&setup_sync_arg.func, tx) != 0) {
+		vdev_rebuild_request_resilver(spa);
+	} else if (setup_sync_arg.func == POOL_SCAN_RESILVER ||
 	    zfs_rebuild_scrub_enabled) {
 		dsl_scan_setup_sync(&setup_sync_arg, tx);
 	}
@@ -382,6 +404,7 @@ vdev_rebuild_cancel_sync(void *arg, dmu_tx_t *tx)
 	vd->vdev_rebuilding = B_FALSE;
 	mutex_exit(&vd->vdev_rebuild_lock);
 
+	vdev_rebuild_request_resilver(spa);
 	spa_notify_waiters(spa);
 	cv_broadcast(&vd->vdev_rebuild_cv);
 }

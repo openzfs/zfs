@@ -2295,6 +2295,9 @@ Automatically start a pool scrub when the last active sequential resilver
 completes in order to verify the checksums of all blocks which have been
 resilvered.
 This is enabled by default and strongly recommended.
+If a device still needs a healing resilver at that point, for example one
+brought online while the sequential resilver ran, that resilver is started
+instead and no scrub follows it.
 .
 .It Sy zfs_rebuild_vdev_limit Ns = Ns Sy 67108864 Ns B Po 64 MiB Pc Pq u64
 Maximum amount of I/O that can be concurrently issued for a sequential
