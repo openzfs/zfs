@@ -1720,6 +1720,7 @@ typedef enum zfs_ioc {
 	ZFS_IOC_WAIT_INJECT,			/* 0x5a5b */
 	ZFS_IOC_KEYSLOT_ADD,			/* 0x5a5c */
 	ZFS_IOC_KEYSLOT_REMOVE,			/* 0x5a5d */
+	ZFS_IOC_KEYSLOT_REWRAP,			/* 0x5a5e */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
