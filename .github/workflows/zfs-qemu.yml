@@ -67,7 +67,7 @@ jobs:
             ;;
           *)
             # default list
-            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-24-1of2", "alpine3-24-2of2", "debian12", "debian13", "fedora43", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-1r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
+            os_selection='["almalinux8", "almalinux9-1of2", "almalinux9-2of2", "almalinux10-1of2", "almalinux10-2of2", "alpine3-24-1of2", "alpine3-24-2of2", "debian12", "debian13", "fedora43", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-1r", "freebsd15-2s", "freebsd16-0c", "ubuntu22-1of2", "ubuntu22-2of2", "ubuntu24", "ubuntu26"]'
             ;;
           esac
 
@@ -261,6 +261,8 @@ jobs:
       run: .github/workflows/scripts/qemu-9-summary-page.sh 18
     - name: Generating summary...
       run: .github/workflows/scripts/qemu-9-summary-page.sh 19
+    - name: Generating summary...
+      run: .github/workflows/scripts/qemu-9-summary-page.sh 20
     - uses: actions/upload-artifact@v7
       if: >-
         github.run_attempt != '1' ||
