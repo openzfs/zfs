@@ -36,7 +36,7 @@ verify_runnable "global"
 
 function cleanup
 {
-
+	rm -f $OLD_HISTORY $TMP_HISTORY $NEW_HISTORY
 	[[ -f $tmpfile ]] && rm -f $tmpfile
 	[[ -f $tmpfile2 ]] && rm -f $tmpfile2
 	for dataset in $fs $newfs $fsclone $vol $newvol $volclone; do

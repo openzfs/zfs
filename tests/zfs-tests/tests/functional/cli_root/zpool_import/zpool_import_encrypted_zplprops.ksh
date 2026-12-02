@@ -58,8 +58,10 @@ log_must zpool export $TESTPOOL1
 log_must zpool import -d $DEVICE_DIR $TESTPOOL1
 log_must test "$(get_prop keystatus $TESTPOOL1)" = "unavailable"
 
-typeset sizes=$(zdb -dddddd $TESTPOOL1 1 | \
-	grep -m1 -oE '[0-9a-f]+L/[0-9a-f]+P')
+# Keep zdb's output: with "zdb | grep -m1", zdb can still be running when
+# the test goes on.
+typeset sizes=$(zdb -dddddd $TESTPOOL1 1)
+sizes=$(grep -m1 -oE '[0-9a-f]+L/[0-9a-f]+P' <<< "$sizes")
 typeset lsize=${sizes%%L/*}
 typeset psize=${sizes#*L/}
 psize=${psize%P}

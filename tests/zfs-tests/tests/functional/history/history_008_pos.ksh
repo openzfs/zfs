@@ -38,6 +38,7 @@ verify_runnable "global"
 
 function cleanup
 {
+	rm -f $OLD_HISTORY $TMP_HISTORY $NEW_HISTORY
 	datasetexists $root_testfs && destroy_dataset $root_testfs -rf
 	log_must zfs create $root_testfs
 }

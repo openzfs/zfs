@@ -36,6 +36,7 @@ verify_runnable "global"
 
 function cleanup
 {
+	rm -f $OLD_HISTORY $TMP_HISTORY $NEW_HISTORY
 	del_user $HIST_USER
 	del_group $HIST_GROUP
 }
