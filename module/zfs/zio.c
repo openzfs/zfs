@@ -5787,6 +5787,18 @@ zio_checksum_verify(zio_t *zio)
 				if (pio->io_child_type == ZIO_CHILD_LOGICAL) {
 					zio_dio_chksum_verify_error_report(zio);
 				}
+			} else if (zio->io_vd->vdev_ops->vdev_op_leaf &&
+			    vdev_dtl_contains(zio->io_vd, DTL_MISSING,
+			    zio->io_txg, 1)) {
+				/*
+				 * The DTL says this leaf lacks the txg, so a
+				 * stale copy is expected, e.g. when a scrub
+				 * reads every child of a mirror before the
+				 * resilver of a device brought back has run.
+				 * zfs_ereport_is_valid() drops the ereport
+				 * for the same reason; the mirror still
+				 * repairs the copy.
+				 */
 			} else {
 				mutex_enter(&zio->io_vd->vdev_stat_lock);
 				zio->io_vd->vdev_stat.vs_checksum_errors++;
