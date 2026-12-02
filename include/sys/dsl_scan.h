@@ -149,6 +149,12 @@ typedef struct dsl_scan {
 	zbookmark_phys_t scn_prefetch_bookmark;	/* prefetch start bookmark */
 	avl_tree_t scn_prefetch_queue;	/* priority queue of prefetch IOs */
 	uint64_t scn_maxinflight_bytes; /* max bytes in flight for pool */
+	uint64_t scn_maxinflight_ios;	/* max I/Os in flight for pool */
+
+	/* for detecting sequential legacy scan I/Os, sync context only */
+	uint64_t scn_last_vdev;		/* top-level vdev of the last I/O */
+	uint64_t scn_last_start;	/* start offset of the last I/O */
+	uint64_t scn_last_end;		/* end offset of the last I/O */
 
 	/* per txg statistics */
 	uint64_t scn_visited_this_txg;	/* total bps visited this txg */

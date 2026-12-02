@@ -191,7 +191,7 @@ static uint_t zfs_vdev_nia_credit = 5;
  */
 static uint_t zfs_vdev_aggregation_limit = 1 << 20;
 static uint_t zfs_vdev_aggregation_limit_non_rotating = SPA_OLD_MAXBLOCKSIZE;
-static uint_t zfs_vdev_read_gap_limit = 32 << 10;
+uint_t zfs_vdev_read_gap_limit = 32 << 10;
 static uint_t zfs_vdev_write_gap_limit = 4 << 10;
 
 static int
