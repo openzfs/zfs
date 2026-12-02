@@ -1316,19 +1316,29 @@ Like
 this property is only set for encrypted datasets which are encryption roots, and
 it is not inherited.
 .Nm zfs Cm keyslot Cm add
-sets it when a slot is created, and
+sets it when a slot is created,
 .Nm zfs Cm keyslot Cm set Fl S Ar n
-changes it in place
+changes it in place, and
+.Nm zfs Cm keyslot Cm rewrap Fl S Ar n
+writes it together with the slot's new material
 .Po see
 .Xr zfs-keyslot 8
 .Pc ;
 .Nm zfs Cm set
 also accepts it directly.
 It is sent and received with
-.Nm zfs Cm send Fl p ,
-and changes are authorized by the
+.Nm zfs Cm send Fl p .
+Changes made with
+.Nm zfs Cm set
+and
+.Nm zfs Cm keyslot Cm set
+are authorized by the
 .Sy keylocation
-permission.
+permission, while adding or rewrapping a slot requires
+.Sy keyslot
+.Po see
+.Xr zfs-keyslot 8
+.Pc .
 .It Sy pbkdf2iters Ns = Ns Ar iterations
 Controls the number of PBKDF2 iterations that a
 .Sy passphrase
