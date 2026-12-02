@@ -55,8 +55,7 @@ function cleanup
 	restore_tunable L2ARC_NOPREFETCH
 	restore_tunable L2ARC_DWPD_LIMIT
 	restore_tunable L2ARC_EXT_HEADROOM_PCT
-	restore_tunable ARC_MIN
-	restore_tunable ARC_MAX
+	restore_arc_limits
 }
 log_onexit cleanup
 
@@ -65,8 +64,7 @@ save_tunable L2ARC_WRITE_MAX
 save_tunable L2ARC_NOPREFETCH
 save_tunable L2ARC_DWPD_LIMIT
 save_tunable L2ARC_EXT_HEADROOM_PCT
-save_tunable ARC_MIN
-save_tunable ARC_MAX
+save_arc_limits
 
 # Test parameters — cache_sz and write_max are chosen so that total writes
 # per phase stay below the global marker reset threshold
@@ -85,8 +83,7 @@ log_must set_tunable32 L2ARC_WRITE_MAX $((4 * 1024 * 1024))
 log_must set_tunable32 L2ARC_NOPREFETCH 0
 
 # Configure arc_max so L2ARC >= arc_c_max * 2 threshold for persistent markers
-log_must set_tunable64 ARC_MAX $((arc_max_mb * 1024 * 1024))
-log_must set_tunable64 ARC_MIN $((200 * 1024 * 1024))
+log_must set_arc_limits $((200 * 1024 * 1024)) $((arc_max_mb * 1024 * 1024))
 
 #
 # Attach the cache devices named in $@ and leave the bytes L2ARC wrote

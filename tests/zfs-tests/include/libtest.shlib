@@ -3662,6 +3662,63 @@ function restore_tunable
 }
 
 #
+# Writing 0 (the default) to zfs_arc_max or zfs_arc_min does not change the
+# ARC's limits back, so restore_tunable alone does not undo a change to them.
+# save_arc_limits saves the tunables and the ARC's actual limits;
+# restore_arc_limits sets the actual limits back first, then the tunables.
+# If it cannot set the limits, it keeps them saved and returns the error.
+#
+function save_arc_limits
+{
+	save_tunable ARC_MAX
+	save_tunable ARC_MIN
+	# Like save_tunable, keep an earlier save that was never restored.
+	[[ -e $TEST_BASE_DIR/tunable-arc_c_max ]] ||
+	    kstat arcstats.c_max > $TEST_BASE_DIR/tunable-arc_c_max
+	[[ -e $TEST_BASE_DIR/tunable-arc_c_min ]] ||
+	    kstat arcstats.c_min > $TEST_BASE_DIR/tunable-arc_c_min
+}
+
+function restore_arc_limits
+{
+	if [[ -s $TEST_BASE_DIR/tunable-arc_c_min &&
+	    -s $TEST_BASE_DIR/tunable-arc_c_max ]]; then
+		set_arc_limits $(<$TEST_BASE_DIR/tunable-arc_c_min) \
+		    $(<$TEST_BASE_DIR/tunable-arc_c_max) || return $?
+	fi
+	rm -f $TEST_BASE_DIR/tunable-arc_c_max $TEST_BASE_DIR/tunable-arc_c_min
+	# The ARC can reject writing back a maximum equal to its minimum,
+	# so write back only a tunable that changed.
+	typeset t
+	for t in ARC_MAX ARC_MIN; do
+		if [[ -e $TEST_BASE_DIR/tunable-$t &&
+		    $(<$TEST_BASE_DIR/tunable-$t) == $(get_tunable $t) ]]; then
+			rm $TEST_BASE_DIR/tunable-$t
+		else
+			restore_tunable $t || return $?
+		fi
+	done
+}
+
+#
+# Set the ARC's minimum and maximum size to $1 and $2, where $1 <= $2.  The
+# ARC rejects or ignores a maximum at or below its current minimum and a
+# minimum above its current maximum, so set the maximum first, after lowering
+# the minimum out of its way if needed.
+#
+function set_arc_limits
+{
+	typeset min=$1
+	typeset max=$2
+
+	if (( max <= $(kstat arcstats.c_min) )); then
+		# The smallest minimum the ARC accepts (2 << SPA_MAXBLOCKSHIFT)
+		set_tunable64 ARC_MIN $((32 * 1024 * 1024)) || return $?
+	fi
+	set_tunable64 ARC_MAX $max && set_tunable64 ARC_MIN $min
+}
+
+#
 # Get a global system tunable
 #
 # $1 tunable name (use a NAME defined in tunables.cfg)
