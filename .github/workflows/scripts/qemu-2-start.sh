@@ -52,6 +52,9 @@ case "$OS" in
     ;;
   alpine3-24*)
     OSNAME="Alpine Linux 3.24.4"
+    if [[ "$OS" =~ -([0-9]+)of([0-9]+)$ ]]; then
+      OSNAME="$OSNAME (${BASH_REMATCH[1]}/${BASH_REMATCH[2]})"
+    fi
     # Alpine Linux v3.22 and v3.23 are unknown to osinfo as of 2025-12-26.
     OSv="alpinelinux3.21"
     URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2"

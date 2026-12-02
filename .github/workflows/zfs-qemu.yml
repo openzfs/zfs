@@ -14,7 +14,7 @@ on:
         type: string
         required: false
         default: ""
-        description: "(optional) Only run on this specific OS (like 'fedora44' or 'alpine3-24')"
+        description: "(optional) Only run on this specific OS (like 'fedora44' or 'alpine3-24-1of2')"
 
 concurrency:
   group: >-
@@ -67,7 +67,7 @@ jobs:
             ;;
           *)
             # default list
-            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-24", "debian12", "debian13", "fedora43", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-1r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
+            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-24-1of2", "alpine3-24-2of2", "debian12", "debian13", "fedora43", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-1r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
             ;;
           esac
 

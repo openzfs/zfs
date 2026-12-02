@@ -118,9 +118,22 @@ if [ -z ${1:-} ]; then
   TESTS='$HOME/zfs/.github/workflows/scripts/qemu-6-tests.sh'
   date "+%s" > /tmp/tsstart
 
+  shard=1
+  shards=1
+  if [[ "$OS" =~ -([0-9]+)of([0-9]+)$ ]]; then
+    shard="${BASH_REMATCH[1]}"
+    shards="${BASH_REMATCH[2]}"
+    if [ "$shard" -lt 1 ] || [ "$shard" -gt "$shards" ]; then
+      echo "Invalid OS shard specification: $OS" >&2
+      exit 1
+    fi
+  fi
+  total_shards=$((VMs * shards))
+
   for ((i=1; i<=VMs; i++)); do
     echo 0 > /tmp/ctr-vm${i}
     IP="192.168.122.1$i"
+    shard_num=$(((shard - 1) * VMs + i))
 
     # We do an additional test build of Lustre against ZFS if we're vm2
     # on almalinux*.  At the time of writing, the vm2 tests were
@@ -131,14 +144,14 @@ if [ -z ${1:-} ]; then
     # kernel built-in on Fedora.  Again, we do it on vm2 to exploit vm2's
     # early finish time.
     extra=""
-    if [[ "$OS" == almalinux* ]] && [[ "$i" == "2" ]] ; then
+    if [ "$shard" -eq 1 ] && [[ "$OS" == almalinux* ]] && [[ "$i" == "2" ]] ; then
         extra="--lustre"
-    elif [[ "$OS" == fedora* ]] && [[ "$i" == "2" ]] ; then
+    elif [ "$shard" -eq 1 ] && [[ "$OS" == fedora* ]] && [[ "$i" == "2" ]] ; then
         extra="--builtin"
     fi
 
     daemonize -c /var/tmp -p vm${i}.pid -o vm${i}log.txt -- \
-      $SSH zfs@$IP $TESTS $OS $i $VMs $extra $CI_TYPE
+      $SSH zfs@$IP $TESTS $OS $shard_num $total_shards $extra $CI_TYPE
     # handly line by line and add info prefix
     stdbuf -oL tail -fq vm${i}log.txt \
       | while read -r line; do prefix "$i" "$line" "$VMs"; done &
