@@ -711,9 +711,20 @@ jobs:
                   }
                 }
               }' 50 |
-          jq -r --arg l "$label" --arg cutoff "$cutoff" '.number as $n |
+          # A commit date keeps its committer's offset, which makes it
+          # compare wrongly with the other dates, all in UTC.
+          jq -r --arg l "$label" --arg cutoff "$cutoff" '
+              def utc: if . == null or endswith("Z") then . else
+                  capture("^(?<t>.{19})(?<s>[+-])(?<h>[0-9]{2}):?" +
+                      "(?<m>[0-9]{2})$") as $o |
+                  ($o.t + "Z" | fromdateiso8601) -
+                  (if $o.s == "+" then 1 else -1 end) *
+                  (($o.h | tonumber) * 3600 + ($o.m | tonumber) * 60) |
+                  todate end;
+              .number as $n |
               [.timelineItems.nodes[] | {type: .__typename,
-                  at: (.createdAt // .submittedAt // .commit.committedDate),
+                  at: (.createdAt // .submittedAt //
+                      (.commit.committedDate | utc)),
                   bot: ((.author // .actor).__typename == "Bot"),
                   label: .label.name} | select(.at != null)] as $t |
               ([.createdAt] + [$t[] | select(.label == null and (.bot | not)) |
