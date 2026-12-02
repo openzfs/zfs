@@ -36,7 +36,6 @@ from subprocess import PIPE
 from subprocess import Popen
 from subprocess import check_output
 from subprocess import run
-from tempfile import mkdtemp
 from threading import Timer
 from time import time, CLOCK_MONOTONIC
 from os.path import exists
@@ -946,9 +945,17 @@ class TestRun(object):
             old = os.umask(0)
             try:
                 os.makedirs(self.outputdir, mode=0o777, exist_ok=True)
-                self.outputdir = mkdtemp(prefix=self.timestamp + '-',
-                                         dir=self.outputdir)
-                os.chmod(self.outputdir, 0o777)
+                prefix = os.path.join(self.outputdir, self.timestamp)
+                path = prefix
+                suffix = 0
+                while True:
+                    try:
+                        os.mkdir(path, mode=0o777)
+                        break
+                    except FileExistsError:
+                        suffix += 1
+                        path = f'{prefix}-{suffix}'
+                self.outputdir = path
             finally:
                 os.umask(old)
             filename = os.path.join(self.outputdir, 'log')

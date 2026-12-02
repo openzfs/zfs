@@ -120,7 +120,8 @@ Otherwise user can set needed tags to run only specific tests.
 While the ZFS Test Suite is running, one informational line is printed at the
 end of each test, and a results summary is printed at the end of the run. The
 results summary includes the location of the complete logs, which is logged in
-the form `/var/tmp/test_results/<ISO 8601 date>-<unique suffix>`.
+the form `/var/tmp/test_results/<ISO 8601 date>`. If multiple runs start
+in the same second, later directories get suffixes `-1`, `-2`, and so on.
 A normal test run launched with the `zfs-tests.sh` wrapper script will look
 something like this:
 
@@ -154,7 +155,7 @@ something like this:
 
     Running Time:	02:35:33
     Percent passed:	95.6%
-    Log directory:	/var/tmp/test_results/20180515T054509-a1b2c3d4
+    Log directory:	/var/tmp/test_results/20180515T054509
 
 ### 4) Example of adding and running test-case (zpool_example)
 

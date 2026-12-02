@@ -146,7 +146,9 @@ will print one line on standard output at the conclusion
 of each test indicating the test name, result and elapsed time.
 Additionally, for each invocation of
 .Nm ,
-a unique directory is created with an ISO 8601 date prefix.
+a directory is created using the start timestamp.
+If that name already exists, a numeric suffix is appended, starting at
+.Sy -1 .
 Within this directory is a file named
 .Sy log
 containing all the
