@@ -280,6 +280,11 @@ tests = ['zfs_inherit_001_neg', 'zfs_inherit_002_neg', 'zfs_inherit_003_pos',
     'zfs_inherit_mountpoint']
 tags = ['functional', 'cli_root', 'zfs_inherit']
 
+[tests/functional/cli_root/zfs_keyslot]
+tests = ['zfs_keyslot_001_pos', 'zfs_keyslot_002_pos',
+    'zfs_keyslot_003_pos', 'zfs_keyslot_004_pos', 'zfs_keyslot_005_pos']
+tags = ['functional', 'cli_root', 'zfs_keyslot']
+
 [tests/functional/cli_root/zfs_list]
 tests = ['zfs_list_009_pos']
 tags = ['functional', 'cli_root', 'zfs_list']
@@ -306,7 +311,8 @@ tags = ['functional', 'cli_root', 'zfs_program']
 [tests/functional/cli_root/zfs_promote]
 tests = ['zfs_promote_001_pos', 'zfs_promote_002_pos', 'zfs_promote_003_pos',
     'zfs_promote_004_pos', 'zfs_promote_005_pos', 'zfs_promote_006_neg',
-    'zfs_promote_007_neg', 'zfs_promote_008_pos', 'zfs_promote_encryptionroot']
+    'zfs_promote_007_neg', 'zfs_promote_008_pos', 'zfs_promote_encryptionroot',
+    'zfs_promote_keyslots']
 tags = ['functional', 'cli_root', 'zfs_promote']
 
 [tests/functional/cli_root/zfs_property]
