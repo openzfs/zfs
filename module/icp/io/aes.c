@@ -105,38 +105,6 @@ aes_mod_fini(void)
 	return (0);
 }
 
-static int
-aes_check_mech_param(crypto_mechanism_t *mechanism, aes_ctx_t **ctx)
-{
-	void *p = NULL;
-	boolean_t param_required = B_TRUE;
-	size_t param_len;
-	void *(*alloc_fun)(int);
-	int rv = CRYPTO_SUCCESS;
-
-	switch (mechanism->cm_type) {
-	case AES_CCM_MECH_INFO_TYPE:
-		param_len = sizeof (CK_AES_CCM_PARAMS);
-		alloc_fun = ccm_alloc_ctx;
-		break;
-	case AES_GCM_MECH_INFO_TYPE:
-		param_len = sizeof (CK_AES_GCM_PARAMS);
-		alloc_fun = gcm_alloc_ctx;
-		break;
-	default:
-		__builtin_unreachable();
-	}
-	if (param_required && (mechanism->cm_param == NULL ||
-	    mechanism->cm_param_len != param_len)) {
-		rv = CRYPTO_MECHANISM_PARAM_INVALID;
-	}
-	if (ctx != NULL) {
-		p = (alloc_fun)(KM_SLEEP);
-		*ctx = p;
-	}
-	return (rv);
-}
-
 /*
  * Initialize key schedules for AES
  */
@@ -173,9 +141,6 @@ aes_encrypt_atomic(crypto_mechanism_t *mechanism,
 	memset(&aes_ctx, 0, sizeof (aes_ctx_t));
 
 	ASSERT(ciphertext != NULL);
-
-	if ((ret = aes_check_mech_param(mechanism, NULL)) != CRYPTO_SUCCESS)
-		return (ret);
 
 	ret = aes_common_init_ctx(&aes_ctx, template, mechanism, key,
 	    KM_SLEEP, B_TRUE);
@@ -272,9 +237,6 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 	memset(&aes_ctx, 0, sizeof (aes_ctx_t));
 
 	ASSERT(plaintext != NULL);
-
-	if ((ret = aes_check_mech_param(mechanism, NULL)) != CRYPTO_SUCCESS)
-		return (ret);
 
 	ret = aes_common_init_ctx(&aes_ctx, template, mechanism, key,
 	    KM_SLEEP, B_FALSE);
@@ -436,6 +398,20 @@ aes_common_init_ctx(aes_ctx_t *aes_ctx, crypto_spi_ctx_template_t *template,
 	int rv = CRYPTO_SUCCESS;
 	void *keysched;
 	size_t size = 0;
+	size_t param_len;
+
+	switch (mechanism->cm_type) {
+	case AES_CCM_MECH_INFO_TYPE:
+		param_len = sizeof (CK_AES_CCM_PARAMS);
+		break;
+	case AES_GCM_MECH_INFO_TYPE:
+		param_len = sizeof (CK_AES_GCM_PARAMS);
+		break;
+	default:
+		return (CRYPTO_MECHANISM_INVALID);
+	}
+	if (mechanism->cm_param == NULL || mechanism->cm_param_len != param_len)
+		return (CRYPTO_MECHANISM_PARAM_INVALID);
 
 	if (template == NULL) {
 		if ((keysched = aes_alloc_keysched(&size, kmflag)) == NULL)
@@ -458,19 +434,11 @@ aes_common_init_ctx(aes_ctx_t *aes_ctx, crypto_spi_ctx_template_t *template,
 
 	switch (mechanism->cm_type) {
 	case AES_CCM_MECH_INFO_TYPE:
-		if (mechanism->cm_param == NULL ||
-		    mechanism->cm_param_len != sizeof (CK_AES_CCM_PARAMS)) {
-			return (CRYPTO_MECHANISM_PARAM_INVALID);
-		}
 		rv = ccm_init_ctx((ccm_ctx_t *)aes_ctx, mechanism->cm_param,
 		    kmflag, is_encrypt_init, AES_BLOCK_LEN, aes_encrypt_block,
 		    aes_xor_block);
 		break;
 	case AES_GCM_MECH_INFO_TYPE:
-		if (mechanism->cm_param == NULL ||
-		    mechanism->cm_param_len != sizeof (CK_AES_GCM_PARAMS)) {
-			return (CRYPTO_MECHANISM_PARAM_INVALID);
-		}
 		rv = gcm_init_ctx((gcm_ctx_t *)aes_ctx, mechanism->cm_param,
 		    AES_BLOCK_LEN, aes_encrypt_block, aes_copy_block,
 		    aes_xor_block);
