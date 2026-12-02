@@ -325,6 +325,9 @@ CMDLINE="console=tty0 console=ttyS0,115200n8"
 CMDLINE="$CMDLINE selinux=0"
 CMDLINE="$CMDLINE random.trust_cpu=on"
 CMDLINE="$CMDLINE no_timer_check"
+if [[ "$1" != *-mitigations* ]]; then
+  CMDLINE="$CMDLINE mitigations=off"
+fi
 case "$1" in
   almalinux*|centos*|fedora*)
     GRUB_CFG="/boot/grub2/grub.cfg"
