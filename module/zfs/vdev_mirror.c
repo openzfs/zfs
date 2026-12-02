@@ -570,6 +570,52 @@ vdev_mirror_retry_compare(zio_t *zio, mirror_map_t *mm)
 }
 
 /*
+ * A scrub of a spare or replacing vdev under raidz or dRAID compares the
+ * copies of its children, having no block pointer to verify them with.  A
+ * child whose DTL says it lacks this txg, e.g. a device brought back before
+ * its resilver could start, is expected to hold a different, stale copy.
+ * Return the copy of a child which holds the txg rather than a stale one.
+ * If only stale copies differ from it, flag the ECKSUM so that the raidz
+ * layer repairs them without counting a checksum error.
+ */
+static abd_t *
+vdev_mirror_scrub_stale(zio_t *zio, mirror_map_t *mm, abd_t *best_abd)
+{
+	mirror_child_t *best = NULL, *uptodate = NULL;
+
+	for (int c = 0; c < mm->mm_children; c++) {
+		mirror_child_t *mc = &mm->mm_child[c];
+
+		if (mc->mc_error || !mc->mc_tried)
+			continue;
+		if (mc->mc_abd == best_abd)
+			best = mc;
+		if (!vdev_mirror_child_missing(mc, zio->io_txg, 1) &&
+		    (uptodate == NULL ||
+		    mc->mc_vd->vdev_ops == &vdev_draid_spare_ops))
+			uptodate = mc;
+	}
+
+	if (best == NULL || uptodate == NULL)
+		return (best_abd);
+	if (vdev_mirror_child_missing(best, zio->io_txg, 1))
+		best = uptodate;
+
+	for (int c = 0; c < mm->mm_children; c++) {
+		mirror_child_t *mc = &mm->mm_child[c];
+
+		if (mc->mc_error || !mc->mc_tried || mc == best)
+			continue;
+		if (abd_cmp(mc->mc_abd, best->mc_abd) != 0 &&
+		    !vdev_mirror_child_missing(mc, zio->io_txg, 1))
+			return (best->mc_abd);
+	}
+
+	zio->io_post |= ZIO_POST_STALE_CKSUM;
+	return (best->mc_abd);
+}
+
+/*
  * Try to find a vdev whose DTL doesn't contain the block we want to read
  * preferring vdevs based on determined load. If we can't, try the read on
  * any vdev we haven't already tried.
@@ -926,6 +972,9 @@ vdev_mirror_io_done(zio_t *zio)
 			ASSERT(zio->io_vd->vdev_ops == &vdev_replacing_ops ||
 			    zio->io_vd->vdev_ops == &vdev_spare_ops);
 
+			/* A flag set by a child's comparison is not ours. */
+			zio->io_post &= ~ZIO_POST_STALE_CKSUM;
+
 			abd_t *pref_abd = NULL;
 			abd_t *last_abd = mm->mm_child[last_good_copy].mc_abd;
 			for (c = 0; c <= last_good_copy; c++) {
@@ -995,6 +1044,9 @@ vdev_mirror_io_done(zio_t *zio)
 					    (u_longlong_t)zio->io_txg,
 					    best_rank == 1);
 				}
+			} else if (zio->io_error == ECKSUM) {
+				pref_abd = vdev_mirror_scrub_stale(zio, mm,
+				    pref_abd != NULL ? pref_abd : best_abd);
 			}
 			if (pref_abd)
 				best_abd = pref_abd;
