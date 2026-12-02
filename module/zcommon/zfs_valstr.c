@@ -220,6 +220,7 @@ _VALSTR_BITFIELD_IMPL(zio_flag,
 	{ '.', "NP", "NOPWRITE" },
 	{ '.', "EX", "REEXECUTED" },
 	{ '.', "DG", "DELEGATED" },
+	{ '.', "SR", "REPAIR_STALE" },
 )
 /* END CSTYLED */
 
