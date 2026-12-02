@@ -28,12 +28,17 @@ BEGIN {
 	total=0;
 }
 
+# Reset state at the start of each input file
+FNR == 1 { state = "" }
+
 # Skip empty lines
 /^\s*$/{next}
 
-# Skip Configuration and Test lines
+# Skip Configuration, Cleanup, and Test lines
 /^Test:/{state=""; next}
 /Configuration/{state="";next}
+/--- Cleanup ---/{state=""; next}
+/Log directory:/{state=""; next}
 
 # When we see "test-runner.py" stop saving config lines, and
 # save test runner lines
@@ -104,7 +109,7 @@ BEGIN {
 		unexpected_pass_lines[upl] = $0
 		upl++
 	}
-	if (state == "unexpected_lines") {
+	if (state == "unexpected_lines" && /^    /) {
 		unexpected_lines[ul] = $0
 		ul++
 	}
