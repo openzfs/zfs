@@ -32,26 +32,24 @@ function cleanup
 		log_must zinject -c "$fault"
 	done
 	poolexists "$TESTPOOL1" && destroy_pool "$TESTPOOL1"
-	log_must set_tunable32 SCAN_SUSPEND_PROGRESS "$scan_suspend"
-	log_must set_tunable32 REBUILD_SCRUB_ENABLED "$rebuild_scrub"
-	log_must set_tunable64 REBUILD_VDEV_LIMIT "$rebuild_limit"
-	log_must set_tunable32 VDEV_MIN_MS_COUNT "$ms_count"
+	for tunable in "${saved[@]}"; do
+		log_must restore_tunable "$tunable"
+	done
 	rm -rf "$workdir"
 }
 
 log_assert "Rebuild cleanup does not scan after detaching the only stale device"
-scan_suspend=$(get_tunable SCAN_SUSPEND_PROGRESS) ||
-    log_fail "cannot read SCAN_SUSPEND_PROGRESS"
-rebuild_scrub=$(get_tunable REBUILD_SCRUB_ENABLED) ||
-    log_fail "cannot read REBUILD_SCRUB_ENABLED"
-rebuild_limit=$(get_tunable REBUILD_VDEV_LIMIT) ||
-    log_fail "cannot read REBUILD_VDEV_LIMIT"
-ms_count=$(get_tunable VDEV_MIN_MS_COUNT) ||
-    log_fail "cannot read VDEV_MIN_MS_COUNT"
 workdir=$(mktemp -d "$TEST_BASE_DIR/rebuild_detach.XXXXXX") ||
     log_fail "cannot create test directory"
 typeset -a faults
+typeset -a saved
 log_onexit cleanup
+for tunable in SCAN_SUSPEND_PROGRESS REBUILD_SCRUB_ENABLED \
+    REBUILD_VDEV_LIMIT VDEV_MIN_MS_COUNT TXG_TIMEOUT; do
+	log_must save_tunable "$tunable"
+	saved+=("$tunable")
+done
+log_must set_tunable32 TXG_TIMEOUT 1
 log_must set_tunable32 REBUILD_SCRUB_ENABLED 0
 log_must set_tunable64 REBUILD_VDEV_LIMIT $((1024 * 1024))
 log_must set_tunable32 VDEV_MIN_MS_COUNT 2
@@ -74,7 +72,7 @@ last_metaslab=$((1 << ms_shift))
 log_must set_tunable32 SCAN_SUSPEND_PROGRESS 1
 log_must zpool replace -s "$TESTPOOL1" "$workdir/disk0" "$workdir/disk2"
 for disk in 0 1; do
-	fault=$(zinject -q -d "$workdir/disk$disk" -D 1000:1 \
+	fault=$(zinject -q -d "$workdir/disk$disk" -D 250:1 \
 	    -T read "$TESTPOOL1") || log_fail "cannot delay rebuild reads"
 	faults+=("$fault")
 done

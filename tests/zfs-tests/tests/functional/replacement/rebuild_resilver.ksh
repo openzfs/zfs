@@ -33,9 +33,9 @@ function cleanup
 	[[ -n "$fault" ]] && log_must zinject -c "$fault"
 	[[ -n "$sync_pid" ]] && wait "$sync_pid"
 	destroy_pool "$TESTPOOL1"
-	log_must set_tunable32 SCAN_SUSPEND_PROGRESS "$scan_suspend"
-	log_must set_tunable32 REBUILD_SCRUB_ENABLED "$rebuild_scrub"
-	log_must set_tunable32 VDEV_MIN_MS_COUNT "$ms_count"
+	for tunable in "${saved[@]}"; do
+		log_must restore_tunable "$tunable"
+	done
 	rm -rf "$workdir"
 }
 
@@ -46,15 +46,16 @@ function sync_delayed
 }
 
 log_assert "Rebuild completion and cancellation resume outstanding healing"
-scan_suspend=$(get_tunable SCAN_SUSPEND_PROGRESS) ||
-    log_fail "cannot read SCAN_SUSPEND_PROGRESS"
-rebuild_scrub=$(get_tunable REBUILD_SCRUB_ENABLED) ||
-    log_fail "cannot read REBUILD_SCRUB_ENABLED"
-ms_count=$(get_tunable VDEV_MIN_MS_COUNT) ||
-    log_fail "cannot read VDEV_MIN_MS_COUNT"
 workdir=$(mktemp -d "$TEST_BASE_DIR/rebuild_resilver.XXXXXX") ||
     log_fail "cannot create test directory"
+typeset -a saved
 log_onexit cleanup
+for tunable in SCAN_SUSPEND_PROGRESS REBUILD_SCRUB_ENABLED \
+    VDEV_MIN_MS_COUNT TXG_TIMEOUT; do
+	log_must save_tunable "$tunable"
+	saved+=("$tunable")
+done
+log_must set_tunable32 TXG_TIMEOUT 1
 # Use two metaslabs per vdev to align the workers' final I/O waits.
 log_must set_tunable32 VDEV_MIN_MS_COUNT 2
 log_must truncate -s 600M "$workdir"/disk{0..5}
