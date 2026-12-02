@@ -5444,10 +5444,9 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 		break;
 
 	case ZFS_PROP_ZONED_UID:
-		if (nvpair_type(pair) == DATA_TYPE_UINT64)
-			VERIFY0(nvpair_value_uint64(pair, &intval));
-		else
-			intval = 0;
+		/* Only a nonzero assignment needs a namespace owner. */
+		if (nvpair_value_uint64(pair, &intval) != 0 || intval == 0)
+			break;
 		err = zone_dataset_uid_check(cr, intval);
 		if (err == ENXIO)
 			return (SET_ERROR(ZFS_ERR_NO_USER_NS_SUPPORT));

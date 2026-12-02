@@ -2273,6 +2273,8 @@ each dataset subtree.
 A value of
 .Sy 0
 set directly on a dataset prevents an inherited delegation from crossing it.
+An invalid stored UID also blocks delegation from an ancestor; it grants
+no namespace authority over the subtree.
 Inheriting the property removes the local override and restores the value
 from the nearest ancestor, or the default value when no ancestor sets it.
 See
