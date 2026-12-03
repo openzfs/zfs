@@ -155,7 +155,8 @@ jobs:
 
     - name: Start build machine
       if: env.REUSED_JOB == ''
-      timeout-minutes: 20
+      # The CURRENT fallback downloads a full test image from FreeBSD CI.
+      timeout-minutes: ${{ matrix.os == 'freebsd16-0c' && 90 || 20 }}
       run: .github/workflows/scripts/qemu-2-start.sh ${{ matrix.os }}
 
     - name: Install dependencies

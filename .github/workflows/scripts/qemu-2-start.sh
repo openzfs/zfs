@@ -16,6 +16,7 @@ OSv=$OS
 FREEBSD_REL="https://download.freebsd.org/releases/CI-IMAGES"
 FREEBSD_SNAP="https://download.freebsd.org/snapshots/CI-IMAGES"
 URLxz=""
+ci_revision=""
 
 # Ubuntu mirrors
 UBMIRROR="https://cloud-images.ubuntu.com"
@@ -257,12 +258,29 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
   URLxz=$(wget --accept "*.raw.xz" --spider -np --recursive  --no-verbose \
     $(dirname $(dirname $URLxz)) 2>&1  | awk '/200 OK/{print $(NF-2)}' | \
     sort -n | tail -n 1)
-  echo "Couldn't download FreeBSD raw.xz.  Trying fallback snapshot $URLxz"
-  curl --fail -LSs -o $IMG $URLxz
+  if [ -n "$URLxz" ]; then
+    echo "Couldn't download FreeBSD raw.xz.  Trying fallback snapshot $URLxz"
+    curl --fail -LSs -o "$IMG" "$URLxz"
+  elif [ "$OS" = freebsd16-0c ]; then
+    # FreeBSD CI publishes a test VM even when there are no release snapshots.
+    ci_url=https://artifact.ci.freebsd.org/snapshot/main
+    ci_revision=$(curl --fail -LSs "$ci_url/latest_testvm/amd64/amd64/revision.txt")
+    [[ "$ci_revision" =~ ^[0-9a-f]{40}$ ]]
+    echo "Using FreeBSD CI test image at $ci_revision"
+    image_url="$ci_url/$ci_revision/amd64/amd64/disk-test.img.zst"
+    axel -p -n 8 -o "$IMG.zst" "$image_url" ||
+      curl --fail -LSs --retry 3 -o "$IMG.zst" "$image_url"
+    mv "$IMG.zst" "$IMG"
+  else
+    echo "No FreeBSD snapshot image found for $OS" >&2
+    exit 1
+  fi
 fi
 
 echo "Importing VM image to zvol..."
-if [ ! -z "$URLxz" ]; then
+if [ -n "$ci_revision" ]; then
+  (set -o pipefail; zstdcat "$IMG" | sudo dd of="$DISK" bs=4M)
+elif [ ! -z "$URLxz" ]; then
   xzcat -T0 $IMG | sudo dd of=$DISK bs=4M
 else
   sudo qemu-img dd -f qcow2 -O raw if=$IMG of=$DISK bs=4M
@@ -270,6 +288,25 @@ fi
 rm -f $IMG
 
 PUBKEY=$(cat ~/.ssh/id_ed25519.pub)
+if [ -n "$ci_revision" ]; then
+  # The FreeBSD CI guest runs run.sh from a tar archive on its second disk.
+  # Only the build VM needs it. Its clones boot with cloud-init below.
+  cat > /mnt/tests/run.sh <<'EOF'
+#!/bin/sh
+set -eu
+install -d -m 700 /root/.ssh
+install -m 600 /meta/id_ed25519.pub /root/.ssh/authorized_keys
+# Leave the base system's ZFS module unloaded on the build and test boots.
+sysrc kld_list="" ifconfig_vtnet0=SYNCDHCP sshd_enable=YES \
+    sshd_flags="-o PermitRootLogin=prohibit-password"
+service growfs onestart
+service netif restart vtnet0
+service sshd start
+EOF
+  tar --format=ustar -cf /mnt/tests/freebsd-ci.tar -C /mnt/tests run.sh \
+    -C "$HOME/.ssh" id_ed25519.pub
+  OPTS=(--disk path=/mnt/tests/freebsd-ci.tar,bus=virtio,format=raw)
+fi
 if [ ${OS:0:7} != "freebsd" ]; then
   cat <<EOF > /tmp/user-data
 #cloud-config
@@ -378,12 +415,15 @@ else
     ssh 2>/dev/null root@vm0 true && break
     sleep 1
   done
-  if [ -s ~/src.txz ]; then
+  if [ -z "$ci_revision" ] && [ -s ~/src.txz ]; then
     scp ~/src.txz "root@vm0:/tmp/src.txz"
     ssh root@vm0 'tar -C / -zxf /tmp/src.txz'
   else
-    revision=$(ssh root@vm0 'uname -v' | \
-      sed -nE 's/.*-n[0-9]+-([0-9a-f]{12,40}):.*/\1/p')
+    revision=$ci_revision
+    if [ -z "$revision" ]; then
+      revision=$(ssh root@vm0 'uname -v' | \
+        sed -nE 's/.*-n[0-9]+-([0-9a-f]{12,40}):.*/\1/p')
+    fi
     test -n "$revision"
     curl --fail -LSs -o ~/src.tar.gz \
       "https://github.com/freebsd/freebsd-src/archive/$revision.tar.gz"
