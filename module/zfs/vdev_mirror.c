@@ -927,22 +927,26 @@ vdev_mirror_io_done(zio_t *zio)
 			    zio->io_vd->vdev_ops == &vdev_spare_ops);
 
 			abd_t *pref_abd = NULL;
-			for (c = 0; c < last_good_copy; c++) {
+			abd_t *last_abd = mm->mm_child[last_good_copy].mc_abd;
+			for (c = 0; c <= last_good_copy; c++) {
 				mc = &mm->mm_child[c];
 				if (mc->mc_error || !mc->mc_tried)
 					continue;
 
-				if (abd_cmp(mc->mc_abd, best_abd) != 0)
+				if (c < last_good_copy &&
+				    abd_cmp(mc->mc_abd, last_abd) != 0)
 					zio->io_error = SET_ERROR(ECKSUM);
 
 				/*
-				 * The distributed spare is always prefered
-				 * by vdev_mirror_child_select() so it's
-				 * considered to be the best candidate.
+				 * vdev_mirror_child_select() prefers a
+				 * distributed spare which holds this txg,
+				 * so treat its copy as the best candidate.
 				 */
 				if (pref_abd == NULL &&
 				    mc->mc_vd->vdev_ops ==
-				    &vdev_draid_spare_ops)
+				    &vdev_draid_spare_ops &&
+				    !vdev_mirror_child_missing(mc,
+				    zio->io_txg, 1))
 					pref_abd = mc->mc_abd;
 
 				/*
