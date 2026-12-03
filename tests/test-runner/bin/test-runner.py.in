@@ -302,7 +302,7 @@ echo "##### /proc/sysrq-trigger stack #####"
         # glibc (at least) will not pass TMPDIR through to setuid programs.
         # if set, arrange for it to be reset before running the target cmd
         tmpdir = os.getenv('TMPDIR')
-        ret = [SUDO, '-E', '-u', user]
+        ret = [SUDO, '--preserve-env=' + ','.join(os.environ), '-u', user]
         if tmpdir:
             ret.extend(['env', 'TMPDIR=%s' % tmpdir])
         ret.append(cmd)

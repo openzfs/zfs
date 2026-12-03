@@ -3047,7 +3047,10 @@ function user_run
 	log_note "user: $user"
 	log_note "cmd: $*"
 
-	if ! sudo -Eu $user test -x $PATH ; then
+	typeset exported=$(typeset +x)
+	exported=${exported//$'\n'/,}
+
+	if ! sudo --preserve-env=$exported -u $user test -x $PATH ; then
 		log_note "-------------------------------------------------"
 		log_note "Warning: $user doesn't have permissions on $PATH"
 		log_note ""
@@ -3072,7 +3075,7 @@ function user_run
 	typeset out=$TEST_BASE_DIR/out
 	typeset err=$TEST_BASE_DIR/err
 
-	sudo -Eu $user \
+	sudo --preserve-env=$exported -u $user \
 	    env PATH="$PATH" ZTS_LOG_SUPPRESS_TIMESTAMP=1 \
 	    ksh <<<"$*" >$out 2>$err
 	typeset res=$?

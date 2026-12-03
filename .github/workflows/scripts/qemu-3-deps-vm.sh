@@ -252,10 +252,6 @@ case "$1" in
     sudo apt-get install -yq linux-tools-common
     sudo apt-get install -yq dh-sequence-dkms
 
-    # Replace sudo-rs with sudo for now because the Rust version
-    # does not support -E to preserve the entire environment
-    sudo update-alternatives --set sudo /usr/bin/sudo.ws
-
     echo "##[endgroup]"
     echo "##[group]Delete Ubuntu OpenZFS modules"
     for i in $(find /lib/modules -name zfs -type d); do sudo rm -rvf $i; done

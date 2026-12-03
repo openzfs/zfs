@@ -33,7 +33,7 @@ run(const char *op)
 {
 	int ret;
 	char buf[50];
-	sprintf(buf, "sudo -E zpool %s $TESTPOOL", op);
+	sprintf(buf, "zpool %s $TESTPOOL", op);
 	if ((ret = system(buf)) != 0) {
 		int e = errno;
 
