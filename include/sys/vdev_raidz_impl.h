@@ -145,6 +145,8 @@ typedef struct raidz_map {
 	zfs_locked_range_t *rm_lr;
 	const raidz_impl_ops_t *rm_ops;	/* RAIDZ math operations */
 	raidz_col_t *rm_phys_col;	/* if non-NULL, read i/o aggregation */
+	int rm_width_retry;		/* other widths tried for this read */
+	struct raidz_map *rm_first_map;	/* first map of a width retry */
 	raidz_row_t *rm_row[];		/* flexible array of rows */
 } raidz_map_t;
 
