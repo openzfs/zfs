@@ -31,7 +31,6 @@
 log_assert "Verify that we don't use large gang headers on small-ashift pools".
 
 log_onexit cleanup
-preamble
 
 log_must truncate -s $MINVDEVSIZE $FILE_VDEVS
 log_must zpool create -f -o ashift=9 -o feature@dynamic_gang_header=enabled \
