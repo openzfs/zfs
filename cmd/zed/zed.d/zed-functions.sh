@@ -36,7 +36,7 @@ zed_check_cmd()
 
     for cmd; do
         if ! command -v "${cmd}" >/dev/null 2>&1; then
-            zed_log_err "\"${cmd}\" not installed"
+            zed_log_err "cannot find \"${cmd}\" (PATH=${PATH})"
             rv=$((rv + 1))
         fi
     done
