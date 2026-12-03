@@ -961,13 +961,25 @@ vdev_alloc(spa_t *spa, vdev_t **vdp, nvlist_t *nv, vdev_t *parent, uint_t id,
 	/*
 	 * ZPOOL_CONFIG_AUX_STATE = "external" means we previously forced a
 	 * fault on a vdev and want it to persist across imports (like with
-	 * zpool offline -f).
+	 * zpool offline -f).  A config that marks the vdev degraded and not
+	 * faulted is from a vdev that vdev_fault() degraded instead, because
+	 * it had the only valid copy of the data.  Don't fault it here
+	 * either.
 	 */
 	rc = nvlist_lookup_string(nv, ZPOOL_CONFIG_AUX_STATE, &tmp);
 	if (rc == 0 && tmp != NULL && strcmp(tmp, "external") == 0) {
-		vd->vdev_stat.vs_aux = VDEV_AUX_EXTERNAL;
-		vd->vdev_faulted = 1;
-		vd->vdev_label_aux = VDEV_AUX_EXTERNAL;
+		uint64_t faulted = 0;
+		uint64_t degraded = 0;
+
+		(void) nvlist_lookup_uint64(nv, ZPOOL_CONFIG_FAULTED,
+		    &faulted);
+		(void) nvlist_lookup_uint64(nv, ZPOOL_CONFIG_DEGRADED,
+		    &degraded);
+		if (faulted != 0 || degraded == 0) {
+			vd->vdev_stat.vs_aux = VDEV_AUX_EXTERNAL;
+			vd->vdev_faulted = 1;
+			vd->vdev_label_aux = VDEV_AUX_EXTERNAL;
+		}
 	}
 
 	if (nvlist_lookup_string(nv, ZPOOL_CONFIG_DEVID, &tmp) == 0)
@@ -4620,6 +4632,9 @@ vdev_fault(spa_t *spa, uint64_t guid, vdev_aux_t aux)
 		 * by setting vd.vdev_stat.vs_aux to VDEV_AUX_EXTERNAL.  This
 		 * tells vdev_config_generate() (which gets run later) to set
 		 * ZPOOL_CONFIG_AUX_STATE to "external" in the nvlist.
+		 *
+		 * A vdev that is degraded below instead of being faulted is
+		 * not written as "external", and is not faulted at import.
 		 */
 		vd->vdev_stat.vs_aux = VDEV_AUX_EXTERNAL;
 		vd->vdev_tmpoffline = B_FALSE;
