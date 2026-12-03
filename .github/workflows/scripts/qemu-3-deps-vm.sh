@@ -213,6 +213,11 @@ case "$1" in
     echo "##[endgroup]"
     ;;
   fedora*)
+    # Fedora 43 can fail to validate the base repo's zchunk metadata.
+    # The fresh VM has no cached chunks to reuse on its first update.
+    if [ "$1" = "fedora43" ]; then
+      echo "zchunk=False" | sudo tee -a /etc/dnf/dnf.conf
+    fi
     rhel
     sudo dnf install -y libunwind-devel
 
