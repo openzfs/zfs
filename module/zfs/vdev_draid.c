@@ -1988,12 +1988,18 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 				rc->rc_allow_repair = 0;
 
 			/*
-			 * If this child is a distributed spare then the
-			 * offset might reside on the vdev being replaced.
-			 * In which case this data must be written to the
-			 * new device.  Failure to do so would result in
-			 * checksum errors when the old device is detached
-			 * and the pool is scrubbed.
+			 * If this child is a distributed spare, its data at
+			 * this offset is stored on another disk.  If that disk
+			 * is being replaced, the replacement needs a copy of
+			 * this data too, so force a repair of this column.
+			 * Otherwise a scrub will report checksum errors once
+			 * the old disk is detached.
+			 *
+			 * During a rebuild, the replacement may not hold this
+			 * data yet, so don't read the column: reconstruct it
+			 * from parity instead.  The disk the spare replaced
+			 * can't be read either, as without block txgs we
+			 * can't tell whether it holds this data.
 			 */
 			if ((svd = vdev_draid_find_spare(cvd)) != NULL) {
 				svd = vdev_draid_spare_get_child(svd,
@@ -2004,6 +2010,19 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 
 					if (vdev_draid_rebuilding(svd))
 						rc->rc_allow_repair = 1;
+
+					if (zio->io_priority ==
+					    ZIO_PRIORITY_REBUILD &&
+					    vdev_draid_rebuilding(svd)) {
+						if (c >= rr->rr_firstdatacol)
+							rr->rr_missingdata++;
+						else
+							rr->rr_missingparity++;
+						rc->rc_error =
+						    SET_ERROR(ESTALE);
+						rc->rc_skipped = 1;
+						continue;
+					}
 				}
 			}
 
