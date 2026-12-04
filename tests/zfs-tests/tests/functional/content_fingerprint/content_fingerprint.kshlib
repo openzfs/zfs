@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026, iXsystems, Inc.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+CFP_XATTR=trusted.zfs.content_fingerprint
+
+#
+# Print the content fingerprint of the file, or the name of the errno.
+#
+function cfp # file
+{
+	content_fingerprint get $1
+}
+
+#
+# Succeed if the argument is a fingerprint value rather than an errno name.
+#
+function cfp_valid
+{
+	[[ ${#1} -eq 64 && $1 == +([0-9a-f]) ]]
+}
+
+#
+# Sync the pool and set CFP to the fingerprint of the file, which must then
+# be available.  Call it directly, not in a command substitution, so that a
+# failure ends the test.
+#
+function cfp_synced # file [pool]
+{
+	log_must zpool sync ${2:-$TESTPOOL}
+	CFP=$(cfp $1)
+	cfp_valid $CFP || log_fail "$1: $CFP after zpool sync"
+}
+
+#
+# Fail unless the fingerprint of the file is the value or errno name given.
+#
+function cfp_expect # expected file
+{
+	typeset v=$(cfp $2)
+
+	[[ $v == $1 ]] || log_fail "$2: expected $1, got $v"
+}
+
+#
+# Keep txgs open until the test syncs them, so that dirty state can be
+# observed.  Frees, scrubs and resilvers sync txgs back to back, so wait for
+# them first; the sync makes the new timeout apply at once.
+#
+function cfp_hold_txgs # pool
+{
+	save_tunable TXG_TIMEOUT
+	log_must set_tunable64 TXG_TIMEOUT 3600
+	log_must zpool wait -t free,resilver,scrub $1
+	log_must zpool sync -f $1
+}
+
+function cfp_release_txgs
+{
+	restore_tunable TXG_TIMEOUT
+}
+
+#
+# Start "content_fingerprint hold" on a file in the background and wait
+# until it has touched every page.
+#
+function cfp_hold # file r|w
+{
+	typeset ready=$TEST_BASE_DIR/cfp_hold.ready.$$
+
+	rm -f $ready
+	content_fingerprint hold $1 $2 $ready &
+	CFP_HOLD_PID=$!
+	typeset -i i=0
+	while [[ ! -e $ready ]]; do
+		if ((i++ >= 100)); then
+			cfp_unhold
+			log_fail "content_fingerprint hold $1 $2"
+		fi
+		sleep 0.1
+	done
+	rm -f $ready
+}
+
+function cfp_unhold
+{
+	if [[ -n $CFP_HOLD_PID ]]; then
+		kill -TERM $CFP_HOLD_PID
+		wait $CFP_HOLD_PID
+		CFP_HOLD_PID=""
+	fi
+}
+
+#
+# Invert one byte of the file, so that its content certainly changes.
+#
+function cfp_flip # file offset
+{
+	python3 -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+off = int(sys.argv[2])
+b = os.pread(fd, 1, off)
+if len(b) != 1 or os.pwrite(fd, bytes([b[0] ^ 0xff]), off) != 1:
+    sys.exit("cannot flip byte %d of %s" % (off, sys.argv[1]))' "$1" "$2"
+}
+
+#
+# Punch a hole with fallocate(2).  The fallocate(1) command also calls
+# fsync(2), and the first fsync on a dataset syncs a txg to create the ZIL,
+# which would hide the dirty state a test wants to see.
+#
+function cfp_punch # file offset length
+{
+	python3 -c 'import ctypes, ctypes.util, os, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+libc.fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long,
+    ctypes.c_long]
+fd = os.open(sys.argv[1], os.O_WRONLY)
+# FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+if libc.fallocate(fd, 3, int(sys.argv[2]), int(sys.argv[3])) != 0:
+    sys.exit("fallocate: " + os.strerror(ctypes.get_errno()))' "$@"
+}

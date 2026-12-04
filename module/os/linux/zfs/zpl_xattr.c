@@ -1351,8 +1351,55 @@ static xattr_handler_t zpl_xattr_acl_default_handler = {
 
 #endif /* CONFIG_FS_POSIX_ACL */
 
+/*
+ * A read-only fingerprint of a regular file's content, computed by
+ * zfs_content_fingerprint() and never stored or listed.  It is not keyed and
+ * a block pointer can hold a small file's data, so it can disclose content and
+ * is reserved to CAP_SYS_ADMIN.  The name is in trusted.* so that the VFS
+ * makes that check on the caller, also when overlayfs reads it with its
+ * mounter's credentials.  This handler must precede the trusted.* prefix
+ * handler.
+ */
+#define	ZPL_XATTR_CONTENT_FINGERPRINT	"trusted.zfs.content_fingerprint"
+
+static int
+__zpl_xattr_content_fingerprint_get(struct inode *ip, const char *name,
+    void *value, size_t size)
+{
+	uint8_t fp[ZFS_CONTENT_FINGERPRINT_LEN];
+	fstrans_cookie_t cookie;
+	int error;
+
+	(void) name;
+	if (!capable(CAP_SYS_ADMIN))
+		return (-EACCES);
+	if (!S_ISREG(ip->i_mode))
+		return (-ENODATA);
+	if (size != 0 && size < sizeof (fp))
+		return (-ERANGE);
+
+	/* A size query fails like a read would. */
+	cookie = spl_fstrans_mark();
+	error = -zfs_content_fingerprint(ITOZ(ip), fp);
+	spl_fstrans_unmark(cookie);
+
+	if (error == 0) {
+		if (size != 0)
+			memcpy(value, fp, sizeof (fp));
+		error = sizeof (fp);
+	}
+	return (error);
+}
+ZPL_XATTR_GET_WRAPPER(zpl_xattr_content_fingerprint_get);
+
+static xattr_handler_t zpl_xattr_content_fingerprint_handler = {
+	.name	= ZPL_XATTR_CONTENT_FINGERPRINT,
+	.get	= zpl_xattr_content_fingerprint_get,
+};
+
 xattr_handler_t *zpl_xattr_handlers[] = {
 	&zpl_xattr_security_handler,
+	&zpl_xattr_content_fingerprint_handler,
 	&zpl_xattr_trusted_handler,
 	&zpl_xattr_user_handler,
 #ifdef CONFIG_FS_POSIX_ACL

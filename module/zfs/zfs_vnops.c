@@ -49,6 +49,7 @@
 #include <sys/brt.h>
 #include <sys/dbuf.h>
 #include <sys/policy.h>
+#include <sys/sha2.h>
 #include <sys/zfeature.h>
 #include <sys/zfs_vnops.h>
 #include <sys/zfs_quota.h>
@@ -193,6 +194,94 @@ zfs_holey(znode_t *zp, ulong_t cmd, loff_t *off)
 	return (error);
 }
 #endif /* SEEK_HOLE && SEEK_DATA */
+
+/*
+ * A fingerprint of a regular file's content: a SHA-256 of a format tag, the
+ * pool's GUID, the file's size, and the geometry and top-level block pointers
+ * of its data as last synced (dmu_object_data_root()).  A block pointer holds
+ * the address, the txgs and a checksum of what it points to, holds the data
+ * itself, or is a hole, so equal fingerprints from one pool mean equal bytes
+ * for data written with a checksum, along one history of the pool.  The size
+ * is the znode's, which writers change under the range lock.  See
+ * zfsconcepts(7) for the guarantees and their limits.
+ *
+ * Returns EAGAIN, without waiting, syncing or writing anything back, while
+ * the fingerprint could miss a change or name blocks that are not on disk.
+ */
+#define	ZFS_CONTENT_FINGERPRINT_FORMAT	0x313050464353465AULL	/* ZFSCFP01 */
+
+static void
+zfs_content_fingerprint_hash(znode_t *zp, uint64_t size,
+    const dmu_data_root_t *ddr, uint8_t *fp)
+{
+	uint64_t w[16];
+	zio_cksum_t zc;
+	SHA2_CTX ctx;
+
+	_Static_assert(ZFS_CONTENT_FINGERPRINT_LEN == sizeof (zc),
+	    "content fingerprint length mismatch");
+	_Static_assert(sizeof (w) == sizeof (ddr->ddr_blkptr[0]),
+	    "content fingerprint word count mismatch");
+
+	w[0] = LE_64(ZFS_CONTENT_FINGERPRINT_FORMAT);
+	w[1] = LE_64(spa_guid(dmu_objset_spa(ZTOZSB(zp)->z_os)));
+	w[2] = LE_64(size);
+	w[3] = LE_64(ddr->ddr_maxblkid);
+	w[4] = LE_64((uint64_t)ddr->ddr_datablkszsec |
+	    (uint64_t)ddr->ddr_nlevels << 16 |
+	    (uint64_t)ddr->ddr_nblkptr << 24 |
+	    (uint64_t)ddr->ddr_indblkshift << 32);
+
+	SHA2Init(SHA256, &ctx);
+	SHA2Update(&ctx, w, 5 * sizeof (uint64_t));
+	for (int i = 0; i < ddr->ddr_nblkptr; i++) {
+		for (int j = 0; j < 16; j++)
+			w[j] = LE_64(ddr->ddr_blkptr[i][j]);
+		SHA2Update(&ctx, w, sizeof (w));
+	}
+	/* SHA2Final() stores the digest as a byte string on every host. */
+	SHA2Final(&zc, &ctx);
+	memcpy(fp, &zc, sizeof (zc));
+}
+
+int
+zfs_content_fingerprint(znode_t *zp, uint8_t *fp)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	zfs_locked_range_t *lr;
+	dmu_data_root_t ddr;
+	uint64_t size;
+	int error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	ASSERT(S_ISREG(zp->z_mode));
+
+	lr = zfs_rangelock_tryenter(&zp->z_rangelock, 0, UINT64_MAX, RL_READER);
+	if (lr == NULL) {
+		error = SET_ERROR(EAGAIN);
+		goto out;
+	}
+	size = zp->z_size;
+	error = dmu_object_data_root(zfsvfs->z_os, zp->z_id, &ddr);
+	/*
+	 * A store through a mapping changes a cached page without the range
+	 * lock and reaches the data tree only through writeback, which takes
+	 * that lock.  The page is tagged dirty before the store and stays
+	 * dirty or under writeback until writeback has copied it, so if no
+	 * page is tagged after the root is copied, the root names the content.
+	 * A clean page holds what the data tree holds, as zfs_read() assumes.
+	 */
+	if (error == 0 && zn_has_dirty_cached_data(zp))
+		error = SET_ERROR(EAGAIN);
+	zfs_rangelock_exit(lr);
+
+	if (error == 0)
+		zfs_content_fingerprint_hash(zp, size, &ddr, fp);
+out:
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
 
 int
 zfs_access(znode_t *zp, int mode, int flag, cred_t *cr)

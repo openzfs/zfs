@@ -2853,6 +2853,84 @@ dmu_offset_next_nowait(objset_t *os, uint64_t object, boolean_t hole,
 	return (dmu_offset_next_impl(os, object, hole, off, B_FALSE));
 }
 
+/*
+ * Copy the top of an object's data tree as last synced, or return EAGAIN.
+ * The caller must keep the writers of the object's data away, as the ZPL
+ * does with a range lock over the whole file.  Dirtiers that take no range
+ * lock, such as the accounting upgrade, change nothing that is copied here.
+ *
+ * dnode_is_dirty() reports a dnode from the first change to its data in a
+ * txg until that txg's blocks are written and their pointers stored, so a
+ * clean dnode's top-level pointers are final.  Its dnode block may still be
+ * rewritten for another dnode, and after a device removal dbuf_remap() then
+ * rewrites the pointers, but only while db_data_pending is set under db_mtx.
+ *
+ * A dnode is clean before its txg's uberblock is written, and a txg lost in
+ * a crash is numbered again on the next import, which may put other data at
+ * the same address.  So refuse a top-level pointer born, logically or
+ * physically, above the last synced txg: a clone or a dedup hit keeps an
+ * older physical birth, and a dedup hit can add copies allocated in the new
+ * txg.  The top-level births bound the whole tree, since writing a block
+ * rewrites the indirect blocks above it in the same txg.  The size and the
+ * other dnode fields name no block and are not bounded.
+ *
+ * A frozen pool writes no uberblock past its freeze txg.  Read the synced
+ * txg first, so that a pool frozen between the two reads cannot lift the
+ * bound past its freeze txg.  A bound read early can only fail the check.
+ */
+int
+dmu_object_data_root(objset_t *os, uint64_t object, dmu_data_root_t *ddr)
+{
+	spa_t *spa = os->os_spa;
+	dnode_t *dn;
+	int err;
+
+	_Static_assert(sizeof (ddr->ddr_blkptr[0]) == sizeof (blkptr_t),
+	    "dmu_data_root_t block pointer size mismatch");
+	_Static_assert(DMU_DATA_ROOT_MAX_BLKPTR == DN_MAX_NBLKPTR,
+	    "dmu_data_root_t block pointer count mismatch");
+	ASSERT(!DMU_OBJECT_IS_SPECIAL(object));
+
+	err = dnode_hold(os, object, FTAG, &dn);
+	if (err != 0)
+		return (err);
+
+	dmu_buf_impl_t *db = dn->dn_dbuf;
+	if (dnode_is_dirty(dn)) {
+		err = SET_ERROR(EAGAIN);
+	} else {
+		uint64_t synced = spa_last_synced_txg(spa);
+		uint64_t frozen = spa_freeze_txg(spa);
+		uint64_t ondisk = MIN(synced, frozen);
+
+		mutex_enter(&db->db_mtx);
+		dnode_phys_t *dnp = dn->dn_phys;
+		if (db->db_data_pending != NULL) {
+			err = SET_ERROR(EAGAIN);
+		} else if (dnp->dn_nblkptr > DMU_DATA_ROOT_MAX_BLKPTR) {
+			err = SET_ERROR(EIO);
+		} else {
+			ddr->ddr_maxblkid = dnp->dn_maxblkid;
+			ddr->ddr_datablkszsec = dnp->dn_datablkszsec;
+			ddr->ddr_nlevels = dnp->dn_nlevels;
+			ddr->ddr_nblkptr = dnp->dn_nblkptr;
+			ddr->ddr_indblkshift = dnp->dn_indblkshift;
+			memcpy(ddr->ddr_blkptr, dnp->dn_blkptr,
+			    dnp->dn_nblkptr * sizeof (blkptr_t));
+			for (int i = 0; i < dnp->dn_nblkptr; i++) {
+				const blkptr_t *bp = &dnp->dn_blkptr[i];
+				if (MAX(BP_GET_LOGICAL_BIRTH(bp),
+				    BP_GET_PHYSICAL_BIRTH(bp)) > ondisk)
+					err = SET_ERROR(EAGAIN);
+			}
+		}
+		mutex_exit(&db->db_mtx);
+	}
+
+	dnode_rele(dn, FTAG);
+	return (err);
+}
+
 int
 dmu_read_l0_bps(objset_t *os, uint64_t object, uint64_t offset, uint64_t length,
     blkptr_t *bps, size_t *nbpsp)
