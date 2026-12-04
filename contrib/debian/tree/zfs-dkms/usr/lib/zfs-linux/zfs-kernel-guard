@@ -1,0 +1,102 @@
+#!/bin/bash
+#
+# APT DPkg::Pre-Install-Pkgs hook, installed by zfs-dkms.
+#
+# A kernel newer than the Linux-Maximum in zfs-dkms's META fails the
+# DKMS build, yet the kernel package still installs and becomes the
+# newest boot entry: it boots without zfs.ko, so a root on ZFS cannot
+# be mounted and other pools are missing.
+#
+# APT writes the paths of the .deb files it is about to hand to dpkg
+# on stdin, one per line (hook protocol version 1). If one of them is a
+# kernel image or headers package whose major.minor is above the
+# Linux-Maximum of the zfs-dkms that will be installed after this run
+# (an incoming zfs-dkms .deb, else the installed one), exit 1: APT then
+# stops before dpkg unpacks anything.
+#
+# Bypass once: ZFS_KERNEL_GUARD=off apt ...
+
+set -u
+tag="zfs-kernel-guard"
+
+if [ "${ZFS_KERNEL_GUARD:-on}" = off ]; then
+	echo "$tag: bypassed (ZFS_KERNEL_GUARD=off)" >&2
+	exit 0
+fi
+
+kernels=()
+zfs_deb=""
+while IFS= read -r line; do
+	case "$line" in
+	*.deb) ;;
+	*) continue ;;
+	esac
+	[ -f "$line" ] || continue
+	pkg=$(dpkg-deb -f "$line" Package 2>/dev/null) || continue
+	case "$pkg" in
+	zfs-dkms|openzfs-zfs-dkms)
+		zfs_deb=$line
+		;;
+	*-common|*-common-rt|*-dbg)
+		# no DKMS build, no boot entry
+		;;
+	linux-image-[0-9]*|linux-image-unsigned-[0-9]*|linux-headers-[0-9]*)
+		kernels+=("$pkg")
+		;;
+	esac
+done
+[ ${#kernels[@]} -eq 0 ] && exit 0
+
+# Which zfs-dkms will be installed after this run, and its kernel ceiling
+if [ -n "$zfs_deb" ]; then
+	src="incoming $(basename "$zfs_deb")"
+	meta=$(dpkg-deb --fsys-tarfile "$zfs_deb" 2>/dev/null |
+	    tar -xO --wildcards './usr/src/zfs-*/META' 2>/dev/null)
+else
+	src=""
+	for p in openzfs-zfs-dkms zfs-dkms; do
+		st=$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)
+		[ "$st" = installed ] || continue
+		src="installed $p $(dpkg-query -W -f='${Version}' "$p")"
+		meta_file=$(dpkg -L "$p" 2>/dev/null |
+		    grep -m1 -E '^/usr/src/zfs-[^/]*/META$')
+		meta=$(cat "${meta_file:-/nonexistent}" 2>/dev/null)
+		break
+	done
+	# zfs-dkms removed (this file is a leftover): nothing to guard
+	[ -n "$src" ] || exit 0
+fi
+
+max=$(sed -n 's/^Linux-Maximum:[[:space:]]*//p' <<<"$meta" | head -n1 |
+    tr -d '[:space:]')
+if [ -z "$max" ]; then
+	echo "$tag: cannot read Linux-Maximum from $src;" \
+	    "refusing ${kernels[*]}" >&2
+	echo "$tag: bypass once with: ZFS_KERNEL_GUARD=off apt ..." >&2
+	exit 1
+fi
+
+bad=()
+for k in "${kernels[@]}"; do
+	v=${k#linux-image-unsigned-}
+	v=${v#linux-image-}
+	v=${v#linux-headers-}
+	mm=$(grep -oE '^[0-9]+\.[0-9]+' <<<"$v")
+	if [ -n "$mm" ] && dpkg --compare-versions "$mm" gt "$max"; then
+		bad+=("$k")
+	fi
+done
+
+if [ ${#bad[@]} -gt 0 ]; then
+	{
+		echo "$tag: REFUSED. $src supports Linux up to $max," \
+		    "but this run installs:"
+		printf '  %s\n' "${bad[@]}"
+		echo "$tag: that kernel would boot without the zfs module."
+		echo "$tag: wait for a zfs-dkms that supports it, or hold the"
+		echo "$tag: kernel meta-package (e.g. apt-mark hold linux-image-amd64)."
+		echo "$tag: bypass once: ZFS_KERNEL_GUARD=off apt ..."
+	} >&2
+	exit 1
+fi
+exit 0

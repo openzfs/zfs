@@ -1,0 +1,8 @@
+// Refuse to install a kernel newer than the Linux-Maximum of zfs-dkms:
+// its module would not build, and the new kernel would boot without ZFS.
+// Bypass once: ZFS_KERNEL_GUARD=off apt ...
+// The [ -x ] test keeps apt working after zfs-dkms is removed (this file
+// is a conffile and stays until purge).
+DPkg::Pre-Install-Pkgs {
+	"if [ -x /usr/lib/zfs-linux/zfs-kernel-guard ]; then exec /usr/lib/zfs-linux/zfs-kernel-guard; fi";
+};
