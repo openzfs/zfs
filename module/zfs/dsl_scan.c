@@ -152,6 +152,17 @@ static int zfs_scan_strict_mem_lim = B_FALSE;
  */
 static uint64_t zfs_scan_vdev_limit = 16 << 20;
 
+/*
+ * Maximum number of parallelly executed non-sequential I/Os per leaf vdev.
+ * The byte limit above alone may allow a huge number of small random reads,
+ * delaying the TXG sync for a long time, since it has to wait for all of
+ * them to complete.  I/Os within zfs_vdev_read_gap_limit from the previous
+ * one are not counted, since they are likely to be aggregated.  Vdevs of
+ * only non-rotational disks are not limited, since they handle random reads
+ * well enough.
+ */
+static uint_t zfs_scan_vdev_limit_ios = 32;
+
 static uint_t zfs_scan_issue_strategy = 0;
 
 /* don't queue & sort zios, go direct */
@@ -340,6 +351,8 @@ struct dsl_scan_io_queue {
 	/* members for zio rate limiting */
 	uint64_t	q_maxinflight_bytes;
 	uint64_t	q_inflight_bytes;
+	uint64_t	q_maxinflight_ios;
+	uint64_t	q_inflight_ios;
 	kcondvar_t	q_zio_cv; /* used under vd->vdev_scan_io_queue_lock */
 
 	/* per txg statistics */
@@ -397,7 +410,7 @@ typedef struct scan_prefetch_issue_ctx {
 } scan_prefetch_issue_ctx_t;
 
 static void scan_exec_io(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
-    const zbookmark_phys_t *zb, dsl_scan_io_queue_t *queue);
+    const zbookmark_phys_t *zb, dsl_scan_io_queue_t *queue, boolean_t seq);
 static void scan_io_queue_insert_impl(dsl_scan_io_queue_t *queue,
     scan_io_t *sio);
 
@@ -560,6 +573,21 @@ bp2sio(const blkptr_t *bp, scan_io_t *sio, int dva_i)
 	}
 }
 
+/*
+ * Calculate the max number of in-flight bytes (minimum 1MB, maximum 1/4 of
+ * arc_c_max) and I/Os for pool-wide scanning operations.  Limits for the
+ * issuing phase are done per top-level vdev and are handled separately.
+ */
+static void
+dsl_scan_update_maxinflight(dsl_scan_t *scn, spa_t *spa)
+{
+	uint64_t ndisks = dsl_scan_count_data_disks(spa);
+
+	scn->scn_maxinflight_bytes = MIN(arc_c_max / 4, MAX(1ULL << 20,
+	    zfs_scan_vdev_limit * ndisks));
+	scn->scn_maxinflight_ios = MAX(1, zfs_scan_vdev_limit_ios * ndisks);
+}
+
 int
 dsl_scan_init(dsl_pool_t *dp, uint64_t txg)
 {
@@ -580,14 +608,7 @@ dsl_scan_init(dsl_pool_t *dp, uint64_t txg)
 	scn->scn_async_destroying = spa_feature_is_active(dp->dp_spa,
 	    SPA_FEATURE_ASYNC_DESTROY);
 
-	/*
-	 * Calculate the max number of in-flight bytes for pool-wide
-	 * scanning operations (minimum 1MB, maximum 1/4 of arc_c_max).
-	 * Limits for the issuing phase are done per top-level vdev and
-	 * are handled separately.
-	 */
-	scn->scn_maxinflight_bytes = MIN(arc_c_max / 4, MAX(1ULL << 20,
-	    zfs_scan_vdev_limit * dsl_scan_count_data_disks(spa)));
+	dsl_scan_update_maxinflight(scn, spa);
 
 	avl_create(&scn->scn_queue, scan_ds_queue_compare, sizeof (scan_ds_t),
 	    offsetof(scan_ds_t, sds_node));
@@ -2157,6 +2178,8 @@ dsl_scan_prefetch_cb(zio_t *zio, const zbookmark_phys_t *zb, const blkptr_t *bp,
 	mutex_enter(&spa->spa_scrub_lock);
 	ASSERT3U(spa->spa_scrub_inflight, >=, BP_GET_PSIZE(bp));
 	spa->spa_scrub_inflight -= BP_GET_PSIZE(bp);
+	ASSERT3U(spa->spa_scrub_inflight_ios, >, 0);
+	spa->spa_scrub_inflight_ios--;
 	cv_broadcast(&spa->spa_scrub_io_cv);
 	mutex_exit(&spa->spa_scrub_lock);
 
@@ -2234,7 +2257,8 @@ dsl_scan_prefetch_thread(void *arg)
 		 */
 		while (!scn->scn_prefetch_stop &&
 		    (avl_numnodes(&scn->scn_prefetch_queue) == 0 ||
-		    spa->spa_scrub_inflight >= scn->scn_maxinflight_bytes)) {
+		    spa->spa_scrub_inflight >= scn->scn_maxinflight_bytes ||
+		    spa->spa_scrub_inflight_ios >= scn->scn_maxinflight_ios)) {
 			cv_wait(&spa->spa_scrub_io_cv, &spa->spa_scrub_lock);
 		}
 
@@ -2247,6 +2271,7 @@ dsl_scan_prefetch_thread(void *arg)
 		/* remove the prefetch IO from the tree */
 		spic = avl_first(&scn->scn_prefetch_queue);
 		spa->spa_scrub_inflight += BP_GET_PSIZE(&spic->spic_bp);
+		spa->spa_scrub_inflight_ios++;
 		avl_remove(&scn->scn_prefetch_queue, spic);
 
 		mutex_exit(&spa->spa_scrub_lock);
@@ -3394,7 +3419,8 @@ scan_io_queue_check_suspend(dsl_scan_t *scn)
  * will remain in the io_list.
  */
 static boolean_t
-scan_io_queue_issue(dsl_scan_io_queue_t *queue, list_t *io_list)
+scan_io_queue_issue(dsl_scan_io_queue_t *queue, list_t *io_list,
+    uint64_t *last_end)
 {
 	dsl_scan_t *scn = queue->q_scn;
 	scan_io_t *sio;
@@ -3402,15 +3428,25 @@ scan_io_queue_issue(dsl_scan_io_queue_t *queue, list_t *io_list)
 
 	while ((sio = list_head(io_list)) != NULL) {
 		blkptr_t bp;
+		boolean_t seq;
 
 		if (scan_io_queue_check_suspend(scn)) {
 			suspended = B_TRUE;
 			break;
 		}
 
+		/*
+		 * I/Os closely following the previous one are likely to be
+		 * aggregated with it, so don't count them against the I/O
+		 * limit.  ASIZE includes RAIDZ parity and padding.
+		 */
+		seq = (SIO_GET_OFFSET(sio) >= *last_end &&
+		    SIO_GET_OFFSET(sio) - *last_end <= zfs_vdev_read_gap_limit);
+		*last_end = SIO_GET_END_OFFSET(sio);
+
 		sio2bp(sio, &bp);
 		scan_exec_io(scn->scn_dp, &bp, sio->sio_flags,
-		    &sio->sio_zb, queue);
+		    &sio->sio_zb, queue, seq);
 		(void) list_remove_head(io_list);
 		scan_io_queues_update_zio_stats(queue, &bp);
 		sio_free(sio);
@@ -3585,9 +3621,12 @@ scan_io_queues_run_one(void *arg)
 	mutex_enter(q_lock);
 	queue->q_zio = zio;
 
-	/* Calculate maximum in-flight bytes for this vdev. */
-	queue->q_maxinflight_bytes = MAX(1, zfs_scan_vdev_limit *
-	    (vdev_get_ndisks(queue->q_vd) - vdev_get_nparity(queue->q_vd)));
+	/* Calculate maximum in-flight bytes and I/Os for this vdev. */
+	uint64_t ndisks = vdev_get_ndisks(queue->q_vd) -
+	    vdev_get_nparity(queue->q_vd);
+	queue->q_maxinflight_bytes = MAX(1, zfs_scan_vdev_limit * ndisks);
+	queue->q_maxinflight_ios = queue->q_vd->vdev_nonrot ? UINT64_MAX :
+	    MAX(1, zfs_scan_vdev_limit_ios * ndisks);
 
 	/* reset per-queue scan statistics for this txg */
 	queue->q_total_seg_size_this_txg = 0;
@@ -3598,6 +3637,7 @@ scan_io_queues_run_one(void *arg)
 	/* loop until we run out of time or sios */
 	while ((rs = scan_io_queue_fetch_ext(queue)) != NULL) {
 		uint64_t seg_start = 0, seg_end = 0;
+		uint64_t last_end = UINT64_MAX;
 		boolean_t more_left;
 
 		ASSERT(list_is_empty(&sio_list));
@@ -3627,7 +3667,8 @@ scan_io_queues_run_one(void *arg)
 			 * as we left them.
 			 */
 			mutex_exit(q_lock);
-			suspended = scan_io_queue_issue(queue, &sio_list);
+			suspended = scan_io_queue_issue(queue, &sio_list,
+			    &last_end);
 			mutex_enter(q_lock);
 
 			if (suspended)
@@ -4204,7 +4245,7 @@ read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb)
 		zio_flags |= ZIO_FLAG_SPECULATIVE;
 
 	ASSERT(!BP_IS_EMBEDDED(&bp));
-	scan_exec_io(dp, &bp, zio_flags, &zb, NULL);
+	scan_exec_io(dp, &bp, zio_flags, &zb, NULL, B_FALSE);
 	rw_exit(&dn->dn_struct_rwlock);
 	dnode_rele(dn, FTAG);
 	dsl_dataset_rele(ds, FTAG);
@@ -4714,14 +4755,7 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		dsl_scan_phys_t *scnp = &scn->scn_phys;
 		taskqid_t prefetch_tqid;
 
-		/*
-		 * Calculate the max number of in-flight bytes for pool-wide
-		 * scanning operations (minimum 1MB, maximum 1/4 of arc_c_max).
-		 * Limits for the issuing phase are done per top-level vdev and
-		 * are handled separately.
-		 */
-		scn->scn_maxinflight_bytes = MIN(arc_c_max / 4, MAX(1ULL << 20,
-		    zfs_scan_vdev_limit * dsl_scan_count_data_disks(spa)));
+		dsl_scan_update_maxinflight(scn, spa);
 
 		if (scnp->scn_ddt_bookmark.ddb_class <=
 		    scnp->scn_ddt_class_max) {
@@ -4747,6 +4781,7 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 
 		scn->scn_zio_root = zio_root(dp->dp_spa, NULL,
 		    NULL, ZIO_FLAG_CANFAIL);
+		scn->scn_last_vdev = UINT64_MAX;
 
 		scn->scn_prefetch_stop = B_FALSE;
 		prefetch_tqid = taskq_dispatch(dp->dp_sync_taskq,
@@ -4828,6 +4863,7 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		    spa->spa_name);
 		ASSERT3U(scn->scn_done_txg, !=, 0);
 		ASSERT0(spa->spa_scrub_inflight);
+		ASSERT0(spa->spa_scrub_inflight_ios);
 		ASSERT0(scn->scn_queues_pending);
 		dsl_scan_done(scn, B_TRUE, tx);
 		sync_type = SYNC_MANDATORY;
@@ -4969,6 +5005,7 @@ dsl_scan_enqueue(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
     const zbookmark_phys_t *zb)
 {
 	spa_t *spa = dp->dp_spa;
+	dsl_scan_t *scn = dp->dp_scan;
 
 	ASSERT(!BP_IS_EMBEDDED(bp));
 
@@ -4976,8 +5013,36 @@ dsl_scan_enqueue(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
 	 * Gang blocks are hard to issue sequentially, so we just issue them
 	 * here immediately instead of queuing them.
 	 */
-	if (!dp->dp_scan->scn_is_sorted || BP_IS_GANG(bp)) {
-		scan_exec_io(dp, bp, zio_flags, zb, NULL);
+	if (BP_IS_GANG(bp)) {
+		scan_exec_io(dp, bp, zio_flags, zb, NULL, B_FALSE);
+		return;
+	}
+
+	/*
+	 * Legacy scan issues blocks in logical order, which for sequentially
+	 * written data is often close to the physical one, except for local
+	 * reordering due to parallel allocations.  Detect single-copy blocks
+	 * within zfs_vdev_read_gap_limit before or after the previous one on
+	 * the same vdev, and ones on non-rotational vdevs, to not count them
+	 * against the I/O limit.
+	 */
+	if (!scn->scn_is_sorted) {
+		const dva_t *dva = &bp->blk_dva[0];
+		uint64_t vdev = DVA_GET_VDEV(dva);
+		uint64_t start = DVA_GET_OFFSET(dva);
+		uint64_t end = start + DVA_GET_ASIZE(dva);
+		vdev_t *vd = vdev_lookup_top(spa, vdev);
+		boolean_t seq = ((vd != NULL && vd->vdev_nonrot) ||
+		    (BP_GET_NDVAS(bp) == 1 && vdev == scn->scn_last_vdev &&
+		    ((start >= scn->scn_last_end &&
+		    start - scn->scn_last_end <= zfs_vdev_read_gap_limit) ||
+		    (end <= scn->scn_last_start &&
+		    scn->scn_last_start - end <= zfs_vdev_read_gap_limit))));
+
+		scn->scn_last_vdev = vdev;
+		scn->scn_last_start = start;
+		scn->scn_last_end = end;
+		scan_exec_io(dp, bp, zio_flags, zb, NULL, seq);
 		return;
 	}
 
@@ -5070,7 +5135,7 @@ dsl_scan_scrub_cb(dsl_pool_t *dp,
 }
 
 static void
-dsl_scan_scrub_done(zio_t *zio)
+dsl_scan_scrub_done_impl(zio_t *zio, boolean_t seq)
 {
 	spa_t *spa = zio->io_spa;
 	dsl_scan_io_queue_t *queue = zio->io_private;
@@ -5081,12 +5146,20 @@ dsl_scan_scrub_done(zio_t *zio)
 		mutex_enter(&spa->spa_scrub_lock);
 		ASSERT3U(spa->spa_scrub_inflight, >=, zio->io_size);
 		spa->spa_scrub_inflight -= zio->io_size;
+		if (!seq) {
+			ASSERT3U(spa->spa_scrub_inflight_ios, >, 0);
+			spa->spa_scrub_inflight_ios--;
+		}
 		cv_broadcast(&spa->spa_scrub_io_cv);
 		mutex_exit(&spa->spa_scrub_lock);
 	} else {
 		mutex_enter(&queue->q_vd->vdev_scan_io_queue_lock);
 		ASSERT3U(queue->q_inflight_bytes, >=, zio->io_size);
 		queue->q_inflight_bytes -= zio->io_size;
+		if (!seq) {
+			ASSERT3U(queue->q_inflight_ios, >, 0);
+			queue->q_inflight_ios--;
+		}
 		cv_broadcast(&queue->q_zio_cv);
 		mutex_exit(&queue->q_vd->vdev_scan_io_queue_lock);
 	}
@@ -5119,16 +5192,30 @@ dsl_scan_scrub_done(zio_t *zio)
 	}
 }
 
+static void
+dsl_scan_scrub_done(zio_t *zio)
+{
+	dsl_scan_scrub_done_impl(zio, B_FALSE);
+}
+
+static void
+dsl_scan_scrub_seq_done(zio_t *zio)
+{
+	dsl_scan_scrub_done_impl(zio, B_TRUE);
+}
+
 /*
  * Given a scanning zio's information, executes the zio. The zio need
  * not necessarily be only sortable, this function simply executes the
  * zio, no matter what it is. The optional queue argument allows the
  * caller to specify that they want per top level vdev IO rate limiting
- * instead of the legacy global limiting.
+ * instead of the legacy global limiting.  The seq argument tells that
+ * the I/O is likely to be aggregated with the previous one or goes to a
+ * non-rotational vdev, so it is not counted against the I/O limit.
  */
 static void
 scan_exec_io(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
-    const zbookmark_phys_t *zb, dsl_scan_io_queue_t *queue)
+    const zbookmark_phys_t *zb, dsl_scan_io_queue_t *queue, boolean_t seq)
 {
 	spa_t *spa = dp->dp_spa;
 	dsl_scan_t *scn = dp->dp_scan;
@@ -5142,27 +5229,37 @@ scan_exec_io(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
 
 	if (queue == NULL) {
 		ASSERT3U(scn->scn_maxinflight_bytes, >, 0);
+		ASSERT3U(scn->scn_maxinflight_ios, >, 0);
 		mutex_enter(&spa->spa_scrub_lock);
-		while (spa->spa_scrub_inflight >= scn->scn_maxinflight_bytes)
+		while (spa->spa_scrub_inflight >= scn->scn_maxinflight_bytes ||
+		    (!seq && spa->spa_scrub_inflight_ios >=
+		    scn->scn_maxinflight_ios))
 			cv_wait(&spa->spa_scrub_io_cv, &spa->spa_scrub_lock);
 		spa->spa_scrub_inflight += size;
+		if (!seq)
+			spa->spa_scrub_inflight_ios++;
 		mutex_exit(&spa->spa_scrub_lock);
 		pio = scn->scn_zio_root;
 	} else {
 		kmutex_t *q_lock = &queue->q_vd->vdev_scan_io_queue_lock;
 
 		ASSERT3U(queue->q_maxinflight_bytes, >, 0);
+		ASSERT3U(queue->q_maxinflight_ios, >, 0);
 		mutex_enter(q_lock);
-		while (queue->q_inflight_bytes >= queue->q_maxinflight_bytes)
+		while (queue->q_inflight_bytes >= queue->q_maxinflight_bytes ||
+		    (!seq && queue->q_inflight_ios >= queue->q_maxinflight_ios))
 			cv_wait(&queue->q_zio_cv, q_lock);
 		queue->q_inflight_bytes += size;
+		if (!seq)
+			queue->q_inflight_ios++;
 		pio = queue->q_zio;
 		mutex_exit(q_lock);
 	}
 
 	ASSERT(pio != NULL);
 	count_block_issued(spa, bp, queue == NULL);
-	zio_nowait(zio_read(pio, spa, bp, data, size, dsl_scan_scrub_done,
+	zio_nowait(zio_read(pio, spa, bp, data, size,
+	    seq ? dsl_scan_scrub_seq_done : dsl_scan_scrub_done,
 	    queue, ZIO_PRIORITY_SCRUB, zio_flags, zb));
 }
 
@@ -5514,6 +5611,10 @@ dsl_scan_assess_vdev(dsl_pool_t *dp, vdev_t *vd)
 
 ZFS_MODULE_PARAM(zfs, zfs_, scan_vdev_limit, U64, ZMOD_RW,
 	"Max bytes in flight per leaf vdev for scrubs and resilvers");
+
+ZFS_MODULE_PARAM(zfs, zfs_, scan_vdev_limit_ios, UINT, ZMOD_RW,
+	"Max non-sequential I/Os in flight per leaf vdev for scrubs and "
+	"resilvers");
 
 ZFS_MODULE_PARAM(zfs, zfs_, scrub_min_time_ms, UINT, ZMOD_RW,
 	"Min millisecs to scrub per txg");
