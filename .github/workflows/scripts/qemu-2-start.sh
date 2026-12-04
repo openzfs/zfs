@@ -36,20 +36,21 @@ case "$OS" in
     OSNAME="AlmaLinux 8"
     URL="https://repo.almalinux.org/almalinux/8/cloud/x86_64/images/AlmaLinux-8-GenericCloud-latest.x86_64.qcow2"
     ;;
-  almalinux9)
+  almalinux9*)
     OSNAME="AlmaLinux 9"
+    OSv="almalinux9"
     URL="https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2"
     ;;
-  almalinux10)
-    OSNAME="AlmaLinux 10"
-    OSv="almalinux9"
-    URL="https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2"
-    ;;
-  almalinux10-v2)
+  almalinux10-v2*)
     # AlmaLinux 10 for x86-64-v2 CPUs (EL10 defaults to x86-64-v3)
     OSNAME="AlmaLinux 10 (x86_64_v2)"
     OSv="almalinux9"
     URL="https://repo.almalinux.org/almalinux/10/cloud/x86_64_v2/images/AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2"
+    ;;
+  almalinux10*)
+    OSNAME="AlmaLinux 10"
+    OSv="almalinux9"
+    URL="https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2"
     ;;
   alpine3-24*)
     OSNAME="Alpine Linux 3.24.4"
@@ -153,7 +154,7 @@ case "$OS" in
     MIRROR="http://opensuse-mirror-gce-us.susecloud.net"
     URL="$MIRROR/tumbleweed/appliances/openSUSE-MicroOS.x86_64-OpenStack-Cloud.qcow2"
     ;;
-  ubuntu22)
+  ubuntu22*)
     OSNAME="Ubuntu 22.04"
     OSv="ubuntu22.04"
     URL="$UBMIRROR/jammy/current/jammy-server-cloudimg-amd64.img"
@@ -173,6 +174,10 @@ case "$OS" in
     exit 111
     ;;
 esac
+
+if [[ "$OS" =~ -([0-9]+)of([0-9]+)$ ]]; then
+  OSNAME="$OSNAME (${BASH_REMATCH[1]}/${BASH_REMATCH[2]})"
+fi
 
 # environment file
 ENV="/var/tmp/env.txt"
