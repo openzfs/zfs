@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd November 21, 2026
+.Dd December 5, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -203,7 +203,7 @@ Force an error into the pool at a raw bookmark
 .It Xo
 .Nm zinject
 .Fl n Ar point
-.Oo Fl e Ar errno Ns | Ns Fl D Ar msecs Ns | Ns Fl A Sy pause Oc
+.Oo Fl e Ar errno Ns | Ns Fl D Ar msecs Ns | Ns Fl A Sy pause Oo Fl D Ar msecs Oc Oc
 .Op Fl f Ar frequency
 .Ar pool
 .Xc
@@ -238,6 +238,17 @@ thread is told to stop, and the handler stays in place: at
 .Sy raidz_expand:reflow ,
 the pause ends when the pool is exported, and the reflow is paused at the
 same place again once the pool is imported.
+.It Fl A Sy pause Fl D Ar msecs
+Pause as above, but let each thread go on after at most
+.Ar msecs
+milliseconds.
+The handler stays in place, and a pause that ends this way counts as a
+further injection: without
+.Fl f ,
+.Sy INJECT
+less
+.Sy MATCH
+is the number of pauses that ran out.
 .El
 .Pp
 Listing the handlers shows how many times each point was reached
