@@ -390,7 +390,7 @@ vdev_trim_cb(zio_t *zio)
 		 */
 		uint64_t *offset =
 		    &vd->vdev_trim_offset[zio->io_txg & TXG_MASK];
-		*offset = MIN(*offset, zio->io_offset);
+		*offset = MIN(*offset, zio->io_offset - VDEV_LABEL_START_SIZE);
 	} else {
 		if (zio->io_error != 0) {
 			vd->vdev_stat.vs_trim_errors++;
@@ -551,8 +551,15 @@ vdev_trim_range(trim_args_t *ta, uint64_t start, uint64_t size)
 	}
 	mutex_exit(&vd->vdev_trim_lock);
 
-	if (ta->trim_type == TRIM_TYPE_MANUAL)
-		vd->vdev_trim_offset[txg & TXG_MASK] = start + size;
+	/*
+	 * The recorded offset is in the allocatable space coordinates that
+	 * vdev_xlate() returns and that resume compares it with, while start
+	 * is a physical offset which includes the front labels.
+	 */
+	if (ta->trim_type == TRIM_TYPE_MANUAL) {
+		vd->vdev_trim_offset[txg & TXG_MASK] =
+		    start + size - VDEV_LABEL_START_SIZE;
+	}
 
 	if (ta->trim_type == TRIM_TYPE_MANUAL) {
 		cb = vdev_trim_cb;
