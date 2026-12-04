@@ -6266,7 +6266,12 @@ zfs_setextattr_dir(struct vop_setextattr_args *ap, const char *attrname)
 	if (error != 0)
 		return (error);
 
-	flags = FFLAGS(O_WRONLY | O_CREAT);
+	/*
+	 * Only the owner is fsync()ed, which commits only its own async
+	 * itxs.  Open O_SYNC so that the truncate and the write are logged
+	 * as sync.
+	 */
+	flags = FFLAGS(O_WRONLY | O_CREAT | O_SYNC);
 #if __FreeBSD_version < 1400043
 	NDINIT_ATVP(&nd, LOOKUP, NOFOLLOW, UIO_SYSSPACE, attrname, xvp, td);
 #else
