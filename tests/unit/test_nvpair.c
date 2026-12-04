@@ -2092,6 +2092,32 @@ test_nv_snprintf_deep(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/*
+ * Like snprintf(), nvlist_snprintf() terminates the buffer even when it
+ * prints nothing, as for an empty or NULL list.
+ */
+static MunitResult
+test_nv_snprintf_empty(const MunitParameter params[], void *data)
+{
+	(void) params; (void) data;
+
+	nvlist_t *nvl;
+	unit_ok(nvlist_alloc(&nvl, NV_UNIQUE_NAME, KM_SLEEP));
+
+	unit_zero(nvlist_snprintf(NULL, 0, nvl, 0));
+
+	char out[] = "xxx";
+	unit_zero(nvlist_snprintf(out, sizeof (out), nvl, 0));
+	unit_str_eq(out, "");
+
+	char nullout[] = "xxx";
+	unit_zero(nvlist_snprintf(nullout, sizeof (nullout), NULL, 0));
+	unit_str_eq(nullout, "");
+
+	nvlist_free(nvl);
+	return (MUNIT_OK);
+}
+
 /* ========== */
 
 /*
@@ -2421,6 +2447,7 @@ static const MunitTest nvpair_tests[] = {
 	UNIT_TEST("nv_print_deep",	test_nv_print_deep),
 	UNIT_TEST("nv_snprintf_simple",	test_nv_snprintf_simple),
 	UNIT_TEST("nv_snprintf_deep",	test_nv_snprintf_deep),
+	UNIT_TEST("nv_snprintf_empty",	test_nv_snprintf_empty),
 
 	/* infallible convenience wrappers */
 	UNIT_TEST("nv_fnvlist_types",	test_nv_fnvlist_types),
