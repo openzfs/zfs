@@ -4435,19 +4435,25 @@ zpool_do_import(int argc, char **argv)
 				*propval = '\0';
 				propval++;
 				if (add_prop_list(optarg, propval,
-				    &props, B_TRUE))
+				    &props, B_TRUE)) {
+					err = 1;
 					goto error;
+				}
 			} else {
 				mntopts = optarg;
 			}
 			break;
 		case 'R':
 			if (add_prop_list(zpool_prop_to_name(
-			    ZPOOL_PROP_ALTROOT), optarg, &props, B_TRUE))
+			    ZPOOL_PROP_ALTROOT), optarg, &props, B_TRUE)) {
+				err = 1;
 				goto error;
+			}
 			if (add_prop_list_default(zpool_prop_to_name(
-			    ZPOOL_PROP_CACHEFILE), "none", &props))
+			    ZPOOL_PROP_CACHEFILE), "none", &props)) {
+				err = 1;
 				goto error;
+			}
 			break;
 		case 's':
 			do_scan = B_TRUE;
@@ -4455,8 +4461,10 @@ zpool_do_import(int argc, char **argv)
 		case 't':
 			flags |= ZFS_IMPORT_TEMP_NAME;
 			if (add_prop_list_default(zpool_prop_to_name(
-			    ZPOOL_PROP_CACHEFILE), "none", &props))
+			    ZPOOL_PROP_CACHEFILE), "none", &props)) {
+				err = 1;
 				goto error;
+			}
 			break;
 
 		case 'T':
@@ -4534,8 +4542,10 @@ zpool_do_import(int argc, char **argv)
 	    nvlist_add_uint32(policy, ZPOOL_LOAD_REWIND_POLICY,
 	    rewind_policy) != 0 ||
 	    nvlist_add_boolean_value(policy, ZPOOL_LOAD_RELAX_META,
-	    relax_meta) != 0)
+	    relax_meta) != 0) {
+		err = 1;
 		goto error;
+	}
 
 	/* check argument count */
 	if (do_all) {
