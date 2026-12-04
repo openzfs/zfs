@@ -2234,14 +2234,17 @@ zfs_setattr_dir(znode_t *dzp)
 sa_add_projid_err:
 		mutex_exit(&dzp->z_lock);
 
+		/*
+		 * The tx is assigned, so commit it even if sa_add_projid()
+		 * failed, and keep that error.
+		 */
 		if (likely(count > 0)) {
-			err = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
-			dmu_tx_commit(tx);
-		} else if (projid == ZFS_INVALID_PROJID) {
-			dmu_tx_commit(tx);
-		} else {
-			dmu_tx_abort(tx);
+			int err2 = sa_bulk_update(zp->z_sa_hdl, bulk, count,
+			    tx);
+			if (err == 0)
+				err = err2;
 		}
+		dmu_tx_commit(tx);
 		tx = NULL;
 		vn_seqc_write_end(ZTOV(zp));
 		if (err != 0 && err != ENOENT)
@@ -2311,6 +2314,7 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 	boolean_t skipaclchk = (flags & ATTR_NOACLCHECK) ? B_TRUE : B_FALSE;
 	boolean_t	fuid_dirtied = B_FALSE;
 	boolean_t	handle_eadir = B_FALSE;
+	boolean_t	tx_assigned = B_FALSE;
 	sa_bulk_attr_t	bulk[9], xattr_bulk[6];
 	int		count = 0, xattr_count = 0;
 
@@ -2773,6 +2777,7 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 	err = dmu_tx_assign(tx, DMU_TX_WAIT);
 	if (err)
 		goto out;
+	tx_assigned = B_TRUE;
 
 	count = 0;
 	/*
@@ -2791,8 +2796,21 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		 * offset directly. So we need to adjust old objects' layout
 		 * to make the project ID to some unified and fixed offset.
 		 */
-		if (attrzp)
+		boolean_t both_added = B_TRUE;
+
+		if (attrzp) {
 			err = sa_add_projid(attrzp->z_sa_hdl, tx, projid);
+			/*
+			 * The xattr dir already has a project ID slot (it was
+			 * created after project quota was enabled, or an
+			 * earlier attempt failed on zp): zp still needs one.
+			 * The project ID is then set on attrzp below.
+			 */
+			if (err == EEXIST) {
+				both_added = B_FALSE;
+				err = 0;
+			}
+		}
 		if (err == 0)
 			err = sa_add_projid(zp->z_sa_hdl, tx, projid);
 
@@ -2800,7 +2818,7 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 			err = 0;
 		else if (err != 0)
 			goto out;
-		else
+		else if (both_added)
 			projid = ZFS_INVALID_PROJID;
 	}
 
@@ -2992,7 +3010,15 @@ out:
 	}
 
 	if (err) {
-		dmu_tx_abort(tx);
+		/*
+		 * A failure after dmu_tx_assign() (such as sa_add_projid()
+		 * failing to read the old layout) must still commit the tx:
+		 * dmu_tx_abort() may only be used on an unassigned tx.
+		 */
+		if (tx_assigned)
+			dmu_tx_commit(tx);
+		else
+			dmu_tx_abort(tx);
 		if (attrzp)
 			vput(ZTOV(attrzp));
 	} else {
