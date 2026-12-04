@@ -384,6 +384,12 @@ or delay
 or pause
 .Pq Fl A Sy pause
 each thread that reaches it.
+Injection points are built only into debug builds, and into builds
+configured with
+.Fl -enable-inject-points ;
+elsewhere they are not in the module, and
+.Fl n
+fails.
 .It Fl P Sy import Ns | Ns Sy export
 Delay a future import or export
 .Pq requires Fl s .
