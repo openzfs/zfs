@@ -209,7 +209,7 @@ static const uint_t	zio_taskq_basedc = 80;	  /* base duty cycle */
 static const boolean_t spa_create_process = B_TRUE; /* no process => no sysdc */
 #endif
 
-static uint_t	zio_taskq_write_tpq = 16;
+static uint_t	zio_taskq_write_tpq = 8;
 
 /*
  * Report any spa_load_verify errors found, but do not fail spa_load.
