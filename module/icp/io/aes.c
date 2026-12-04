@@ -286,7 +286,12 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 		length_needed = aes_ctx.ac_data_len;
 		break;
 	case AES_GCM_MECH_INFO_TYPE:
+		if (ciphertext->cd_length < aes_ctx.ac_tag_len) {
+			ret = CRYPTO_ENCRYPTED_DATA_LEN_RANGE;
+			goto out;
+		}
 		length_needed = ciphertext->cd_length - aes_ctx.ac_tag_len;
+		aes_ctx.acu.acu_gcm.gcm_ct_len = length_needed;
 		break;
 	default:
 		__builtin_unreachable();
@@ -463,7 +468,7 @@ aes_common_init_ctx(aes_ctx_t *aes_ctx, crypto_spi_ctx_template_t *template,
 			return (CRYPTO_MECHANISM_PARAM_INVALID);
 		}
 		rv = ccm_init_ctx((ccm_ctx_t *)aes_ctx, mechanism->cm_param,
-		    kmflag, is_encrypt_init, AES_BLOCK_LEN, aes_encrypt_block,
+		    is_encrypt_init, AES_BLOCK_LEN, aes_encrypt_block,
 		    aes_xor_block);
 		break;
 	case AES_GCM_MECH_INFO_TYPE:
