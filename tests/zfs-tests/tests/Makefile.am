@@ -856,6 +856,8 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/cli_root/zfs_destroy/zfs_destroy_014_pos.ksh \
 	functional/cli_root/zfs_destroy/zfs_destroy_015_pos.ksh \
 	functional/cli_root/zfs_destroy/zfs_destroy_016_pos.ksh \
+	functional/cli_root/zfs_destroy/zfs_destroy_017_pos.ksh \
+	functional/cli_root/zfs_destroy/zfs_destroy_018_neg.ksh \
 	functional/cli_root/zfs_destroy/zfs_destroy_batch_errlist.ksh \
 	functional/cli_root/zfs_destroy/zfs_destroy_batch_txg.ksh \
 	functional/cli_root/zfs_destroy/zfs_destroy_clone_livelist.ksh \
