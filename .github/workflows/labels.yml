@@ -207,14 +207,25 @@ jobs:
           else
             echo "::warning::Could not compare the code of $BEFORE and $AFTER"
           fi
+          approved=
           while read -r l; do
             # Another run may have removed it already.
             if ! error=$(gh api --silent -X DELETE \
                 "repos/$GH_REPO/issues/$PR/labels/$(jq -rn --arg l "$l" '$l | @uri')" \
                 2>&1 < /dev/null) && ! grep -q 'HTTP 404' <<< "$error"; then
               echo "::warning::Could not remove \"$l\" from PR #$PR"
+            elif [ "$l" = "Status: Maintainer Approved" ]; then
+              approved=true
             fi
           done <<< "$have"
+          # The approval is gone, so the PR needs a review again, unless it
+          # is a draft or asks for revision, which the step above handles.
+          if [ -n "$approved" ] && jq -e '.pull_request |
+              (.draft | not) and
+              all(.labels[].name; . != "Status: Revision Needed")' \
+              "$GITHUB_EVENT_PATH" > /dev/null; then
+            gh pr edit "$PR" --add-label "Status: Code Review Needed"
+          fi
 
   area:
     runs-on: ubuntu-latest
@@ -691,9 +702,15 @@ jobs:
             unsure=$(jq -c --arg since "$since" --argjson current "$current" \
                 "$defs"'unsure($since; $current)' <<< "$p")
             keep=$unsure
-            if [ "$unsure" != '[]' ] && [ -z "$failed" ]; then
+            # Who added each label last, for these and for the request for
+            # review that an approval or a request for changes replaces.
+            by='{}'
+            if [ "$unsure" != '[]' ] ||
+                jq -e '(.isDraft | not) and any(.labels.nodes[].name;
+                    . == "Status: Code Review Needed")' \
+                > /dev/null <<< "$p"; then
               # shellcheck disable=SC2016
-              if ! keep=$(gh api graphql -F number="$pr" \
+              if by=$(gh api graphql -F number="$pr" \
                   -f owner="${GH_REPO%/*}" -f repo="${GH_REPO#*/}" -f query='
                   query($owner: String!, $repo: String!, $number: Int!) {
                     repository(owner: $owner, name: $repo) {
@@ -707,29 +724,55 @@ jobs:
                         }
                       }
                     }
-                  }' < /dev/null | jq -c --argjson unsure "$unsure" '
-                  (reduce (.data.repository.pullRequest.timelineItems.nodes[] |
+                  }' < /dev/null | jq -c '
+                  reduce (.data.repository.pullRequest.timelineItems.nodes[] |
                       select(.label)) as $e ({};
-                      .[$e.label.name] = $e.actor.__typename)) as $by |
-                  [$unsure[] | select($by[.] != "Bot")]'); then
+                      .[$e.label.name] = $e.actor.__typename)'); then
+                if [ -z "$failed" ]; then
+                  keep=$(jq -c --argjson by "$by" \
+                      '[.[] | select($by[.] != "Bot")]' <<< "$unsure")
+                fi
+              else
                 echo "::warning::Could not read who labelled PR #$pr"
-                keep=$unsure
+                by='{}'
               fi
             fi
+            # An approval or a request for changes replaces the request for
+            # review, unless someone other than a bot added that last; when
+            # the approval goes with no request for changes in its place,
+            # the request for review comes back.
             jq -r --arg since "$since" --argjson current "$current" \
                 --argjson keep "$keep" "$defs"'.headRefOid as $head |
                 [.labels.nodes[].name] as $have |
                 wanted($since; $current; $keep) as $want |
-                ($want - $have | .[] | "POST\t\(.)"),
-                ([$have[] | select(rank != null)] - $want | .[] |
-                    "DELETE\t\(.)"),
-                (select((.isDraft | not) and
+                ([$have[] | select(rank != null)] - $want) as $del |
+                [select((.isDraft | not) and
                     all($have[]; . != "Status: Revision Needed") and
                     any(.latestOpinionatedReviews.nodes[];
                     .state == "CHANGES_REQUESTED" and .commit.oid == $head and
                     .submittedAt > $since)) |
-                    "POST\tStatus: Revision Needed")' <<< "$p" |
+                    "Status: Revision Needed"] as $rn |
+                ($have - $del + ($want - $have) + $rn) as $final |
+                ($want - $have | .[] | "POST\t\(.)"),
+                ($del | .[] | "DELETE\t\(.)"),
+                ($rn | .[] | "POST\t\(.)"),
+                (select(.isDraft | not) |
+                    if any($final[]; . == "Status: Maintainer Approved" or
+                        . == "Status: Revision Needed") then
+                      $have[] | select(. == "Status: Code Review Needed") |
+                          "CHECK\t\(.)"
+                    elif any($del[]; . == "Status: Maintainer Approved") and
+                        all($have[]; . != "Status: Code Review Needed") then
+                      "POST\tStatus: Code Review Needed"
+                    else empty end)' <<< "$p" |
             while IFS=$'\t' read -r method l; do
+              if [ "$method" = CHECK ]; then
+                if ! jq -e --arg l "$l" '.[$l] == "Bot"' \
+                    > /dev/null <<< "$by"; then
+                  continue
+                fi
+                method=DELETE
+              fi
               if [ "$method" = POST ]; then
                 gh api --silent -X POST "repos/$GH_REPO/issues/$pr/labels" \
                     -f "labels[]=$l" < /dev/null
