@@ -121,8 +121,10 @@ cleanup() {
 		fi
 	fi
 
+	# Only the files this run made: the pre-flight check leaves one that
+	# a pool or another user's run may use.
 	# shellcheck disable=SC2086
-	rm -f ${FILES} >/dev/null 2>&1
+	rm -f ${MADE_FILES} >/dev/null 2>&1
 
 	if [ "$STF_PATH_REMOVE" = "yes" ] && [ -d "$STF_PATH" ]; then
 		rm -Rf "$STF_PATH"
@@ -491,6 +493,7 @@ OPTIONS:
 	-q          Quiet test-runner output
 	-D          Debug; show all test output immediately (noisy)
 	-x          Remove all testpools, dm, lo, and files (unsafe)
+	-p          Skip the pre-flight check and the per-test leak check
 	-k          Disable cleanup after test failure
 	-K          Log test names to /dev/kmsg
 	-f          Use files only, disables block device tests
@@ -533,7 +536,7 @@ $0 -x
 EOF
 }
 
-while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
+while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:p' OPTION; do
 	case $OPTION in
 	h)
 		usage
@@ -547,6 +550,9 @@ while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
 		;;
 	x)
 		CLEANUPALL="yes"
+		;;
+	p)
+		HYGIENE="no"
 		;;
 	k)
 		CLEANUP="no"
@@ -622,6 +628,7 @@ shift $((OPTIND-1))
 
 FILES=${FILES:-"$FILEDIR/file-vdev0 $FILEDIR/file-vdev1 $FILEDIR/file-vdev2"}
 LOOPBACKS=${LOOPBACKS:-""}
+MADE_FILES=""
 
 if [ -n "$SINGLETEST" ]; then
 	if [ -n "$TAGS" ]; then
@@ -763,6 +770,19 @@ if [ "$CLEANUPALL" = "yes" ]; then
 fi
 
 #
+# Clean up what an earlier run left behind (pools on DISKS or test files,
+# disk labels, tunables, zinject handlers, test users, ...), and refuse to
+# run if something is left that the suite does not own.
+#
+HYGIENE_SCRIPT="$STF_SUITE/callbacks/zfs_hygiene.py"
+if [ "$HYGIENE" != "no" ]; then
+	sudo -E env DISKS="$DISKS" KEEP="$KEEP" FILEDIR="$FILEDIR" \
+	    FILES="$FILES" STF_SUITE="$STF_SUITE" STF_PATH="$STF_PATH" \
+	    "$HYGIENE_SCRIPT" preflight ||
+	    fail "Pre-flight check failed; run with -p to skip it."
+fi
+
+#
 # By default preserve any existing pools
 #
 if [ -z "${KEEP}" ]; then
@@ -806,6 +826,7 @@ if [ -z "${DISKS}" ]; then
 		[ -f "$TEST_FILE" ] && fail "Failed file exists: ${TEST_FILE}"
 		truncate -s "${FILESIZE}" "${TEST_FILE}" ||
 		    fail "Failed creating: ${TEST_FILE} ($?)"
+		MADE_FILES="$MADE_FILES $TEST_FILE"
 	done
 
 	#
@@ -905,6 +926,9 @@ mktemp_file() {
 }
 mkdir -p "$FILEDIR" || :
 RESULTS_FILE=$(mktemp_file zts-results)
+HYGIENE_LEAKS=""
+[ "$HYGIENE" != "no" ] && HYGIENE_LEAKS="$HYGIENE_SCRIPT"
+
 REPORT_FILE=$(mktemp_file zts-report)
 
 #
@@ -912,6 +936,7 @@ REPORT_FILE=$(mktemp_file zts-report)
 #
 msg "${TEST_RUNNER}" \
     "${QUIET:+-q}" \
+    "${HYGIENE_LEAKS:+-L $HYGIENE_LEAKS}" \
     "${DEBUG:+-D}" \
     "${KMEMLEAK:+-m}" \
     "${KMSG:+-K}" \
@@ -923,6 +948,7 @@ msg "${TEST_RUNNER}" \
 { PATH=$STF_PATH \
     ${TEST_RUNNER} \
     ${QUIET:+-q} \
+    ${HYGIENE_LEAKS:+-L "$HYGIENE_LEAKS"} \
     ${DEBUG:+-D} \
     ${KMEMLEAK:+-m} \
     ${KMSG:+-K} \
@@ -953,6 +979,7 @@ if [ "$RESULT" -eq "2" ] && [ -n "$RERUN" ]; then
 	{ PATH=$STF_PATH \
 	    ${TEST_RUNNER} \
 	        ${QUIET:+-q} \
+	        ${HYGIENE_LEAKS:+-L "$HYGIENE_LEAKS"} \
 	        ${DEBUG:+-D} \
 	        ${KMEMLEAK:+-m} \
 	    -c "${RUNFILES}" \
