@@ -257,8 +257,8 @@ load_tests(const char *filepath, crypto_test_alg_t *algp)
 
 		if (nread < 2 && test != NULL) {
 			/*
-			 * blank line or end of file; close out any test in
-			 * progress and commit it.
+			 * Validate the current test at a blank line or EOF
+			 * before counting it as complete.
 			 */
 			if (test->id == 0 ||
 			    test->iv.val == NULL ||
@@ -273,7 +273,6 @@ load_tests(const char *filepath, crypto_test_alg_t *algp)
 				goto err;
 			}
 
-			/* the completed test is already linked */
 			ncommitted++;
 
 			test = NULL;
@@ -307,6 +306,10 @@ load_tests(const char *filepath, crypto_test_alg_t *algp)
 			snprintf(test->fileloc, len, "%s:%d",
 			    filename, lineno+1);
 			test->alg = alg;
+			/*
+			 * Link the test before parsing its fields so
+			 * free_tests() can free it on a parse error.
+			 */
 			if (tail == NULL)
 				tests = test;
 			else
