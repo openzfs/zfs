@@ -90,8 +90,8 @@ sudo rm -fr /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup \
 echo "Disk space after:"
 df -h /
 
-install_apt_packages axel cloud-image-utils daemonize guestfs-tools \
-  virt-manager zfsutils-linux
+install_apt_packages axel cloud-image-utils daemonize libvirt-clients \
+  libvirt-daemon-system qemu-system-x86 virtinst zfsutils-linux
 
 
 # generate ssh keys

@@ -250,8 +250,13 @@ function linux() {
 function rpm_build_and_install() {
   extra="${1:-}"
 
-  # Build RPMs with XZ compression by default (since gzip decompression is slow)
-  echo "%_binary_payload w7.xzdio" >> ~/.rpmmacros
+  if [ -n "$REPO" ]; then
+    # Build RPMs with XZ compression when publishing to a repo
+    echo "%_binary_payload w7.xzdio" >> ~/.rpmmacros
+  else
+    # Skip slow XZ compression when RPMs are installed once and discarded
+    echo "%_binary_payload w0.gzdio" >> ~/.rpmmacros
+  fi
 
   echo "##[group]Autogen.sh"
   run ./autogen.sh
@@ -335,7 +340,7 @@ function deb_build_and_install() {
   echo "##[endgroup]"
 
   echo "##[group]Build"
-  run make native-deb-kmod native-deb-utils
+  DEB_BUILD_OPTIONS="parallel=$(nproc)" run make native-deb-kmod native-deb-utils
   echo "##[endgroup]"
 
   echo "##[group]Install"
