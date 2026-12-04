@@ -25,9 +25,10 @@
 #	   fsync(2) that file alone.  The xattrs are files of the hidden
 #	   xattr directory, and fsync(2) of the owner must carry their data.
 #	3. Read the log on disk with zdb: it must already hold the write of
-#	   each xattr.  This is checked before the unmount, which closes the
-#	   log and writes out every pending record with or without the fix.
-#	4. Export and import to replay the log.
+#	   each xattr.
+#	4. Copy the devices, as a crash would leave them, and replay the log
+#	   from the copies.  An unmount or export would close the log and
+#	   write out every pending record, with or without the fix.
 #	5. The user xattr must hold its value and the ACL entry must be
 #	   readable.  The file mode is not checked: it is not logged.
 #
@@ -69,9 +70,11 @@ for len in $(printf %x ${#value}) 2c; do
 	    log_fail "fsync left a $((16#$len)) byte xattr out of the log: $zil"
 done
 
-log_must zfs unmount $TESTPOOL/$TESTFS
+for dev in $VDEV $LDEV; do
+	log_must cp $dev $VDIR2/
+done
 log_must zpool export $TESTPOOL
-log_must zpool import -f -d $VDIR $TESTPOOL
+log_must zpool import -f -d $VDIR2 $TESTPOOL
 
 log_must test -f $file
 typeset actual
