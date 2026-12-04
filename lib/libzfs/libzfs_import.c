@@ -28,7 +28,6 @@
 #include <libzfs.h>
 #include "libzfs_impl.h"
 #include <libzutil.h>
-#include <sys/arc_impl.h>
 
 /*
  * Returns true if the named pool matches the given GUID.
@@ -193,11 +192,18 @@ zpool_clear_label(int fd)
 	}
 
 	if (clear_l2arc_header) {
-		_Static_assert(sizeof (*label) >= sizeof (l2arc_dev_hdr_phys_t),
-		    "label < l2arc_dev_hdr_phys_t");
-		memset(label, 0, sizeof (l2arc_dev_hdr_phys_t));
-		if (pwrite64(fd, label, sizeof (l2arc_dev_hdr_phys_t),
-		    VDEV_LABEL_START_SIZE) == sizeof (l2arc_dev_hdr_phys_t))
+		/*
+		 * The header takes up MAX(its size, 1 << ashift) bytes, which
+		 * is at most 1 << ASHIFT_MAX.  Zero all of that: it is a whole
+		 * number of sectors on any device, and a raw device rejects a
+		 * write of part of a sector.
+		 */
+		const size_t hdr_size = 1ULL << ASHIFT_MAX;
+		_Static_assert(sizeof (*label) >= (1ULL << ASHIFT_MAX),
+		    "label < 1 << ASHIFT_MAX");
+		memset(label, 0, hdr_size);
+		if (pwrite64(fd, label, hdr_size, VDEV_LABEL_START_SIZE) ==
+		    hdr_size)
 			header_cleared = B_TRUE;
 	}
 
