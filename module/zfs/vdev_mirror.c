@@ -927,7 +927,7 @@ vdev_mirror_io_done(zio_t *zio)
 			    zio->io_vd->vdev_ops == &vdev_spare_ops);
 
 			abd_t *pref_abd = NULL;
-			abd_t *last_abd = mm->mm_child[last_good_copy].mc_abd;
+			abd_t *last_abd = best_abd;
 			for (c = 0; c <= last_good_copy; c++) {
 				mc = &mm->mm_child[c];
 				if (mc->mc_error || !mc->mc_tried)
