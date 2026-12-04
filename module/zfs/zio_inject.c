@@ -194,6 +194,7 @@ done:
 	return (injected);
 }
 
+#ifdef ZFS_INJECT_POINTS
 static boolean_t
 zio_inject_handler_exists(int id)
 {
@@ -337,6 +338,7 @@ zio_handle_func_injection(spa_t *spa, const char *tag, int *error)
 
 	return (zio_handle_point_injection(spa, &zp, error));
 }
+#endif	/* ZFS_INJECT_POINTS */
 
 /*
  * Panic the system when a config change happens in the function
@@ -1213,6 +1215,10 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 				return (SET_ERROR(ENOENT));
 			spa = NULL;
 		} else if (record->zi_cmd == ZINJECT_FUNC_FAULT) {
+#ifndef ZFS_INJECT_POINTS
+			/* Injection points are not built into this module. */
+			return (SET_ERROR(ENOTSUP));
+#endif
 			if (record->zi_func[0] == '\0' ||
 			    record->zi_type > ZINJECT_POINT_PAUSE)
 				return (SET_ERROR(EINVAL));
