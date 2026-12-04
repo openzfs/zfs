@@ -70,11 +70,14 @@ log_must set_tunable64 TRIM_TXG_BATCH 8
 typeset vdev_min_ms_count=$(get_tunable VDEV_MIN_MS_COUNT)
 log_must set_tunable64 VDEV_MIN_MS_COUNT 32
 
-typeset VDEV_MAX_MB=$(( floor(4 * MINVDEVSIZE * 0.75 / 1024 / 1024) ))
-typeset VDEV_MIN_MB=$(( floor(4 * MINVDEVSIZE * 0.40 / 1024 / 1024) ))
+typeset VDEV_MAX_MB
+typeset VDEV_MIN_MB
 typeset TXGS=64
 
 for type in "" "mirror" "anymirror0" "anymirror1" "anymirror2" "anymirror3" "raidz2" "draid"; do
+
+	VDEV_MAX_MB=$(( floor(4 * MINVDEVSIZE * 0.75 / 1024 / 1024) ))
+	VDEV_MIN_MB=$(( floor(4 * MINVDEVSIZE * 0.40 / 1024 / 1024) ))
 
 	if [[ "$type" = "" ]]; then
 		VDEVS="$TRIM_VDEV1"
@@ -83,9 +86,10 @@ for type in "" "mirror" "anymirror0" "anymirror1" "anymirror2" "anymirror3" "rai
 	elif [[ "$type" =~ "anymirror" ]]; then
 		VDEVS="$TRIM_VDEV1 $TRIM_VDEV2 $TRIM_VDEV3 $TRIM_VDEV4"
 
-		# The per-vdev utilization is lower due to the capacity
-		# used by the tile map
-		VDEV_MAX_MB=$(( floor(4 * MINVDEVSIZE * 0.50 / 1024 / 1024) ))
+		# The tile map leaves room for 11 tiles (704 MiB) on each
+		# vdev, and the ~250 MiB the fill leaves free can all lie in
+		# the tiles of one vdev, which then holds about 450 MiB.
+		VDEV_MAX_MB=$(( floor(4 * MINVDEVSIZE * 0.42 / 1024 / 1024) ))
 		TXGS=128
 	elif [[ "$type" = "raidz2" ]]; then
 		VDEVS="$TRIM_VDEV1 $TRIM_VDEV2 $TRIM_VDEV3"
