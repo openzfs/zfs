@@ -8,10 +8,37 @@ set -eu
 
 # The default runner has a bunch of development tools and other things
 # that we do not need.  Remove them here to free up a total of 35GB.
-#
-# First remove packages - this frees up ~10GB
 echo "Disk space before purge:"
 df -h /
+
+# Remove packages - this frees up another ~10GB.  Do it before the purge
+# below starts, so that no package is being removed while the directories
+# of the same tools are deleted.
+export DEBIAN_FRONTEND="noninteractive"
+unneeded="microsoft-edge-stable|azure-cli|google-cloud|google-chrome-stable|"\
+"temurin|llvm|firefox|mysql-server|snapd|android|dotnet|haskell|ghcup|"\
+"powershell|julia|swift|miniconda|chromium"
+pkgs=$(dpkg-query -f '${binary:Package}\n' -W | grep -E "$unneeded" || true)
+if [ -n "$pkgs" ]; then
+  # shellcheck disable=SC2086
+  sudo apt-get -y remove $pkgs
+fi
+sudo apt-get -y autoremove
+
+# Remove unneeded files in /usr.  This frees up 25GB but takes about two
+# minutes, so run it in the background, one rm per directory, while the
+# packages are installed below, and wait for it before the disk space is
+# used.
+(
+  for dir in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup \
+      /usr/share/swift /usr/local/share/powershell /usr/local/julia* \
+      /usr/share/miniconda /usr/local/share/chromium; do
+    sudo rm -fr "$dir" &
+  done
+  wait
+) &
+purge_pid=$!
+
 sudo docker image prune --all --force
 sudo docker builder prune -a
 
@@ -23,7 +50,7 @@ probe_mirror() {
 }
 
 setup_fast_apt_mirrors() {
-  local codename probe_path tmp m
+  local codename probe_path tmp m probes=()
   sudo tee /etc/apt/apt.conf.d/99-fast-mirrors >/dev/null <<'EOF'
 Acquire::Retries "2";
 Acquire::http::Timeout "10";
@@ -43,8 +70,10 @@ EOF
     } | awk 'NF && !seen[$0]++'
   ); do
     probe_mirror "$m" "$probe_path" >> "$tmp" &
+    probes+=("$!")
   done
-  wait
+  # A bare wait would also wait for the purge, and forget its status.
+  wait "${probes[@]}"
 
   {
     awk '$1 + 0 > 0' "$tmp" | sort -rn | head -n 5 | awk '{print $2}'
@@ -70,29 +99,14 @@ install_apt_packages() {
 
 setup_fast_apt_mirrors
 
-export DEBIAN_FRONTEND="noninteractive"
 sudo apt-get -y update
-
-unneeded="microsoft-edge-stable|azure-cli|google-cloud|google-chrome-stable|"\
-"temurin|llvm|firefox|mysql-server|snapd|android|dotnet|haskell|ghcup|"\
-"powershell|julia|swift|miniconda|chromium"
-pkgs=$(dpkg-query -f '${binary:Package}\n' -W | grep -E "$unneeded" || true)
-if [ -n "$pkgs" ]; then
-  # shellcheck disable=SC2086
-  sudo apt-get -y remove $pkgs
-fi
-sudo apt-get -y autoremove
-
-# Next, remove unneeded files in /usr.  This frees up an additional 25GB.
-sudo rm -fr /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup \
-        /usr/share/swift /usr/local/share/powershell /usr/local/julia* \
-        /usr/share/miniconda /usr/local/share/chromium
-echo "Disk space after:"
-df -h /
 
 install_apt_packages axel cloud-image-utils daemonize guestfs-tools \
   virt-manager zfsutils-linux
 
+wait $purge_pid
+echo "Disk space after:"
+df -h /
 
 # generate ssh keys
 rm -f ~/.ssh/id_ed25519
