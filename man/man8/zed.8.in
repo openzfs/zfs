@@ -14,7 +14,7 @@
 .\" Developed at Lawrence Livermore National Laboratory (LLNL-CODE-403049).
 .\" Copyright (C) 2013-2014 Lawrence Livermore National Security, LLC.
 .\"
-.Dd August 22, 2022
+.Dd December 3, 2026
 .Dt ZED 8
 .Os
 .
@@ -82,8 +82,10 @@ for zedlets to use.
 Normally zedlets run in a locked-down environment, with hardcoded paths to the
 ZFS commands
 .Pq Ev $ZFS , $ZPOOL , $ZED , … ,
-and a hard-coded
-.Ev $PATH .
+and the system's standard search path
+.Pq Dv _PATH_STDPATH No from In paths.h .
+On glibc systems this is
+.Pa /usr/bin:/bin:/usr/sbin:/sbin .
 This is done for security reasons.
 However, the ZFS test suite uses a custom PATH for its ZFS commands, and passes
 it to

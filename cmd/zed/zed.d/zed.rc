@@ -19,6 +19,9 @@ ZED_EMAIL_ADDR="root"
 ##
 # Name or path of executable responsible for sending notifications via email;
 #   the mail program must be capable of reading a message body from stdin.
+# ZED looks up bare names in the zedlet's restricted PATH.  For a program
+# outside that path, use an absolute path such as /usr/local/bin/alert-zfs.
+# Delivery errors are logged to syslog with ZED_SYSLOG_TAG (default: zed).
 # Email will only be sent if ZED_EMAIL_ADDR is defined.
 #
 #ZED_EMAIL_PROG="mail"
