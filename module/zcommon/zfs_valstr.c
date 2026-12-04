@@ -222,6 +222,7 @@ _VALSTR_BITFIELD_IMPL(zio_flag,
 	{ '.', "EX", "REEXECUTED" },
 	{ '.', "DG", "DELEGATED" },
 	{ '.', "PA", "PREALLOCATED" },
+	{ '.', "SR", "REPAIR_STALE" },
 )
 
 /*
