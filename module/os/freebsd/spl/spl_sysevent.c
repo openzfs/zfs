@@ -183,8 +183,9 @@ log_sysevent(nvlist_t *event)
 
 			(void) nvpair_value_string_array(elem, &strarr, &nelem);
 
-			if (nelem > 0)
-				sbuf_printf(sb, " %s=\"", nvpair_name(elem));
+			if (nelem == 0)
+				break;
+			sbuf_printf(sb, " %s=\"", nvpair_name(elem));
 			for (ii = 0; ii < nelem; ii++) {
 				if (ii != 0)
 					sbuf_putc(sb, ' ');
@@ -196,8 +197,7 @@ log_sysevent(nvlist_t *event)
 				    strcmp(FM_CLASS, strarr[ii]) == 0)
 					type = strarr[ii];
 			}
-			if (nelem > 0)
-				sbuf_putc(sb, '"');
+			sbuf_putc(sb, '"');
 			break;
 		}
 		case DATA_TYPE_NVLIST:
