@@ -282,8 +282,11 @@ case "$1" in
     for i in balloon blk console random scsi; do
       echo "virtio_${i}_load=\"YES\"" | sudo -E tee -a /boot/loader.conf
     done
-    echo "fdescfs /dev/fd fdescfs rw 0 0" | sudo -E tee -a /etc/fstab
-    sudo -E mount /dev/fd
+    if ! awk '$1 !~ /^#/ && $2 == "/dev/fd" && $3 == "fdescfs" { found = 1 }
+        END { exit !found }' /etc/fstab; then
+      echo "fdescfs /dev/fd fdescfs rw 0 0" | sudo -E tee -a /etc/fstab
+    fi
+    sudo -E mount -a -t fdescfs
     sudo -E touch /etc/zfs/exports
     sudo -E sysrc mountd_flags="/etc/zfs/exports"
     echo '[global]' | sudo -E tee /usr/local/etc/smb4.conf >/dev/null
