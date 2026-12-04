@@ -11,15 +11,34 @@ set -eu
 echo "Disk space before purge:"
 df -h /
 
+# Remove packages - this frees up another ~10GB.  Do it before the purge
+# below starts, so that no package is being removed while the directories
+# of the same tools are deleted.
+export DEBIAN_FRONTEND="noninteractive"
+unneeded="microsoft-edge-stable|azure-cli|google-cloud|google-chrome-stable|"\
+"temurin|llvm|firefox|mysql-server|snapd|android|dotnet|haskell|ghcup|"\
+"powershell|julia|swift|miniconda|chromium"
+pkgs=$(dpkg-query -f '${binary:Package}\n' -W | grep -E "$unneeded" || true)
+if [ -n "$pkgs" ]; then
+  # shellcheck disable=SC2086
+  sudo apt-get -y remove $pkgs
+fi
+sudo apt-get -y autoremove
+
 # Remove unneeded files in /usr.  This frees up 25GB but takes about two
-# minutes, so run it in the background while the packages are removed and
-# installed below, and wait for it before the disk space is used.
-sudo rm -fr /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup \
-        /usr/share/swift /usr/local/share/powershell /usr/local/julia* \
-        /usr/share/miniconda /usr/local/share/chromium &
+# minutes, so run it in the background, one rm per directory, while the
+# packages are installed below, and wait for it before the disk space is
+# used.
+(
+  for dir in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup \
+      /usr/share/swift /usr/local/share/powershell /usr/local/julia* \
+      /usr/share/miniconda /usr/local/share/chromium; do
+    sudo rm -fr "$dir" &
+  done
+  wait
+) &
 purge_pid=$!
 
-# Remove packages - this frees up another ~10GB
 sudo docker image prune --all --force
 sudo docker builder prune -a
 
@@ -80,18 +99,7 @@ install_apt_packages() {
 
 setup_fast_apt_mirrors
 
-export DEBIAN_FRONTEND="noninteractive"
 sudo apt-get -y update
-
-unneeded="microsoft-edge-stable|azure-cli|google-cloud|google-chrome-stable|"\
-"temurin|llvm|firefox|mysql-server|snapd|android|dotnet|haskell|ghcup|"\
-"powershell|julia|swift|miniconda|chromium"
-pkgs=$(dpkg-query -f '${binary:Package}\n' -W | grep -E "$unneeded" || true)
-if [ -n "$pkgs" ]; then
-  # shellcheck disable=SC2086
-  sudo apt-get -y remove $pkgs
-fi
-sudo apt-get -y autoremove
 
 install_apt_packages axel cloud-image-utils daemonize guestfs-tools \
   virt-manager zfsutils-linux
