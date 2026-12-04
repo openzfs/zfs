@@ -21,9 +21,7 @@
 # pool is space-constrained.
 #
 # If the pool is too full, deleting a clone's livelist in `sublist_delete_sync`
-# or `livelist_delete_sync` may fail with ENOSPC.  Such errors are most likely
-# transient; deferred frees will drain in future TXGs.  ZFS should handle these
-# errors by waiting for the next TXG and retrying.
+# or `livelist_delete_sync` must not fail with ENOSPC.
 #
 # STRATEGY:
 # 1. Create a small pool so slop is spa_min_slop (128M).
@@ -37,16 +35,8 @@
 # 5. Set a reservation on the sibling that consumes remaining NORMAL-check
 #    space, then remove the large file so deferred frees accumulate while
 #    root dd_used_bytes stays high.
-# 6. Sync several txgs (the panic window), drop the reservation, and
-#    wait for livelist deletion to finish.
-#
-# To verify that the intended code path was reached, while executing the test
-# watch for the 'livelist...ENOSPC' message like this:
-#
-# dtrace -i 'sdt:openzfs::zfs-dbgmsg {printf("%s", stringof(args[0]));}' | egrep ENOSPC
-# dtrace: description 'sdt:openzfs::zfs-dbgmsg ' matched 1 probe
-#   1  88319                  none:zfs-dbgmsg spa.c:3400:spa_livelist_delete_enospc_backoff(): livelist 170 deletion hit ENOSPC, will retry
-#
+# 6. Sync several txgs (the panic window) and wait for livelist deletion to
+#    finish.
 
 . $STF_SUITE/include/libtest.shlib
 
@@ -124,12 +114,10 @@ done
 
 log_must poolexists $TESTPOOL2
 
-# Allow the livelist delete to finish once deferred space has drained.
-log_must zfs set reservation=none $TESTPOOL2/rsrv
 log_must zpool wait -t free $TESTPOOL2
 sync_pool $TESTPOOL2
 
 zdb -vvvvv $TESTPOOL2 | grep Livelist >/dev/null && \
     log_fail "livelist still present after clone destroy"
 
-log_pass "Destroying a clone livelist under ENOSPC did not panic."
+log_pass "Destroying a clone livelist in a nearly full pool did not panic."
