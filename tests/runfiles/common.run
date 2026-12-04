@@ -805,6 +805,7 @@ tags = ['functional', 'fadvise']
 [tests/functional/failmode]
 tests = ['failmode_dmu_tx_wait', 'failmode_dmu_tx_continue',
     'failmode_fsync_wait', 'failmode_fsync_continue',
+    'failmode_reguid',
     'failmode_msync_wait', 'failmode_msync_continue',
     'failmode_osync_wait', 'failmode_osync_continue',
     'failmode_syncalways_wait', 'failmode_syncalways_continue',
