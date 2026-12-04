@@ -243,14 +243,20 @@ Requires(postun): kmod
 EOF
 
 	# second part — depmod helper macro
+	#
+	# Always run depmod for the target kernel, not for the running
+	# kernel.  The kmod package is often installed for a kernel that
+	# is not running yet (e.g. a new kernel before the reboot).  Skip
+	# depmod when the module directory is gone (%postun after the
+	# kernel was removed).
 	cat <<EOF
 %global _kmodtool_depmod_post \\
 if [ -f /boot/System.map-${kernel_uname_r} ] ; then \\
   ${prefix}${depmod_path} -aeF /boot/System.map-${kernel_uname_r} ${kernel_uname_r} >/dev/null ; \\
 elif [ -f /lib/modules/${kernel_uname_r}/System.map ] ; then \\
   ${prefix}${depmod_path} -aeF /lib/modules/${kernel_uname_r}/System.map ${kernel_uname_r} >/dev/null ; \\
-else \\
-  ${prefix}${depmod_path} -a >/dev/null ; \\
+elif [ -d /lib/modules/${kernel_uname_r} ] ; then \\
+  ${prefix}${depmod_path} -a ${kernel_uname_r} >/dev/null ; \\
 fi || :
 EOF
 
@@ -294,7 +300,7 @@ EOF
 	else
 	  cat <<EOF
 %post          -n %{package_kmod_name}
-[ "\$(uname -r)" = "${kernel_uname_r}"  ] && ${prefix}${depmod_path} -a > /dev/null || :
+%{_kmodtool_depmod_post}
 %if %{with rhel_kabi}
 if [[ "\$(uname -r)" == "${kernel_uname_r}" ]] ; then
 	modules=( \$(find ${prefix}/lib/modules/${kernel_uname_r}/extra/${kmodname}/ \
@@ -313,7 +319,7 @@ fi
 %endif
 
 %postun        -n %{package_kmod_name}
-[ "\$(uname -r)" = "${kernel_uname_r}"  ] && ${prefix}${depmod_path} -a > /dev/null || :
+%{_kmodtool_depmod_post}
 %if %{with rhel_kabi}
 if [[ "\$(uname -r)" == "${kernel_uname_r}" ]] ; then
 	modules=( \$(cat /var/run/rpm-%{package_kmod_name}-modules) )
