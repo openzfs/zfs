@@ -25,7 +25,11 @@
 #	   check that it stays blocked there, counted once.
 #	4. Clear the handler, and check that the import completes and the
 #	   pool is usable.
-#	5. Check that -A pause is rejected without -n, and with -e or -D.
+#	5. Export the pool and add a pause bounded by -D.  Check that the
+#	   import goes on by itself once the bound has passed, and that the
+#	   handler stays, counting the pause that ran out as an injection.
+#	6. Check that -A pause is rejected without -n, and with -e, and that
+#	   its bound must be a positive number of milliseconds.
 #
 
 . $STF_SUITE/include/libtest.shlib
@@ -81,9 +85,41 @@ pid=0
 log_must poolexists $POOL
 log_must zpool sync $POOL
 
+#
+# A pause bounded by -D ends by itself, and its handler stays.
+#
+typeset -i bound=3
+log_must zpool export $POOL
+id=$(zinject -q -n $POINT -A pause -D $((bound * 1000)) $POOL)
+log_must test -n "$id"
+log_must test "$(inject_point_field $id ACTION)" = "pause<=$((bound * 1000))ms"
+
+typeset -i start=$SECONDS
+zpool import -d $TEST_BASE_DIR $POOL &
+pid=$!
+wait_inject_point $id 1 60 || log_fail "the import did not reach $POINT"
+typeset -i deadline=$((SECONDS + 60))
+while kill -0 $pid 2>/dev/null && ((SECONDS < deadline)); do
+	sleep 0.5
+done
+kill -0 $pid 2>/dev/null && log_fail "the bounded pause did not end by itself"
+wait $pid
+status=$?
+pid=0
+((status == 0)) ||
+    log_fail "the import failed after the bounded pause: $status"
+((SECONDS - start >= bound)) ||
+    log_fail "the import was paused for less than ${bound}s"
+log_must poolexists $POOL
+log_must test "$(inject_point_field $id MATCH)" = "1"
+log_must test "$(inject_point_field $id INJECT)" = "2"
+log_must zinject -c $id
+
 log_mustnot zinject -A pause $POOL
+log_mustnot zinject -A pause -D 10 $POOL
 log_mustnot zinject -n $POINT -A pause -e io $POOL
-log_mustnot zinject -n $POINT -A pause -D 10 $POOL
+log_mustnot zinject -n $POINT -A pause -D 10 -e io $POOL
+log_mustnot zinject -n $POINT -A pause -D 0 $POOL
 log_mustnot zinject -n $POINT -A bogus $POOL
 [[ "$(zinject)" == "No handlers registered."* ]] ||
     log_fail "a rejected handler was registered"

@@ -212,33 +212,77 @@ zio_inject_handler_exists(int id)
 }
 
 /*
- * Block the calling thread until handler id is removed ("zinject -c"), or
- * until the point's zp_stop() returns B_TRUE, in which case return B_TRUE.
- * Removing a handler is an injection event, so wait on the event cv and
- * check again after each event.  zp_stop() is checked at least once a
- * second.
+ * How a pause at an injection point ended.
  */
-static boolean_t
-zio_inject_pause(int id, const zio_inject_point_t *zp)
+typedef enum zio_inject_pause_end {
+	ZIO_INJECT_PAUSE_CLEARED,	/* the handler was removed */
+	ZIO_INJECT_PAUSE_STOPPED,	/* zp_stop() returned B_TRUE */
+	ZIO_INJECT_PAUSE_EXPIRED,	/* the handler's bound passed */
+} zio_inject_pause_end_t;
+
+/*
+ * Block the calling thread until handler id is removed ("zinject -c"),
+ * until the point's zp_stop() returns B_TRUE, or, if bound is not zero,
+ * until bound nanoseconds have passed, and return which of these ended
+ * it.  Removing a handler is an injection event, so wait on the event cv
+ * and check again after each event.  zp_stop() is checked at least once
+ * a second.
+ */
+static zio_inject_pause_end_t
+zio_inject_pause(int id, const zio_inject_point_t *zp, hrtime_t bound)
 {
+	hrtime_t deadline = bound == 0 ? 0 : gethrtime() + bound;
+
 	for (;;) {
 		mutex_enter(&inject_event_mtx);
 		uint64_t seen = inject_event_count;
 		mutex_exit(&inject_event_mtx);
 
 		if (!zio_inject_handler_exists(id))
-			return (B_FALSE);
+			return (ZIO_INJECT_PAUSE_CLEARED);
 		if (zp->zp_stop != NULL && zp->zp_stop(zp->zp_stop_arg))
-			return (B_TRUE);
+			return (ZIO_INJECT_PAUSE_STOPPED);
+
+		hrtime_t wakeup = gethrtime() + SEC2NSEC(1);
+		if (deadline != 0) {
+			if (gethrtime() >= deadline)
+				return (ZIO_INJECT_PAUSE_EXPIRED);
+			wakeup = MIN(wakeup, deadline);
+		}
 
 		mutex_enter(&inject_event_mtx);
 		while (inject_event_count == seen) {
-			if (cv_timedwait(&inject_event_cv,
-			    &inject_event_mtx, ddi_get_lbolt() + hz) < 0)
+			if (cv_timedwait_hires(&inject_event_cv,
+			    &inject_event_mtx, wakeup, MSEC2NSEC(1),
+			    CALLOUT_FLAG_ABSOLUTE) < 0)
 				break;
 		}
 		mutex_exit(&inject_event_mtx);
 	}
+}
+
+/*
+ * A bounded pause of handler id ended by its bound.  Count that as a
+ * further injection, if the handler is still there, so that a test can
+ * tell from the handler's INJECT count how its pauses ended.
+ */
+static void
+zio_inject_pause_expired(int id)
+{
+	inject_handler_t *handler;
+
+	rw_enter(&inject_lock, RW_WRITER);
+	for (handler = list_head(&inject_handlers); handler != NULL;
+	    handler = list_next(&inject_handlers, handler)) {
+		if (handler->zi_id == id) {
+			handler->zi_record.zi_inject_count++;
+			break;
+		}
+	}
+	rw_exit(&inject_lock);
+
+	if (handler != NULL)
+		zio_inject_notify();
 }
 
 /*
@@ -251,9 +295,12 @@ zio_inject_pause(int id, const zio_inject_point_t *zp)
  *			succeeds and a test sees a failure followed by a
  *			success.
  * ZINJECT_POINT_DELAY	sleep for the handler's delay, then return 0.
- * ZINJECT_POINT_PAUSE	block until the handler is removed, or until
+ * ZINJECT_POINT_PAUSE	block until the handler is removed, until
  *			zp->zp_stop() returns B_TRUE (then set
- *			zp->zp_stopped), and return 0.
+ *			zp->zp_stopped), or until the handler's bound
+ *			(zi_timer, if not zero) has passed, and return 0.
+ *			A pause that ends by its bound is counted as a
+ *			further injection, and the handler stays.
  *
  * Otherwise return 0.  Callers test zio_injection_enabled first.
  *
@@ -316,12 +363,20 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 	case ZINJECT_POINT_DELAY:
 		zfs_sleep_until(gethrtime() + delay);
 		break;
-	case ZINJECT_POINT_PAUSE:
+	case ZINJECT_POINT_PAUSE: {
+		zio_inject_pause_end_t end;
+
 		zfs_dbgmsg("zinject: handler %d paused at %s", id, tag);
-		zp->zp_stopped = zio_inject_pause(id, zp);
+		end = zio_inject_pause(id, zp, delay);
+		zp->zp_stopped = (end == ZIO_INJECT_PAUSE_STOPPED);
+		if (end == ZIO_INJECT_PAUSE_EXPIRED)
+			zio_inject_pause_expired(id);
 		zfs_dbgmsg("zinject: handler %d %s at %s", id,
-		    zp->zp_stopped ? "stopped" : "resumed", tag);
+		    end == ZIO_INJECT_PAUSE_STOPPED ? "stopped" :
+		    end == ZIO_INJECT_PAUSE_EXPIRED ? "expired" : "resumed",
+		    tag);
 		break;
+	}
 	}
 
 	return (ret);
