@@ -454,6 +454,13 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		if (drba->drba_cookie->drc_force)
 			return (SET_ERROR(EINVAL));
 
+		/*
+		 * Nor is a resumable receive, whose resume state would be
+		 * stored in the snapshot being healed.
+		 */
+		if (drba->drba_cookie->drc_resumable)
+			return (SET_ERROR(EINVAL));
+
 		/* Must have keys loaded if doing encrypted non-raw recv. */
 		if (encrypted && !raw) {
 			if (spa_keystore_lookup_key(dp->dp_spa, ds->ds_object,
@@ -475,6 +482,17 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		    dsl_dataset_phys(snap)->ds_guid) {
 			dsl_dataset_rele(snap, FTAG);
 			return (SET_ERROR(ENOTSUP));
+		}
+
+		/*
+		 * dmu_recv_begin_sync() has to own the snapshot, which fails
+		 * while it has another owner, such as a mount or an open zvol.
+		 * This comes after the stream check, so that a stream that
+		 * cannot heal the snapshot is not reported as a busy dataset.
+		 */
+		if (dsl_dataset_has_owner(snap)) {
+			dsl_dataset_rele(snap, FTAG);
+			return (SET_ERROR(EBUSY));
 		}
 		dsl_dataset_rele(snap, FTAG);
 	} else if (fromguid != 0) {
@@ -1041,8 +1059,15 @@ dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 		    numredactsnaps, tx);
 	}
 
-	dmu_buf_will_dirty(newds->ds_dbuf, tx);
-	dsl_dataset_phys(newds)->ds_flags |= DS_FLAG_INCONSISTENT;
+	/*
+	 * A corrective receive only rewrites damaged blocks of the snapshot
+	 * in place and owns it meanwhile, so it is not marked inconsistent,
+	 * which would keep it from being mounted after the receive.
+	 */
+	if (!drc->drc_heal) {
+		dmu_buf_will_dirty(newds->ds_dbuf, tx);
+		dsl_dataset_phys(newds)->ds_flags |= DS_FLAG_INCONSISTENT;
+	}
 
 	/*
 	 * When receiving, we refuse to accept streams that are missing the
@@ -5227,7 +5252,7 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	    DMU_SUBSTREAM);
 	ASSERT3U(drc->drc_drrb->drr_type, <, DMU_OST_NUMTYPES);
 
-	ASSERT(dsl_dataset_phys(drc->drc_ds)->ds_flags & DS_FLAG_INCONSISTENT);
+	IMPLY(!drc->drc_heal, DS_IS_INCONSISTENT(drc->drc_ds));
 	ASSERT0(drc->drc_os->os_encrypted &&
 	    (drc->drc_featureflags & DMU_BACKUP_FEATURE_EMBED_DATA));
 
@@ -5544,6 +5569,12 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 	drc->drc_ds->ds_objset->os_raw_receive = B_FALSE;
 
 	if (drc->drc_heal) {
+		/* Clear the mark earlier releases left on a healed snapshot */
+		if (DS_IS_INCONSISTENT(drc->drc_ds)) {
+			dmu_buf_will_dirty(drc->drc_ds->ds_dbuf, tx);
+			dsl_dataset_phys(drc->drc_ds)->ds_flags &=
+			    ~DS_FLAG_INCONSISTENT;
+		}
 		if (drc->drc_keynvl != NULL) {
 			nvlist_free(drc->drc_keynvl);
 			drc->drc_keynvl = NULL;
