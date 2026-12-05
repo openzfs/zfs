@@ -1117,6 +1117,10 @@ zpl_ioctl_setflags(struct file *filp, void __user *arg)
 	if (copy_from_user(&flags, arg, sizeof (flags)))
 		return (-EFAULT);
 
+	/* zfs_setattr() checks the superblock, not the mount. */
+	if (zpl_file_mnt_readonly(filp))
+		return (-EROFS);
+
 	err = __zpl_ioctl_setflags(ip, flags, &xva);
 	if (err)
 		return (err);
@@ -1157,6 +1161,10 @@ zpl_ioctl_setxattr(struct file *filp, void __user *arg)
 
 	if (copy_from_user(&fsx, arg, sizeof (fsx)))
 		return (-EFAULT);
+
+	/* zfs_setattr() checks the superblock, not the mount. */
+	if (zpl_file_mnt_readonly(filp))
+		return (-EROFS);
 
 	if (!zpl_is_valid_projid(fsx.fsx_projid))
 		return (-EINVAL);
@@ -1252,6 +1260,10 @@ zpl_ioctl_setdosflags(struct file *filp, void __user *arg)
 
 	if (copy_from_user(&dosflags, arg, sizeof (dosflags)))
 		return (-EFAULT);
+
+	/* zfs_setattr() checks the superblock, not the mount. */
+	if (zpl_file_mnt_readonly(filp))
+		return (-EROFS);
 
 	err = __zpl_ioctl_setdosflags(ip, dosflags, &xva);
 	if (err)
