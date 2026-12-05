@@ -44,7 +44,7 @@ typeset -a args=("-?" "blah blah" "-%" "--?" "-*" "-=" \
     "-b" "-c" "-d" "-f" "-g" "-h" "-i" "-j" "-k" "-l" \
     "-m" "-n" "-o" "-q" "-r" "-u" "-v" "-x" "-y" "-z" \
     "-A" "-B" "-D" "-E" "-F" "-G" "-H" "-I" "-J" "-K" "-L" \
-    "-M" "-N" "-O" "-P" "-Q" "-R" "-S" "-T" "-U" "-V" "-W" "-X" "-Y" "-Z")
+    "-M" "-N" "-O" "-P" "-Q" "-S" "-T" "-U" "-V" "-W" "-X" "-Y" "-Z")
 
 
 log_assert "Execute 'zpool scrub' using invalid parameters."
@@ -78,5 +78,14 @@ log_mustnot zpool scrub -s -S "2000-01-01" -E "2099-12-31" $TESTPOOL
 log_mustnot zpool scrub -C -S "2000-01-01" $TESTPOOL
 log_mustnot zpool scrub -C -E "2099-12-31" $TESTPOOL
 log_mustnot zpool scrub -C -S "2000-01-01" -E "2099-12-31" $TESTPOOL
+
+log_mustnot zpool scrub -R -e $TESTPOOL
+log_mustnot zpool scrub -R -p $TESTPOOL
+log_mustnot zpool scrub -R -s $TESTPOOL
+log_mustnot zpool scrub -R -C $TESTPOOL
+log_mustnot zpool scrub -R -S "2000-01-01" $TESTPOOL
+log_mustnot zpool scrub -R -E "2099-12-31" $TESTPOOL
+log_mustnot zpool scrub -R -S "2000-01-01" -E "2099-12-31" $TESTPOOL
+log_mustnot zpool scrub -R -t -S "2000-01-01" $TESTPOOL
 
 log_pass "Badly formed 'zpool scrub' parameters fail as expected."

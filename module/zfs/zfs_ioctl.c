@@ -1933,7 +1933,8 @@ zfs_scan_ioc_validate(uint64_t scan_type, uint64_t scan_cmd,
 
 	/* Reject undefined bits in scan_cmd. */
 	if (scan_cmd != 0 &&
-	    (scan_cmd & ~(POOL_SCRUB_PAUSE | POOL_SCRUB_FROM_LAST_TXG)) != 0)
+	    (scan_cmd & ~(POOL_SCRUB_PAUSE | POOL_SCRUB_FROM_LAST_TXG |
+	    POOL_SCRUB_RECENT)) != 0)
 		return (SET_ERROR(EINVAL));
 
 	/* Reject undefined bits in scan_flags. */
@@ -1972,6 +1973,16 @@ zfs_scan_ioc_validate(uint64_t scan_type, uint64_t scan_cmd,
 	/* From last TXG scrub should not have dates set */
 	if ((scan_cmd & POOL_SCRUB_FROM_LAST_TXG) &&
 	    (date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	/* Recent scrub must not be combined with any other scrub command. */
+	if ((scan_cmd & POOL_SCRUB_RECENT) != 0 &&
+	    scan_cmd != POOL_SCRUB_RECENT)
+		return (SET_ERROR(EINVAL));
+
+	/* Recent scrub is only valid for scrubs and has no date range. */
+	if (scan_cmd == POOL_SCRUB_RECENT && (scan_type != POOL_SCAN_SCRUB ||
+	    date_start != 0 || date_end != 0))
 		return (SET_ERROR(EINVAL));
 
 	/* Resilver should have cmd set to normal and not have dates set */
@@ -2067,6 +2078,8 @@ zfs_ioc_pool_scrub(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 		error = spa_scrub_pause_resume(spa, POOL_SCRUB_PAUSE);
 	} else if (scan_type == POOL_SCAN_NONE) {
 		error = spa_scan_stop(spa);
+	} else if (scan_cmd == POOL_SCRUB_RECENT) {
+		error = spa_scan_recent(spa, scan_flags);
 	} else {
 		uint64_t txg_start = 0, txg_end = 0;
 
@@ -6574,6 +6587,7 @@ zfs_ioc_clear(zfs_cmd_t *zc)
 	spa_t *spa;
 	vdev_t *vd;
 	int error;
+	boolean_t resume_scrub;
 
 	/*
 	 * On zpool clear we also fix up missing slogs
@@ -6628,6 +6642,7 @@ zfs_ioc_clear(zfs_cmd_t *zc)
 		return (SET_ERROR(EREMOTEIO));
 	}
 
+	resume_scrub = spa_suspended(spa);
 	spa_vdev_state_enter(spa, SCL_NONE);
 
 	if (zc->zc_guid == 0) {
@@ -6652,6 +6667,13 @@ zfs_ioc_clear(zfs_cmd_t *zc)
 	 */
 	if (zio_resume(spa) != 0)
 		error = SET_ERROR(EIO);
+
+	/*
+	 * If we successfully resumed a previously suspended pool, scrub the
+	 * recently written data.
+	 */
+	if (error == 0 && resume_scrub && zfs_scrub_after_resume)
+		(void) spa_scan_recent(spa, 0);
 
 	spa_close(spa, FTAG);
 
