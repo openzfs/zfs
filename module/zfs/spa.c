@@ -10338,8 +10338,21 @@ spa_async_thread(void *arg)
 	if (tasks & SPA_ASYNC_RESILVER &&
 	    !vdev_rebuild_active(spa->spa_root_vdev) &&
 	    (!dsl_scan_resilvering(dp) ||
-	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_RESILVER_DEFER)))
-		dsl_scan_restart_resilver(dp, 0);
+	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_RESILVER_DEFER))) {
+		/*
+		 * The detach above can remove the only device that needed
+		 * a resilver, and a restart with nothing to resilver sets
+		 * up a scrub.  Check again, as vdev_reopen() does.
+		 */
+		spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+		boolean_t needed = vdev_resilver_needed(spa->spa_root_vdev,
+		    NULL, NULL);
+		spa_config_exit(spa, SCL_CONFIG, FTAG);
+		if (needed)
+			dsl_scan_restart_resilver(dp, 0);
+		else
+			spa_notify_waiters(spa);
+	}
 
 	if (tasks & SPA_ASYNC_INITIALIZE_RESTART) {
 		spa_namespace_enter(FTAG);
