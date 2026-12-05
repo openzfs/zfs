@@ -21,4 +21,4 @@
 poolexists $TESTPOOL && destroy_pool $TESTPOOL
 
 log_must delete_sparse_files
-restore_tunable ANYRAID_MIN_TILE_SIZE
+restore_group_tunable ANYRAID_MIN_TILE_SIZE

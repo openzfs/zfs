@@ -17,6 +17,6 @@
 
 . $STF_SUITE/include/libtest.shlib
 
-restore_tunable METASLAB_FORCE_GANGING
-restore_tunable METASLAB_FORCE_GANGING_PCT
+restore_group_tunable METASLAB_FORCE_GANGING
+restore_group_tunable METASLAB_FORCE_GANGING_PCT
 default_cleanup
