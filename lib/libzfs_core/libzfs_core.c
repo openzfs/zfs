@@ -1832,21 +1832,38 @@ lzc_set_vdev_prop(const char *poolname, nvlist_t *innvl, nvlist_t **outnvl)
  * crypto_cmd should be a value from dcp_cmd_t. If the command specifies to
  * load or change a wrapping key, the key should be specified in the
  * hidden_args nvlist so that it is not logged.
+ *
+ * The key slot the wrapping key was derived from travels in hidden_args as
+ * "keyslot" (uint64, optional, default 1). Slot 1 is the primary slot and
+ * the only one a kernel without feature@keyslots understands.
  */
 int
 lzc_load_key(const char *fsname, boolean_t noop, uint8_t *wkeydata,
     uint_t wkeylen)
 {
+	/* Slot 1 is the primary slot, which every kernel understands. */
+	return (lzc_load_key_slot(fsname, noop, wkeydata, wkeylen, 1));
+}
+
+/*
+ * Load the wrapping key from the named key slot. Slot 1 is the primary slot;
+ * slot 0 is not a slot.
+ */
+int
+lzc_load_key_slot(const char *fsname, boolean_t noop, uint8_t *wkeydata,
+    uint_t wkeylen, uint64_t slot)
+{
 	int error;
 	nvlist_t *ioc_args;
 	nvlist_t *hidden_args;
 
-	if (wkeydata == NULL)
+	if (wkeydata == NULL || slot == 0)
 		return (EINVAL);
 
 	ioc_args = fnvlist_alloc();
 	hidden_args = fnvlist_alloc();
 	fnvlist_add_uint8_array(hidden_args, "wkeydata", wkeydata, wkeylen);
+	fnvlist_add_uint64(hidden_args, "keyslot", slot);
 	fnvlist_add_nvlist(ioc_args, ZPOOL_HIDDEN_ARGS, hidden_args);
 	if (noop)
 		fnvlist_add_boolean(ioc_args, "noop");
@@ -1884,6 +1901,103 @@ lzc_change_key(const char *fsname, uint64_t crypt_cmd, nvlist_t *props,
 		fnvlist_add_nvlist(ioc_args, "props", props);
 
 	error = lzc_ioctl(ZFS_IOC_CHANGE_KEY, fsname, ioc_args, NULL);
+	nvlist_free(hidden_args);
+	nvlist_free(ioc_args);
+
+	return (error);
+}
+
+/*
+ * Add a key slot to an encryption root. The slot's wrapping key is derived by
+ * the caller and its derivation parameters travel in `props` (keyformat,
+ * keylocation, pbkdf2salt, pbkdf2iters). A `slot` of 0 allocates the lowest
+ * free slot; the number that was used comes back in *slot_out.
+ */
+int
+lzc_keyslot_add(const char *fsname, uint64_t slot, nvlist_t *props,
+    uint8_t *wkeydata, uint_t wkeylen, uint64_t *slot_out)
+{
+	int error;
+	nvlist_t *ioc_args, *hidden_args, *outnvl = NULL;
+
+	if (wkeydata == NULL || slot_out == NULL)
+		return (EINVAL);
+
+	ioc_args = fnvlist_alloc();
+	if (slot != 0)
+		fnvlist_add_uint64(ioc_args, "slot", slot);
+	if (props != NULL)
+		fnvlist_add_nvlist(ioc_args, "props", props);
+
+	hidden_args = fnvlist_alloc();
+	fnvlist_add_uint8_array(hidden_args, "wkeydata", wkeydata, wkeylen);
+	fnvlist_add_nvlist(ioc_args, ZPOOL_HIDDEN_ARGS, hidden_args);
+
+	error = lzc_ioctl(ZFS_IOC_KEYSLOT_ADD, fsname, ioc_args, &outnvl);
+
+	nvlist_free(hidden_args);
+	nvlist_free(ioc_args);
+
+	/*
+	 * The kernel reports the slot it used. lzc_ioctl() sizes the result
+	 * buffer at 128 KiB and grows it on ENOMEM, so this entry cannot be
+	 * trimmed away; a missing one means the two sides disagree about the
+	 * contract, which must not be reported as a plain success.
+	 */
+	if (error == 0 && (outnvl == NULL ||
+	    nvlist_lookup_uint64(outnvl, "slot", slot_out) != 0))
+		error = EINVAL;
+
+	nvlist_free(outnvl);
+
+	return (error);
+}
+
+/*
+ * Remove a key slot from an encryption root. The slot's keylocation_<n>
+ * property is deleted by the same transaction.
+ */
+int
+lzc_keyslot_remove(const char *fsname, uint64_t slot)
+{
+	nvlist_t *ioc_args = fnvlist_alloc();
+	int error;
+
+	fnvlist_add_uint64(ioc_args, "slot", slot);
+
+	error = lzc_ioctl(ZFS_IOC_KEYSLOT_REMOVE, fsname, ioc_args, NULL);
+	nvlist_free(ioc_args);
+
+	return (error);
+}
+
+/*
+ * Rewrap a key slot: replace the secret that unlocks slot n, keeping the slot
+ * number and the slot's keyformat. The new wrapping key is derived by the
+ * caller and travels in hidden_args, as for keyslot add; the kernel reports
+ * nothing back.
+ */
+int
+lzc_keyslot_rewrap(const char *fsname, uint64_t slot, nvlist_t *props,
+    uint8_t *wkeydata, uint_t wkeylen)
+{
+	int error;
+	nvlist_t *ioc_args, *hidden_args;
+
+	if (wkeydata == NULL || slot == 0)
+		return (EINVAL);
+
+	ioc_args = fnvlist_alloc();
+	fnvlist_add_uint64(ioc_args, "slot", slot);
+	if (props != NULL)
+		fnvlist_add_nvlist(ioc_args, "props", props);
+
+	hidden_args = fnvlist_alloc();
+	fnvlist_add_uint8_array(hidden_args, "wkeydata", wkeydata, wkeylen);
+	fnvlist_add_nvlist(ioc_args, ZPOOL_HIDDEN_ARGS, hidden_args);
+
+	error = lzc_ioctl(ZFS_IOC_KEYSLOT_REWRAP, fsname, ioc_args, NULL);
+
 	nvlist_free(hidden_args);
 	nvlist_free(ioc_args);
 

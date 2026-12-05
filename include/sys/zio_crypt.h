@@ -102,6 +102,20 @@ int zio_crypt_key_get_salt(zio_crypt_key_t *key, uint8_t *salt_out);
 
 int zio_crypt_key_wrap(crypto_key_t *cwkey, zio_crypt_key_t *key, uint8_t *iv,
     uint8_t *mac, uint8_t *keydata_out, uint8_t *hmac_keydata_out);
+
+/*
+ * Wrap or unwrap a wrapping key for storage in a key slot. `slot_key` is the
+ * slot's key and `wkey` the root's wrapping key, both WRAPPING_KEY_LEN bytes;
+ * `cipher` holds at least that many. The wrap call generates the IV and binds
+ * the ciphertext to the GUID, suite, version and slot. Authentication failures
+ * return ECKSUM.
+ */
+int zio_crypt_slot_wrap(uint64_t crypt, crypto_key_t *slot_key, uint64_t guid,
+    uint64_t version, uint64_t slot, uint8_t *wkey, uint8_t *iv,
+    uint8_t *mac, uint8_t *cipher);
+int zio_crypt_slot_unwrap(uint64_t crypt, crypto_key_t *slot_key, uint64_t guid,
+    uint64_t version, uint64_t slot, uint8_t *cipher, const uint8_t *iv,
+    uint8_t *mac, uint8_t *wkey);
 int zio_crypt_key_unwrap(crypto_key_t *cwkey, uint64_t crypt, uint64_t version,
     uint64_t guid, uint8_t *keydata, uint8_t *hmac_keydata, uint8_t *iv,
     uint8_t *mac, zio_crypt_key_t *key);
