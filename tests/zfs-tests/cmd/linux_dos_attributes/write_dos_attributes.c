@@ -22,6 +22,7 @@
  */
 
 #include <err.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +67,13 @@ found:;
 	}
 
 	int fd = open(argv[2], O_RDWR | O_APPEND | O_CLOEXEC);
+	/*
+	 * The ioctls don't need a writable descriptor.  On a read-only
+	 * mount, or for a directory, use a read-only one, so that the
+	 * ioctl itself decides whether the change is allowed.
+	 */
+	if (fd == -1 && (errno == EROFS || errno == EISDIR))
+		fd = open(argv[2], O_RDONLY | O_CLOEXEC);
 	if (fd == -1)
 		err(EXIT_FAILURE, "%s", argv[2]);
 
