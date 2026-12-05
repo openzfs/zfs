@@ -5491,9 +5491,12 @@ metaslab_alloc_dva_range(spa_t *spa, metaslab_class_t *mc, uint64_t psize,
 	 * This will result in more split blocks when using device removal,
 	 * and a large number of split blocks coupled with ztest-induced
 	 * damage can result in extremely long reconstruction times.  This
-	 * will also test spilling from special to normal.
+	 * will also test spilling from special to normal.  A block at or below
+	 * spa_min_alloc can't be ganged (see zio_dva_allocate()), so
+	 * forcing it would just fail the write.
 	 */
 	if (psize >= metaslab_force_ganging &&
+	    psize > spa->spa_min_alloc &&
 	    metaslab_force_ganging_pct > 0 &&
 	    (random_in_range(100) < MIN(metaslab_force_ganging_pct, 100))) {
 		metaslab_trace_add(zal, NULL, NULL, psize, d, TRACE_FORCE_GANG,
