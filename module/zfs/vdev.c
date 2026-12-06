@@ -1775,8 +1775,12 @@ vdev_metaslab_init(vdev_t *vd, uint64_t txg)
 		VERIFY0(metaslab_init(vd->vdev_log_mg, slog_msid, sm_obj, txg,
 		    &vd->vdev_ms[slog_msid]));
 
+		/*
+		 * A read-only pool allocates nothing, so it maps no tile
+		 * for the embedded slog metaslab.
+		 */
 		metaslab_t *msp = vd->vdev_ms[slog_msid];
-		if (vd->vdev_ops == &vdev_anyraid_ops &&
+		if (vd->vdev_ops == &vdev_anyraid_ops && spa_writeable(spa) &&
 		    !vdev_anyraid_mapped(vd, msp->ms_start, txg)) {
 			vdev_anyraid_map(vd, msp->ms_start);
 		}
