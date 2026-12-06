@@ -25,7 +25,9 @@
 # STRATEGY:
 #	1. Create 2 separate zpools, zpool name lengths must be the same.
 #	2. Attempt to simultaneously create a snapshot of each pool.
-#	3. Verify the snapshot creation failed.
+#	3. Verify the snapshot creation failed, and that the error names
+#	   the pools rather than two snapshots of one dataset.
+#	4. Verify two snapshots of one dataset still report that cause.
 #
 
 verify_runnable "both"
@@ -54,6 +56,12 @@ log_must mkfile $MINVDEVSIZE $SNAPDEV2
 log_must zpool create $SNAPPOOL1 $SNAPDEV1
 log_must zpool create $SNAPPOOL2 $SNAPDEV2
 
-log_mustnot zfs snapshot $SNAPPOOL1@snap1 $SNAPPOOL2@snap2
+log_mustnot_expect "same pool" \
+    zfs snapshot $SNAPPOOL1@snap1 $SNAPPOOL2@snap2
+log_mustnot snapexists $SNAPPOOL1@snap1
+log_mustnot snapexists $SNAPPOOL2@snap2
+
+log_mustnot_expect "multiple snapshots of same fs" \
+    zfs snapshot $SNAPPOOL1@snap1 $SNAPPOOL1@snap2
 
 log_pass "'zfs snapshot pool1@snap1 pool2@snap2' should fail since snapshots are in different pools."
