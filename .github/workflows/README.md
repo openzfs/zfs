@@ -207,6 +207,10 @@ Available via `specific_os` or `ZTS_OS_OVERRIDE`:
     `Status: Maintainer Approved` replaces `Status: Accepted`: a
     maintainer can still add it by hand to accept a PR, and then only such
     a push removes it
+  - `Status: Code Review Needed` goes, on PRs other than drafts, once
+    a PR carries `Status: Maintainer Approved` or `Status: Revision Needed`,
+    unless someone other than a bot added it last; it comes back when the
+    approval goes, from a review or a push, and no revision is needed
   - size labels, from the lines each PR changes
   - `Component: CI`, `Component: Test Suite`, `Type: Documentation` and
     `Type: Building`, for PRs that change only CI, tests, documentation or
