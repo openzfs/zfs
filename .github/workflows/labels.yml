@@ -552,11 +552,21 @@ jobs:
                       labels(first: 100) { nodes { name } }
                       reviews(last: 100) {
                         nodes {
+                          id
                           author { __typename login }
                           state
                           submittedAt
                           authorCanPushToRepository
                           commit { oid }
+                        }
+                      }
+                      dismissals: timelineItems(last: 100,
+                          itemTypes: [REVIEW_DISMISSED_EVENT]) {
+                        nodes {
+                          ... on ReviewDismissedEvent {
+                            createdAt
+                            review { id }
+                          }
                         }
                       }
                       latestOpinionatedReviews(first: 100, writersOnly: true) {
@@ -578,6 +588,15 @@ jobs:
               # The labels that no other one outranks in both.
               def top: . as $s | [.[] | rank as $r | select(all($s[]; rank |
                   . == $r or .[0] < $r[0] or .[1] < $r[1]))] | unique;
+              # The reviews dismissed since $since: a dismissal keeps the
+              # time its review was submitted.
+              def dismissed($since): [.dismissals.nodes[] |
+                  select(.review != null and .createdAt > $since) |
+                  .review.id];
+              # A review is new when it was submitted or dismissed since
+              # $since, $d being those dismissed.
+              def new($since; $d): .submittedAt > $since or
+                  (.id | IN($d[]));
               # The reviews that count.
               def reviews: .author.login as $a | [.reviews.nodes[] |
                   select(.state != "PENDING" and .author.__typename != "Bot" and
@@ -585,18 +604,20 @@ jobs:
               # The commits of the reviews other than the head, when a review
               # can change the labels: the PR has some, or a review is new.
               def compared($since): .headRefOid as $head |
+                  dismissed($since) as $d |
                   [.labels.nodes[].name | select(rank != null)] as $have |
                   reviews | select($have != [] or
-                  any(.[]; .submittedAt > $since)) |
+                  any(.[]; new($since; $d))) |
                   [.[].commit.oid | select(. != null and . != $head)] | unique;
               # The label of each reviewer of the commits in $current, and
               # whether one of these reviews is new.
-              def verdicts($since; $current): [reviews |
+              def verdicts($since; $current): dismissed($since) as $d |
+                  [reviews |
                   group_by(.author.login)[] | sort_by(.submittedAt) |
                   (map(select(.state | IN("APPROVED", "CHANGES_REQUESTED",
                       "DISMISSED"))) | last) as $v |
                   map(select(.commit.oid | IN($current[]))) as $c |
-                  select($c != []) | {new: any($c[]; .submittedAt > $since),
+                  select($c != []) | {new: any($c[]; new($since; $d)),
                   label: ("Status: " + (if any(.[]; .authorCanPushToRepository)
                       then "Maintainer" else "Contributor" end) + " " +
                       (if $v.state == "APPROVED" and
