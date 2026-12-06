@@ -366,6 +366,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/projectquota/projectquota_common.kshlib \
 	functional/quota/quota.cfg \
 	functional/quota/quota.kshlib \
+	functional/raidz/blockfiles/raidz_birth_damaged.dat.bz2 \
 	functional/raidz/blockfiles/raidz_dedup_overrun-0.dat.bz2 \
 	functional/raidz/blockfiles/raidz_dedup_overrun-1.dat.bz2 \
 	functional/raidz/blockfiles/raidz_dedup_overrun-2.dat.bz2 \
@@ -2116,6 +2117,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/raidz/raidz_001_neg.ksh \
 	functional/raidz/raidz_002_pos.ksh \
 	functional/raidz/raidz_dedup_overrun.ksh \
+	functional/raidz/raidz_dedup_redundancy.ksh \
 	functional/raidz/raidz_expand_001_pos.ksh \
 	functional/raidz/raidz_expand_002_pos.ksh \
 	functional/raidz/raidz_expand_003_neg.ksh \
@@ -2129,6 +2131,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/raidz/raidz_expand_010_pos.ksh \
 	functional/raidz/raidz_expand_011_pos.ksh \
 	functional/raidz/raidz_expand_012_neg.ksh \
+	functional/raidz/raidz_expand_birth_damaged.ksh \
 	functional/raidz/raidz_expand_boundary_repair.ksh \
 	functional/raidz/raidz_expand_rewrite.ksh \
 	functional/raidz/raidz_expand_scrub_repair.ksh \
