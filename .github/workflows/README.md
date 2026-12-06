@@ -173,7 +173,7 @@ as do manually requested reruns.
 Auto-selected:
 
 - Linux: almalinux 8/9/10, centos-stream 9/10, debian 11/12/13,
-  fedora 43/44, ubuntu 22/24/26
+  fedora 44/45, ubuntu 22/24/26
 - FreeBSD: 14.4-RELEASE, 14.5-STABLE, 15.1-RELEASE, 15.2-STABLE, 16.0-CURRENT
 
 Available via `specific_os` or `ZTS_OS_OVERRIDE`:
