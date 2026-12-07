@@ -3816,6 +3816,13 @@ nvlist_snprintf(char *buf, size_t size, nvlist_t *list, int indent)
 	int rc;
 	char *buf_end = &buf[size];
 
+	/*
+	 * Like snprintf(), terminate the buffer even if nothing is printed,
+	 * as for an empty or NULL list.
+	 */
+	if (size > 0)
+		buf[0] = '\0';
+
 	if (list == NULL)
 		return (0);
 
