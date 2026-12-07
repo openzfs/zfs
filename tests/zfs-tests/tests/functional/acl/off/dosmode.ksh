@@ -150,10 +150,32 @@ log_mustnot user_run $other $changeflags rdonly $testfile
 log_must user_run $owner dosmode_readonly_write $testfile
 log_mustnot user_run $other $changeflags nordonly $testfile
 log_must hasflag rdonly $testfile
-if ! is_linux; then
-	log_mustnot user_run $owner "echo 'user write forbidden' >> $testfile"
+# The owner gets EPERM on Linux; on FreeBSD, VOP_ACCESS() turns the denial
+# into EACCES.
+if is_linux; then
+	rdonly_err="Operation not permitted"
+else
+	rdonly_err="Permission denied"
 fi
+log_mustnot user_run $owner "echo 'user write forbidden' >> $testfile"
+log_must grep -q "$rdonly_err" $TEST_BASE_DIR/err
+log_mustnot user_run $owner "echo 'user write forbidden' > $testfile"
+log_must grep -q "$rdonly_err" $TEST_BASE_DIR/err
 log_must eval "echo 'root write allowed' >> $testfile"
+# On Linux the privilege that overrides the attribute is CAP_DAC_OVERRIDE,
+# as PRIV_VFS_WRITE is on FreeBSD; root without it, e.g. with only
+# CAP_FOWNER, is refused.  Mode 0666, so only the attribute denies it.
+if is_linux && command -v setpriv > /dev/null; then
+	log_must chmod 0666 $testfile
+	log_mustnot eval "setpriv --inh-caps=-dac_override \
+	    --bounding-set=-dac_override ksh -c \
+	    \"echo 'root write forbidden' >> $testfile\" \
+	    2> $TEST_BASE_DIR/err"
+	log_must grep -q "Operation not permitted" $TEST_BASE_DIR/err
+	log_must eval "setpriv --inh-caps=-fowner --bounding-set=-fowner \
+	    ksh -c \"echo 'root write allowed' >> $testfile\""
+	log_mustnot grep -q "root write forbidden" $testfile
+fi
 # We are still allowed to read and remove the file when READONLY is set.
 log_must user_run $owner cat $testfile
 log_must user_run $owner rm $testfile
