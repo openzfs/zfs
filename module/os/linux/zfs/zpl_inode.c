@@ -463,6 +463,25 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_getattr, 4,
 	}
 #endif
 
+#ifdef STATX_DIO_READ_ALIGN
+	/*
+	 * Direct reads only need to be page-aligned (see zfs_setup_direct()),
+	 * whereas direct writes need the larger alignment returned in
+	 * dio_offset_align to avoid falling back to the ARC. The read
+	 * alignment is defined relative to dio_offset_align, so fill that in
+	 * as well even if STATX_DIOALIGN was not requested.
+	 */
+	if (request_mask & STATX_DIO_READ_ALIGN) {
+		uint64_t align;
+		if (zfs_get_direct_alignment(zp, &align) == 0) {
+			stat->dio_mem_align = PAGE_SIZE;
+			stat->dio_offset_align = align;
+			stat->dio_read_offset_align = PAGE_SIZE;
+			stat->result_mask |= STATX_DIO_READ_ALIGN;
+		}
+	}
+#endif
+
 #ifdef STATX_ATTR_IMMUTABLE
 	if (zp->z_pflags & ZFS_IMMUTABLE)
 		stat->attributes |= STATX_ATTR_IMMUTABLE;
