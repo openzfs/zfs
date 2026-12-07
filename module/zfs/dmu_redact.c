@@ -977,7 +977,7 @@ perform_redaction(objset_t *os, redaction_list_t *rl,
 		if (dn != NULL)
 			prev_obj = object;
 	}
-	if (err == 0 && dn != NULL)
+	if (dn != NULL)
 		dnode_rele(dn, FTAG);
 
 	if (err == ESRCH)
@@ -988,17 +988,36 @@ perform_redaction(objset_t *os, redaction_list_t *rl,
 	kmem_free(rec, sizeof (*rec));
 
 	/*
-	 * There may be a block that's being coalesced, sync that out before we
-	 * return.
+	 * The merge thread has finished, and so has every traversal.  If one
+	 * of them failed, the redaction has failed too.
 	 */
-	if (err == 0 && md.md_coalesce_block.rbp_size_count != 0) {
-		struct redact_block_list_node *rbln =
-		    kmem_alloc(sizeof (struct redact_block_list_node),
-		    KM_SLEEP);
-		rbln->block = md.md_coalesce_block;
-		list_insert_tail(&md.md_redact_block_pending, rbln);
+	for (int i = 0; err == 0 && i < rmta->numsnaps; i++)
+		err = rmta->thr_args[i].error_code;
+
+	if (err == 0) {
+		/*
+		 * There may be a block that's being coalesced, sync that out
+		 * before we return, and mark the list as complete.
+		 */
+		if (md.md_coalesce_block.rbp_size_count != 0) {
+			struct redact_block_list_node *rbln =
+			    kmem_alloc(sizeof (struct redact_block_list_node),
+			    KM_SLEEP);
+			rbln->block = md.md_coalesce_block;
+			list_insert_tail(&md.md_redact_block_pending, rbln);
+		}
+		commit_rl_updates(os, &md, UINT64_MAX, UINT64_MAX);
+	} else if (md.md_coalesce_block.rbp_size_count != 0) {
+		/*
+		 * The redaction didn't finish, so the list must not be marked
+		 * as complete.  Everything before the block that's being
+		 * coalesced is in the list or is pending; sync that out and
+		 * record where that block starts, so that rerunning the
+		 * command resumes from there.
+		 */
+		commit_rl_updates(os, &md, md.md_coalesce_block.rbp_object,
+		    md.md_coalesce_block.rbp_blkid);
 	}
-	commit_rl_updates(os, &md, UINT64_MAX, UINT64_MAX);
 
 	/*
 	 * Wait for all the redaction info to sync out before we return, so that
