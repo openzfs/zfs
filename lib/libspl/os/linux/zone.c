@@ -15,7 +15,6 @@
  */
 
 #include <unistd.h>
-#include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -26,16 +25,10 @@
 zoneid_t
 getzoneid(void)
 {
-	char path[PATH_MAX];
 	char buf[128] = { '\0' };
 	char *cp;
 
-	int c = snprintf(path, sizeof (path), "/proc/self/ns/user");
-	/* This API doesn't have any error checking... */
-	if (c < 0 || c >= sizeof (path))
-		return (GLOBAL_ZONEID);
-
-	ssize_t r = readlink(path, buf, sizeof (buf) - 1);
+	ssize_t r = readlink("/proc/self/ns/user", buf, sizeof (buf) - 1);
 	if (r < 0)
 		return (GLOBAL_ZONEID);
 
