@@ -3352,6 +3352,9 @@ sublist_delete_sync(void *arg, dmu_tx_t *tx)
 	uint64_t key = sda->key;
 	bplist_t *to_free = sda->to_free;
 
+	if (spa_suspend_async_destroy(spa))
+		return;
+
 	bplist_iterate(to_free, delete_blkptr_cb, spa, tx);
 	dsl_deadlist_remove_entry(ll, key, tx);
 }
@@ -3371,6 +3374,9 @@ livelist_delete_sync(void *arg, dmu_tx_t *tx)
 	uint64_t zap_obj = lda->zap_obj;
 	objset_t *mos = spa->spa_meta_objset;
 	uint64_t count;
+
+	if (spa_suspend_async_destroy(spa))
+		return;
 
 	/* free the livelist and decrement the feature count */
 	VERIFY0(zap_remove_int(mos, zap_obj, ll_obj, tx));
