@@ -35,6 +35,7 @@
 #include <sys/dmu.h>
 #include <sys/dsl_prop.h>
 #include <sys/dsl_dataset.h>
+#include <sys/dsl_crypt.h>
 #include <sys/dsl_deleg.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
@@ -186,7 +187,13 @@ blksz_changed_cb(void *arg, uint64_t newval)
 	ASSERT3U(newval, >=, SPA_MINBLOCKSIZE);
 	ASSERT(ISP2(newval));
 
-	zfsvfs->z_max_blksz = newval;
+	/*
+	 * A record size above what the encryption suite can encrypt in
+	 * one operation still applies to the dataset, but files get the
+	 * largest block size the suite allows.
+	 */
+	zfsvfs->z_max_blksz = MIN(newval,
+	    dsl_dataset_max_blksz(dmu_objset_ds(zfsvfs->z_os)));
 }
 
 static void

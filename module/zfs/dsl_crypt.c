@@ -1183,6 +1183,50 @@ dsl_dir_get_crypt(dsl_dir_t *dd, uint64_t *crypt)
 	    DSL_CRYPTO_KEY_CRYPTO_SUITE, 8, 1, crypt));
 }
 
+/*
+ * Return the largest block size that the encryption suite of dataset ds
+ * can encrypt in one operation.  It reads the suite from the dataset's
+ * crypto key object, so the key need not be loaded.  If the suite cannot
+ * be read, return a size that every suite can encrypt.
+ */
+uint64_t
+dsl_dataset_max_blksz(dsl_dataset_t *ds)
+{
+	uint64_t crypt;
+
+	ASSERT(dsl_pool_config_held(ds->ds_dir->dd_pool));
+
+	if (dsl_dir_get_crypt(ds->ds_dir, &crypt) != 0)
+		return (SPA_OLD_MAXBLOCKSIZE);
+	return (zio_crypt_max_blksz(crypt));
+}
+
+/*
+ * Refuse a volume block size that the encryption suite of dataset dsname
+ * cannot encrypt in one operation.
+ */
+int
+dsl_crypto_check_blksz(const char *dsname, uint64_t blksz)
+{
+	dsl_pool_t *dp;
+	dsl_dataset_t *ds;
+	int ret;
+
+	ret = dsl_pool_hold(dsname, FTAG, &dp);
+	if (ret != 0)
+		return (ret);
+
+	ret = dsl_dataset_hold(dp, dsname, FTAG, &ds);
+	if (ret == 0) {
+		if (blksz > dsl_dataset_max_blksz(ds))
+			ret = SET_ERROR(ZFS_ERR_BADPROP);
+		dsl_dataset_rele(ds, FTAG);
+	}
+
+	dsl_pool_rele(dp, FTAG);
+	return (ret);
+}
+
 static void
 dsl_crypto_key_sync_impl(objset_t *mos, uint64_t dckobj, uint64_t crypt,
     uint64_t root_ddobj, uint64_t guid, uint8_t *iv, uint8_t *mac,
