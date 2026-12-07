@@ -34,6 +34,8 @@
 #		* more than 2 pool names is given
 #		* The new pool name specified already exists
 #		* Contain invalid characters not allowed in the ZFS namespace
+#		* '-o' with a property that doesn't exist, or given twice
+#		* '-R' after '-o altroot'
 #
 # STRATEGY:
 #	1. Create an array of parameters
@@ -46,7 +48,10 @@ verify_runnable "global"
 set -A args "blah" "-d" "-R" "-a $TESTPOOL" \
 	"$TESTPOOL ${TESTPOOL}-new ${TESTPOOL}-new" \
 	"$TESTPOOL $TESTPOOL1" \
-	"$TESTPOOL ${TESTPOOL1}*" "$TESTPOOL ${TESTPOOL1}?"
+	"$TESTPOOL ${TESTPOOL1}*" "$TESTPOOL ${TESTPOOL1}?" \
+	"-o nosuchprop=1 $TESTPOOL" \
+	"-o readonly=on -o readonly=off $TESTPOOL" \
+	"-o altroot=$ALTER_ROOT -R $ALTER_ROOT $TESTPOOL"
 
 set -A pools "$TESTPOOL" "$TESTPOOL1"
 set -A devs "" "-d $DEVICE_DIR"
