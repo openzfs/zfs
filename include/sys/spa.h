@@ -868,6 +868,7 @@ extern int spa_scan(spa_t *spa, pool_scan_func_t func,
     pool_scrub_flags_t flags);
 extern int spa_scan_range(spa_t *spa, pool_scan_func_t func, uint64_t txgstart,
     uint64_t txgend, pool_scrub_flags_t flags);
+extern int spa_scan_recent(spa_t *spa, pool_scrub_flags_t flags);
 extern int spa_scan_stop(spa_t *spa);
 extern int spa_scrub_pause_resume(spa_t *spa, pool_scrub_cmd_t flag);
 
