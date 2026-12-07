@@ -120,8 +120,10 @@ Otherwise user can set needed tags to run only specific tests.
 While the ZFS Test Suite is running, one informational line is printed at the
 end of each test, and a results summary is printed at the end of the run. The
 results summary includes the location of the complete logs, which is logged in
-the form `/var/tmp/test_results/[ISO 8601 date]`.  A normal test run launched
-with the `zfs-tests.sh` wrapper script will look something like this:
+the form `/var/tmp/test_results/<ISO 8601 date>`. If multiple runs start
+in the same second, later directories get suffixes `-1`, `-2`, and so on.
+A normal test run launched with the `zfs-tests.sh` wrapper script will look
+something like this:
 
     $ /usr/share/zfs/zfs-tests.sh -v -d /tmp/test
 
