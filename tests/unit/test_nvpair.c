@@ -1774,6 +1774,7 @@ test_nv_dup(const MunitParameter params[], void *data)
 	    nvl_simple_u64_key, ~nvl_simple_u64_val));
 
 	copypair = nvlist_next_nvpair(copy, NULL);
+	unit_notnull(copypair);
 	unit_str_eq(nvpair_name(copypair), nvl_simple_u64_key);
 	uint64_t copyval;
 	unit_ok(nvpair_value_uint64(copypair, &copyval));
