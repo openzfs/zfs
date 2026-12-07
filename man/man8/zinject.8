@@ -233,6 +233,17 @@ Use
 to wait until a thread has reached it.
 Choose the point with care: a thread may be paused with locks held, and
 other operations on the pool may wait for it.
+An import paused at
+.Sy spa_load:trusted-config ,
+.Sy spa_load:checkpoint
+or
+.Sy spa_load:uberblock
+holds the pool namespace lock, so commands that look up any pool, such as
+.Xr zpool-list 8 ,
+wait until the handler is cleared;
+.Nm
+can still list, wait on and clear its handlers.
+Later in the import, only commands that look up the pool being imported wait.
 At points in threads that can be told to stop, the pause also ends when the
 thread is told to stop, and the handler stays in place: at
 .Sy raidz_expand:reflow ,
