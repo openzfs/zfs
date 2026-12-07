@@ -1224,24 +1224,44 @@ zio_inject_list_next(int *id, char *name, size_t buflen,
 /*
  * Waits on injection events (handler added, removed, or event injected).
  * Callers set *state to 0 initially and should pass the updated value back to
- * successive calls to ensure that no events are not lost between wait calls.
- * If timeout != NULL, waits
+ * successive calls to ensure that no events are lost between wait calls.
+ * If no event occurred since *state was updated, waits for up to timeout
+ * nanoseconds.  A timeout of 0 (or less) doesn't wait, and a timeout too
+ * long to add to the current time (such as INT64_MAX) waits until an
+ * event occurs or a signal is caught.
  * Returns 0 if an event occurred since *state was updated, EINTR if a signal is
  * caught, or ETIMEDOUT if no event occurred within the timeout.
  */
 int
 zio_inject_wait(uint64_t *state, hrtime_t timeout)
 {
+	hrtime_t now = gethrtime();
+	hrtime_t deadline = 0;
 	int error;
-	int rc;
+	int rc = 1;
+
+	/*
+	 * The cv functions add a relative timeout to the current time, so
+	 * wait for an absolute deadline, and without one when that sum
+	 * would overflow.
+	 */
+	if (timeout > 0 && timeout < INT64_MAX - now)
+		deadline = now + timeout;
 
 	mutex_enter(&inject_event_mtx);
-	if (timeout > 0 && *state > inject_event_count) {
-		rc = cv_timedwait_sig_hires(&inject_event_cv, &inject_event_mtx,
-		    timeout, USEC2NSEC(1), 0);
-	} else {
-		rc = 1;
+	while (timeout > 0 && *state > inject_event_count) {
+		if (deadline == 0) {
+			rc = cv_wait_sig(&inject_event_cv, &inject_event_mtx);
+		} else {
+			rc = cv_timedwait_sig_hires(&inject_event_cv,
+			    &inject_event_mtx, deadline, USEC2NSEC(1),
+			    CALLOUT_FLAG_ABSOLUTE);
+		}
+		if (rc <= 0)
+			break;
 	}
+	if (*state <= inject_event_count)
+		rc = 1;
 	*state = inject_event_count + 1;
 	mutex_exit(&inject_event_mtx);
 

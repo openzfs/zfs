@@ -142,7 +142,8 @@
  * The '-w' flag waits until an injection event occurs. Wait calls accept a
  * state value to ensure no events are lost. Use '-w 0' initially and then pass
  * the state value printed on stdout to subsequent wait calls. The optional
- * '-W' flag sets an optional timeout in seconds.
+ * '-W' flag sets a timeout in milliseconds; without it, the wait lasts
+ * until an event occurs.
  *
  * -p	Panic injection: trigger a panic in <function> when it calls
  *	spa_vdev_config_exit() or spa_vdev_exit(). Optional numeric <id>

@@ -6555,7 +6555,8 @@ zfs_ioc_inject_list_next(zfs_cmd_t *zc)
  * Waits for an injection event to occur (event injected or handler add/remove).
  * innvl: {
  *   "state": wait state token
- *   "timeout": how long to wait in nanoseconds (ignored unless "state" given)
+ *   "timeout": how long to wait in nanoseconds (ignored unless "state" given;
+ *              if omitted, wait until an event occurs or a signal is caught)
  * }
  * outnvl: {
  *   "state": wait state token
@@ -6579,7 +6580,8 @@ zfs_ioc_wait_inject(const char *name, nvlist_t *innvl, nvlist_t *outnvl)
 		state = 0;
 		timeout = 0;
 	} else if (nvlist_lookup_hrtime(innvl, "timeout", &timeout) != 0) {
-		timeout = TIME_MAX;
+		/* No timeout: wait until an event or a signal. */
+		timeout = INT64_MAX;
 	}
 
 	error = zio_inject_wait(&state, timeout);
