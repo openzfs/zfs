@@ -3563,6 +3563,39 @@ error:
 	return (err);
 }
 
+/*
+ * Set the received properties of a snapshot.  As before, a property that
+ * cannot be set does not fail the receive; failing to set any of them,
+ * e.g. because the pool was exported, does.
+ */
+static int
+recv_set_snapprops(libzfs_handle_t *hdl, const char *snapname,
+    nvlist_t *props)
+{
+	zfs_cmd_t zc = {"\0"};
+	nvlist_t *errors = NULL;
+	int ret = 0;
+
+	(void) strlcpy(zc.zc_name, snapname, sizeof (zc.zc_name));
+	zc.zc_cookie = B_TRUE; /* received */
+	zcmd_write_src_nvlist(hdl, &zc, props);
+	zcmd_alloc_dst_nvlist(hdl, &zc, 0);
+	if (zfs_ioctl(hdl, ZFS_IOC_SET_PROP, &zc) != 0) {
+		int ioc_errno = errno;
+
+		if (!zc.zc_nvlist_dst_filled ||
+		    (zcmd_read_dst_nvlist(hdl, &zc, &errors) == 0 &&
+		    nvlist_empty(errors))) {
+			(void) zfs_standard_error_fmt(hdl, ioc_errno,
+			    "cannot receive properties on %s", snapname);
+			ret = -1;
+		}
+		nvlist_free(errors);
+	}
+	zcmd_free_nvlists(&zc);
+	return (ret);
+}
+
 static int
 recv_incremental_replication(libzfs_handle_t *hdl, const char *tofs,
     recvflags_t *flags, nvlist_t *stream_nv, avl_tree_t *stream_avl,
@@ -3576,6 +3609,7 @@ recv_incremental_replication(libzfs_handle_t *hdl, const char *tofs,
 	char guidname[32];
 	int error;
 	boolean_t needagain, progress, recursive;
+	boolean_t propfail = B_FALSE;
 	const char *s1, *s2;
 
 	if (flags->dryrun)
@@ -3723,15 +3757,12 @@ again:
 			if (0 == nvlist_lookup_nvlist(stream_nvfs, "snapprops",
 			    &props) && 0 == nvlist_lookup_nvlist(props,
 			    stream_snapname, &props)) {
-				zfs_cmd_t zc = {"\0"};
+				char name[ZFS_MAX_DATASET_NAME_LEN];
 
-				zc.zc_cookie = B_TRUE; /* received */
-				(void) snprintf(zc.zc_name, sizeof (zc.zc_name),
-				    "%s@%s", fsname, nvpair_name(snapelem));
-				zcmd_write_src_nvlist(hdl, &zc, props);
-				(void) zfs_ioctl(hdl,
-				    ZFS_IOC_SET_PROP, &zc);
-				zcmd_free_nvlists(&zc);
+				(void) snprintf(name, sizeof (name), "%s@%s",
+				    fsname, nvpair_name(snapelem));
+				if (recv_set_snapprops(hdl, name, props) != 0)
+					propfail = B_TRUE;
 			}
 
 			/* check for different snapname */
@@ -3874,7 +3905,7 @@ doagain:
 		goto again;
 	}
 
-	return (needagain || error != 0);
+	return (needagain || error != 0 || propfail);
 }
 
 static int
@@ -5160,13 +5191,8 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 	}
 
 	if (err == 0 && snapprops_nvlist) {
-		zfs_cmd_t zc = {"\0"};
-
-		(void) strlcpy(zc.zc_name, destsnap, sizeof (zc.zc_name));
-		zc.zc_cookie = B_TRUE; /* received */
-		zcmd_write_src_nvlist(hdl, &zc, snapprops_nvlist);
-		(void) zfs_ioctl(hdl, ZFS_IOC_SET_PROP, &zc);
-		zcmd_free_nvlists(&zc);
+		if (recv_set_snapprops(hdl, destsnap, snapprops_nvlist) != 0)
+			err = -1;
 	}
 	if (err == 0 && snapholds_nvlist) {
 		nvpair_t *pair;
