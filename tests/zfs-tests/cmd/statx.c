@@ -22,6 +22,7 @@
  * IN THE SOFTWARE.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -110,6 +111,9 @@ _statx(int fd, const char *path, int flags, unsigned int mask, void *stx)
 #ifndef STATX_DIOALIGN
 #define	STATX_DIOALIGN	(1<<13)
 #endif
+#ifndef STATX_DIO_READ_ALIGN
+#define	STATX_DIO_READ_ALIGN	(1<<17)
+#endif
 #ifndef S_IFMT
 #define	S_IFMT 0170000
 #endif
@@ -146,9 +150,14 @@ typedef struct {
 	uint64_t	stx_mnt_id;
 	uint32_t	stx_dio_mem_align;
 	uint32_t	stx_dio_offset_align;
-	uint64_t	_pad2[12];
+	uint64_t	_pad2[2];
+	uint32_t	_pad3;
+	uint32_t	stx_dio_read_offset_align;
+	uint64_t	_pad4[9];
 } stx_t;
 _Static_assert(sizeof (stx_t) == 0x100, "stx_t not 256 bytes");
+_Static_assert(offsetof(stx_t, stx_dio_read_offset_align) == 0xb4,
+	"stx_dio_read_offset_align not at offset 0xb4");
 
 typedef struct {
 	const char *name;
@@ -170,6 +179,7 @@ stx_field_t fields[] = {
 	{ "btime",	STATX_BTIME },
 	{ "mnt_id",	STATX_MNT_ID },
 	{ "dioalign",	STATX_DIOALIGN },
+	{ "dioreadalign",	STATX_DIO_READ_ALIGN },
 	{ NULL },
 };
 
@@ -304,6 +314,10 @@ main(int argc, char **argv)
 		case STATX_DIOALIGN:
 			printf("dioalign: %u %u\n",
 			    stx.stx_dio_mem_align, stx.stx_dio_offset_align);
+			break;
+		case STATX_DIO_READ_ALIGN:
+			printf("dioreadalign: %u\n",
+			    stx.stx_dio_read_offset_align);
 			break;
 		}
 	}
