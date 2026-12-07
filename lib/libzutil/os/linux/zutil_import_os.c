@@ -416,7 +416,6 @@ zfs_device_get_devid(struct udev_device *dev, char *bufptr, size_t buflen)
 {
 	struct udev_list_entry *entry;
 	const char *bus;
-	char devbyid[MAXPATHLEN];
 
 	/* The bus based by-id path is preferred */
 	bus = udev_device_get_property_value(dev, "ID_BUS");
@@ -466,14 +465,17 @@ zfs_device_get_devid(struct udev_device *dev, char *bufptr, size_t buflen)
 	/*
 	 * locate the bus specific by-id link
 	 */
-	(void) snprintf(devbyid, sizeof (devbyid), "%s%s-", DEV_BYID_PATH, bus);
+	size_t prefixlen = strlen(DEV_BYID_PATH);
+	size_t buslen = strlen(bus);
 	entry = udev_device_get_devlinks_list_entry(dev);
 	while (entry != NULL) {
 		const char *name;
 
 		name = udev_list_entry_get_name(entry);
-		if (strncmp(name, devbyid, strlen(devbyid)) == 0) {
-			name += strlen(DEV_BYID_PATH);
+		if (strncmp(name, DEV_BYID_PATH, prefixlen) == 0 &&
+		    strncmp(name + prefixlen, bus, buslen) == 0 &&
+		    name[prefixlen + buslen] == '-') {
+			name += prefixlen;
 			(void) strlcpy(bufptr, name, buflen);
 			return (0);
 		}
@@ -645,7 +647,7 @@ zpool_label_disk_wait(const char *path, int timeout_ms)
 	struct udev_queue *queue;
 #endif
 	struct udev_device *dev = NULL;
-	char nodepath[MAXPATHLEN];
+	char *nodepath = NULL;
 	char *sysname = NULL;
 	int ret = ENODEV;
 	int settle_ms = 50;
@@ -675,8 +677,9 @@ zpool_label_disk_wait(const char *path, int timeout_ms)
 
 	do {
 		if (sysname == NULL) {
-			if (realpath(path, nodepath) != NULL) {
-				sysname = strrchr(nodepath, '/') + 1;
+			if ((nodepath = realpath(path, NULL)) != NULL) {
+				char *slash = strrchr(nodepath, '/');
+				sysname = slash ? slash + 1 : nodepath;
 			} else {
 				(void) usleep(sleep_ms * MILLISEC);
 				continue;
@@ -721,6 +724,7 @@ zpool_label_disk_wait(const char *path, int timeout_ms)
 
 	} while (NSEC2MSEC(gethrtime() - start) < timeout_ms);
 
+	free(nodepath);
 	udev_unref(udev);
 
 	return (ret);
@@ -753,7 +757,7 @@ encode_device_strings(const char *path, vdev_dev_strs_t *ds,
 #ifdef HAVE_LIBUDEV
 	struct udev *udev;
 	struct udev_device *dev = NULL;
-	char nodepath[MAXPATHLEN];
+	char *nodepath = NULL;
 	char *sysname;
 	int ret = ENODEV;
 	hrtime_t start;
@@ -762,10 +766,11 @@ encode_device_strings(const char *path, vdev_dev_strs_t *ds,
 		return (ENXIO);
 
 	/* resolve path to a runtime device node instance */
-	if (realpath(path, nodepath) == NULL)
+	if ((nodepath = realpath(path, NULL)) == NULL)
 		goto no_dev;
 
-	sysname = strrchr(nodepath, '/') + 1;
+	char *slash = strrchr(nodepath, '/');
+	sysname = slash ? slash + 1 : nodepath;
 
 	/*
 	 * Wait up to 3 seconds for udev to set up the device node context
@@ -811,6 +816,7 @@ encode_device_strings(const char *path, vdev_dev_strs_t *ds,
 no_dev_ref:
 	udev_device_unref(dev);
 no_dev:
+	free(nodepath);
 	udev_unref(udev);
 
 	return (ret);
