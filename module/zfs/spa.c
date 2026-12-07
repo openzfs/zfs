@@ -10333,13 +10333,21 @@ spa_async_thread(void *arg)
 	}
 
 	/*
-	 * Kick off a resilver.
+	 * Kick off a resilver, unless none is needed any more: the request
+	 * can predate a resilver which has completed since, and restarting
+	 * the scan would then start a scrub.
 	 */
 	if (tasks & SPA_ASYNC_RESILVER &&
 	    !vdev_rebuild_active(spa->spa_root_vdev) &&
 	    (!dsl_scan_resilvering(dp) ||
-	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_RESILVER_DEFER)))
-		dsl_scan_restart_resilver(dp, 0);
+	    !spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_RESILVER_DEFER))) {
+		spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
+		boolean_t needed = vdev_resilver_needed(spa->spa_root_vdev,
+		    NULL, NULL);
+		spa_config_exit(spa, SCL_CONFIG, FTAG);
+		if (needed)
+			dsl_scan_restart_resilver(dp, 0);
+	}
 
 	if (tasks & SPA_ASYNC_INITIALIZE_RESTART) {
 		spa_namespace_enter(FTAG);
