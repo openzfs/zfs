@@ -271,7 +271,7 @@ if sys.platform.startswith('freebsd'):
         'block_cloning/block_cloning_disabled_copyfilerange_clone':
             ['SKIP', cfr_reason],
         'renameat2/renameat2_exchange': ['SKIP', renameat2_exchange_reason],
-        'stat/statx_dioalign': ['SKIP', 'na_reason'],
+        'stat/statx_dioalign': ['SKIP', na_reason],
     })
 elif sys.platform.startswith('linux'):
     maybe.update({
@@ -332,7 +332,7 @@ elif sys.platform.startswith('linux'):
         'idmap_mount/idmap_mount_004': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_005': ['SKIP', idmap_reason],
         'io/io_uring': ['SKIP', 'io_uring support required'],
-        'stat/statx_dioalign': ['SKIP', 'statx_reason'],
+        'stat/statx_dioalign': ['SKIP', statx_reason],
         'zoned_uid/setup': ['SKIP', user_ns_reason],
     })
 
