@@ -29,7 +29,7 @@
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\" Copyright (c) 2022 Hewlett Packard Enterprise Development LP.
 .\"
-.Dd October 30, 2026
+.Dd December 8, 2026
 .Dt ZFSPROPS 7
 .Os
 .
@@ -2167,6 +2167,14 @@ are equivalent to the
 and
 .Sy noxattr
 mount options.
+.Pp
+On Linux, regardless of this property, every regular file has a read-only
+.Sy openzfs.file.content_generation
+extended attribute.
+See the
+.Sx Content generation
+section of
+.Xr zfsconcepts 7 .
 .It Sy jailed Ns = Ns Sy off Ns | Ns Sy on
 Controls whether the dataset is managed from a jail.
 See
