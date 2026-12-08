@@ -59,6 +59,15 @@ extern "C" {
 
 #define	zn_has_cached_data(zp, start, end) \
 	filemap_range_has_page(ZTOI(zp)->i_mapping, start, end)
+/*
+ * Test if a cached page is dirty or under writeback, and so may hold data
+ * the DMU lacks.  A page is tagged dirty before a shared mapping can write
+ * to it, and writeback tags it before clearing the dirty tag, so test the
+ * tags in this order.
+ */
+#define	zn_has_dirty_cached_data(zp) \
+	(mapping_tagged(ZTOI(zp)->i_mapping, PAGECACHE_TAG_DIRTY) || \
+	mapping_tagged(ZTOI(zp)->i_mapping, PAGECACHE_TAG_WRITEBACK))
 
 #define	zn_flush_cached_data(zp, sync)	write_inode_now(ZTOI(zp), sync)
 #define	zn_zero_eof_page(zp, lr, end)	zfs_zero_eof_page(zp, lr, end)

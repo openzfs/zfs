@@ -1359,10 +1359,54 @@ static xattr_handler_t zpl_xattr_acl_default_handler = {
 
 #endif /* CONFIG_FS_POSIX_ACL */
 
+/*
+ * A read-only generation of a regular file's content, computed by
+ * zfs_content_generation() and never stored or listed.  It holds no content,
+ * so the handler adds no check of its own: for a name outside the standard
+ * namespaces the VFS requires that the caller may read the file, with the
+ * mount's idmap.  zpl_xattr_handler() must not claim "openzfs.": other
+ * platforms store user attributes of such names, listed and read here as
+ * user.openzfs.*.
+ */
+#define	ZPL_XATTR_CONTENT_GENERATION	"openzfs.file.content_generation"
+
+static int
+__zpl_xattr_content_generation_get(struct inode *ip, const char *name,
+    void *value, size_t size)
+{
+	uint8_t gen[ZFS_CONTENT_GENERATION_LEN];
+	fstrans_cookie_t cookie;
+	int error;
+
+	if (!S_ISREG(ip->i_mode))
+		return (-ENODATA);
+	if (size != 0 && size < sizeof (gen))
+		return (-ERANGE);
+
+	/* A size query fails like a read would. */
+	cookie = spl_fstrans_mark();
+	error = -zfs_content_generation(ITOZ(ip), gen);
+	spl_fstrans_unmark(cookie);
+
+	if (error == 0) {
+		if (size != 0)
+			memcpy(value, gen, sizeof (gen));
+		error = sizeof (gen);
+	}
+	return (error);
+}
+ZPL_XATTR_GET_WRAPPER(zpl_xattr_content_generation_get);
+
+static xattr_handler_t zpl_xattr_content_generation_handler = {
+	.name	= ZPL_XATTR_CONTENT_GENERATION,
+	.get	= zpl_xattr_content_generation_get,
+};
+
 xattr_handler_t *zpl_xattr_handlers[] = {
 	&zpl_xattr_security_handler,
 	&zpl_xattr_trusted_handler,
 	&zpl_xattr_user_handler,
+	&zpl_xattr_content_generation_handler,
 #ifdef CONFIG_FS_POSIX_ACL
 	&zpl_xattr_acl_access_handler,
 	&zpl_xattr_acl_default_handler,
