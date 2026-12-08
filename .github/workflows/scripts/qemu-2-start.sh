@@ -204,20 +204,24 @@ while true; do test -b $DISK && break; sleep 1; done
 
 # We first try to download with 'axel', which is faster than curl, but fallback
 # to curl if that doesn't work.  It is hoped that the curl fallback will get
-# around the occasional "ERROR 502: Bad Gateway" errors.
+# around the occasional "ERROR 502: Bad Gateway" errors.  axel can stall
+# without exiting, so bound it with timeout, and let curl give up on a
+# stalled transfer.  Remove a partial file so it isn't taken as a download.
+AXEL="timeout -k 1m 20m axel"
+CURL="curl --fail -LSs --speed-limit 10240 --speed-time 60"
 IMG="/mnt/tests/cloud-image"
-for cmd in 'axel -q -o' 'curl --fail -LSs -o' ; do
+for cmd in "$AXEL -q -o" "$CURL -o" ; do
   if [ ! -z "$URLxz" ]; then
     echo "Loading $URLxz with $cmd..."
-    time eval "$cmd $IMG $URLxz" || true
+    time eval "$cmd $IMG $URLxz" || rm -f $IMG
 
     if [ ! -s ~/src.txz ] ; then
       echo "Loading $KSRC with $cmd..."
-      time eval "$cmd ~/src.txz $KSRC" || true
+      time eval "$cmd ~/src.txz $KSRC" || rm -f ~/src.txz
     fi
   else
     echo "Loading $URL with $cmd..."
-    time eval "$cmd $IMG $URL" || true
+    time eval "$cmd $IMG $URL" || rm -f $IMG
   fi
 
   if [ -s "$IMG" ] ; then
@@ -263,8 +267,14 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
     [[ "$ci_revision" =~ ^[0-9a-f]{40}$ ]]
     echo "Using FreeBSD CI test image at $ci_revision"
     image_url="$ci_url/$ci_revision/amd64/amd64/disk-test.img.zst"
-    axel -p -n 8 -o "$IMG.zst" "$image_url" ||
-      curl --fail -LSs --retry 3 -o "$IMG.zst" "$image_url"
+    # A stopped axel resumes from its state file when run again.
+    for i in 1 2 3; do
+      $AXEL -p -n 8 -o "$IMG.zst" "$image_url" && break
+      if [ $i = 3 ]; then
+        rm -f "$IMG.zst" "$IMG.zst.st"
+        $CURL --retry 3 -o "$IMG.zst" "$image_url"
+      fi
+    done
     mv "$IMG.zst" "$IMG"
   else
     echo "No FreeBSD snapshot image found for $OS" >&2
