@@ -63,7 +63,11 @@ cat $OUT
 log_must grep -q "one or more devices could not be opened" $OUT
 log_mustnot poolexists $TESTPOOL
 
-log_must umount $MNT
+# The child that fails its probe is closed by the taskq thread that
+# opened it, and Linux defers the last fput() of a file closed by a
+# kernel thread to a workqueue, so the tmpfs can stay busy for a moment
+# after the create has returned.
+log_must_busy umount $MNT
 log_must truncate -s 768M $DIR/vdev.0
 log_must zpool create -f $TESTPOOL anymirror1 $DIR/vdev.{0,1,2}
 log_must check_state $TESTPOOL "" "online"
