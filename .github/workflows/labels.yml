@@ -28,7 +28,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.pull_request.html_url }}
-          LABEL: "${{ github.event.pull_request.draft && 'Status: Work in Progress' || 'Status: Code Review Needed' }}"
+          LABEL: "${{ github.event.pull_request.draft && 'Status: Work in Progress' || 'Status: Review Needed' }}"
         run: |
           gh pr edit "$ISSUE" --add-label "$LABEL"
 
@@ -149,14 +149,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr edit $ISSUE --remove-label "Status: Inactive,Status: Revision Needed,Status: Stale"
+          gh pr edit $ISSUE --remove-label "Status: Inactive,Status: Changes Requested,Status: Stale"
       # The author has pushed after changes were requested: back to review.
-      - if: "${{ !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'Status: Revision Needed') }}"
+      - if: "${{ !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'Status: Changes Requested') }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr edit "$ISSUE" --add-label "Status: Code Review Needed"
+          gh pr edit "$ISSUE" --add-label "Status: Review Needed"
       - if: ${{ github.event.action == 'synchronize' }}
         shell: bash
         env:
@@ -222,9 +222,9 @@ jobs:
           # is a draft or asks for revision, which the step above handles.
           if [ -n "$approved" ] && jq -e '.pull_request |
               (.draft | not) and
-              all(.labels[].name; . != "Status: Revision Needed")' \
+              all(.labels[].name; . != "Status: Changes Requested")' \
               "$GITHUB_EVENT_PATH" > /dev/null; then
-            gh pr edit "$PR" --add-label "Status: Code Review Needed"
+            gh pr edit "$PR" --add-label "Status: Review Needed"
           fi
 
   area:
@@ -452,7 +452,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr edit $ISSUE --remove-label "Status: Code Review Needed,Status: Inactive,Status: Revision Needed,Status: Stale" --add-label "Status: Work in Progress"
+          gh pr edit $ISSUE --remove-label "Status: Review Needed,Status: Inactive,Status: Changes Requested,Status: Stale" --add-label "Status: Work in Progress"
 
   rfr:
     runs-on: ubuntu-latest
@@ -462,7 +462,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr edit $ISSUE --remove-label "Status: Inactive,Status: Revision Needed,Status: Stale,Status: Work in Progress" --add-label "Status: Code Review Needed"
+          gh pr edit $ISSUE --remove-label "Status: Inactive,Status: Changes Requested,Status: Stale,Status: Work in Progress" --add-label "Status: Review Needed"
 
   reviewed:
     runs-on: ubuntu-latest
@@ -495,7 +495,7 @@ jobs:
           # unless someone other than a bot added it last, as a maintainer
           # adds "Status: Maintainer Approved", which replaces
           # "Status: Accepted", to accept a PR.  The PR gets
-          # "Status: Revision Needed", unless it is a draft, when the latest
+          # "Status: Changes Requested", unless it is a draft, when the latest
           # verdict of someone with write access asks for changes to its head
           # commit, which no push has replaced yet; a push removes it.  A
           # review event cannot label a PR from a fork, hence a periodic run.
@@ -511,7 +511,8 @@ jobs:
               "Status: Contributor Approved|2da44e|Approved by someone without push access other than its author|" \
               "Status: Maintainer Reviewed|0a5c2b|Reviewed by someone with push access other than its author|" \
               "Status: Maintainer Approved|116329|Approved by someone with push access other than its author|Status: Accepted" \
-              "Status: Revision Needed|e60000|Changes are required for the PR to be accepted|"; do
+              "Status: Changes Requested|e60000|Changes are required for the PR to be accepted|Status: Revision Needed" \
+              "Status: Review Needed|fbca04|Ready for review and testing|Status: Code Review Needed"; do
             IFS='|' read -r name color desc old <<< "$l"
             if grep -qixF "$name" <<< "$labels"; then
               continue
@@ -728,7 +729,7 @@ jobs:
             by='{}'
             if [ "$unsure" != '[]' ] ||
                 jq -e '(.isDraft | not) and any(.labels.nodes[].name;
-                    . == "Status: Code Review Needed")' \
+                    . == "Status: Review Needed")' \
                 > /dev/null <<< "$p"; then
               # shellcheck disable=SC2016
               if by=$(gh api graphql -F number="$pr" \
@@ -768,23 +769,23 @@ jobs:
                 wanted($since; $current; $keep) as $want |
                 ([$have[] | select(rank != null)] - $want) as $del |
                 [select((.isDraft | not) and
-                    all($have[]; . != "Status: Revision Needed") and
+                    all($have[]; . != "Status: Changes Requested") and
                     any(.latestOpinionatedReviews.nodes[];
                     .state == "CHANGES_REQUESTED" and .commit.oid == $head and
                     .submittedAt > $since)) |
-                    "Status: Revision Needed"] as $rn |
+                    "Status: Changes Requested"] as $rn |
                 ($have - $del + ($want - $have) + $rn) as $final |
                 ($want - $have | .[] | "POST\t\(.)"),
                 ($del | .[] | "DELETE\t\(.)"),
                 ($rn | .[] | "POST\t\(.)"),
                 (select(.isDraft | not) |
                     if any($final[]; . == "Status: Maintainer Approved" or
-                        . == "Status: Revision Needed") then
-                      $have[] | select(. == "Status: Code Review Needed") |
+                        . == "Status: Changes Requested") then
+                      $have[] | select(. == "Status: Review Needed") |
                           "CHECK\t\(.)"
                     elif any($del[]; . == "Status: Maintainer Approved") and
-                        all($have[]; . != "Status: Code Review Needed") then
-                      "POST\tStatus: Code Review Needed"
+                        all($have[]; . != "Status: Review Needed") then
+                      "POST\tStatus: Review Needed"
                     else empty end)' <<< "$p" |
             while IFS=$'\t' read -r method l; do
               if [ "$method" = CHECK ]; then
