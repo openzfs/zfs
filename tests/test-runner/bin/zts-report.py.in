@@ -69,6 +69,11 @@ exec_reason = 'Test user execute permissions required for utilities'
 renameat2_reason = 'Kernel renameat2 support required'
 
 #
+# FreeBSD has renameat2 since 15.1, but AT_RENAME_EXCHANGE only since 15.2.
+#
+renameat2_exchange_reason = 'Kernel AT_RENAME_EXCHANGE support required'
+
+#
 # Some tests require the statx(2) system call on Linux which was first
 # introduced in the 4.11 kernel.
 #
@@ -264,6 +269,7 @@ if sys.platform.startswith('freebsd'):
             ['SKIP', cfr_reason],
         'block_cloning/block_cloning_disabled_copyfilerange_clone':
             ['SKIP', cfr_reason],
+        'renameat2/renameat2_exchange': ['SKIP', renameat2_exchange_reason],
         'stat/statx_dioalign': ['SKIP', 'na_reason'],
     })
 elif sys.platform.startswith('linux'):

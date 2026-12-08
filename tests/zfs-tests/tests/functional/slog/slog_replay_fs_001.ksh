@@ -179,26 +179,49 @@ log_must ln /$TESTPOOL/$TESTFS/link_and_unlink \
 log_must rm /$TESTPOOL/$TESTFS/link_and_unlink.link
 
 # We can't test RENAME_* flags without renameat2(2) support.
-if ! is_linux ; then
-	log_note "renameat2 is linux-only"
+if ! is_linux && ! is_freebsd ; then
+	log_note "renameat2 is Linux and FreeBSD only"
 elif ! renameat2 -C ; then
-	log_note "renameat2 not supported on this (pre-3.15) linux kernel"
+	log_note "renameat2 not supported on this kernel"
 else
+	#
 	# TX_RENAME_EXCHANGE
-	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-a bs=1k count=1
-	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-b bs=1k count=1
-	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-c bs=1k count=1
-	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-d bs=1k count=1
-	# rotate the files around
-	log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{a,b}
-	log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{b,c}
-	log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{c,a}
-	# exchange same path
-	log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{d,d}
+	#
+	# The files are written synchronously, like the rest of the files
+	# here: FreeBSD does not log an asynchronous write on a frozen pool
+	# when the file system is unmounted, so the data would not be there
+	# to compare after the replay.
+	#
+	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-a \
+	    oflag=sync bs=1k count=1
+	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-b \
+	    oflag=sync bs=1k count=1
+	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-c \
+	    oflag=sync bs=1k count=1
+	log_must dd if=/dev/urandom of=/$TESTPOOL/$TESTFS/xchg-d \
+	    oflag=sync bs=1k count=1
+	#
+	# A FreeBSD kernel that predates AT_RENAME_EXCHANGE rejects the flag.
+	# Exchanging a path with itself changes nothing on a kernel that has
+	# it, so that is a safe way to find out.
+	#
+	if is_freebsd &&
+	    ! renameat2 -x /$TESTPOOL/$TESTFS/xchg-{d,d} 2>/dev/null ; then
+		log_note "RENAME_EXCHANGE not supported on this kernel"
+	else
+		# rotate the files around
+		log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{a,b}
+		log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{b,c}
+		log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{c,a}
+		# exchange same path
+		log_must renameat2 -x /$TESTPOOL/$TESTFS/xchg-{d,d}
+	fi
 
-	# TX_RENAME_WHITEOUT
-	log_must mkfile 1k /$TESTPOOL/$TESTFS/whiteout
-	log_must renameat2 -w /$TESTPOOL/$TESTFS/whiteout{,-moved}
+	# TX_RENAME_WHITEOUT is only implemented on Linux.
+	if is_linux ; then
+		log_must mkfile 1k /$TESTPOOL/$TESTFS/whiteout
+		log_must renameat2 -w /$TESTPOOL/$TESTFS/whiteout{,-moved}
+	fi
 fi
 
 #

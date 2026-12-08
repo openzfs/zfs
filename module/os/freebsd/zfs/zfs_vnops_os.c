@@ -3247,6 +3247,51 @@ zfs_rename_check(znode_t *szp, znode_t *sdzp, znode_t *tdzp)
 	return (error);
 }
 
+/*
+ * Exchange the directory entries of szp (snm in sdzp) and tzp (tnm in tdzp).
+ * Each znode is unlinked and linked again with ZRENAMING, which keeps its
+ * link count and moves a directory's ".." link from one parent to the other.
+ */
+static int
+zfs_rename_exchange(znode_t *sdzp, const char *snm, znode_t *szp,
+    znode_t *tdzp, const char *tnm, znode_t *tzp, dmu_tx_t *tx)
+{
+	int	error;
+
+	/* zfs_link_create() writes the flags out along with the new parent. */
+	szp->z_pflags |= ZFS_AV_MODIFIED;
+	tzp->z_pflags |= ZFS_AV_MODIFIED;
+
+	error = zfs_link_destroy(sdzp, snm, szp, tx, ZRENAMING, NULL);
+	if (error != 0)
+		return (error);
+	error = zfs_link_destroy(tdzp, tnm, tzp, tx, ZRENAMING, NULL);
+	if (error != 0)
+		goto relink_szp;
+	error = zfs_link_create(tdzp, tnm, szp, tx, ZRENAMING);
+	if (error != 0)
+		goto relink_tzp;
+	error = zfs_link_create(sdzp, snm, tzp, tx, ZRENAMING);
+	if (error != 0)
+		goto unlink_szp;
+	return (0);
+
+	/*
+	 * The transaction commits whatever was done so far, so put the
+	 * entries back where they were.  The caller has ruled out EMLINK,
+	 * and adding back a name that was removed a moment ago is not
+	 * expected to fail.  If it does, a file would be left without its
+	 * name and a directory would be lost with all it holds.
+	 */
+unlink_szp:
+	VERIFY0(zfs_link_destroy(tdzp, tnm, szp, tx, ZRENAMING, NULL));
+relink_tzp:
+	VERIFY0(zfs_link_create(tdzp, tnm, tzp, tx, ZRENAMING));
+relink_szp:
+	VERIFY0(zfs_link_create(sdzp, snm, szp, tx, ZRENAMING));
+	return (error);
+}
+
 static int
 zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
     vnode_t *tdvp, vnode_t **tvpp, struct componentname *tcnp,
@@ -3326,6 +3371,7 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	znode_t		*tdzp, *sdzp, *tzp, *szp;
 	const char	*snm = scnp->cn_nameptr;
 	const char	*tnm = tcnp->cn_nameptr;
+	boolean_t	exchange = B_FALSE;
 	int		error;
 
 	tdzp = VTOZ(tdvp);
@@ -3340,6 +3386,10 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	}
 	zilog = zfsvfs->z_log;
 
+#ifdef AT_RENAME_EXCHANGE
+	exchange = (at_flags & AT_RENAME_EXCHANGE) != 0;
+#endif
+
 	if (zfsvfs->z_utf8 && u8_validate(tnm,
 	    strlen(tnm), NULL, U8_VALIDATE_ENTIRE, &error) < 0) {
 		error = SET_ERROR(EILSEQ);
@@ -3349,6 +3399,15 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	/* If source and target are the same file, there is nothing to do. */
 	if ((*svpp) == (*tvpp)) {
 		error = 0;
+		goto out;
+	}
+
+	/*
+	 * An exchange needs both entries.  The caller found the target, but
+	 * it may have been removed while the vnodes were being relocked.
+	 */
+	if (exchange && *tvpp == NULL) {
+		error = SET_ERROR(ENOENT);
 		goto out;
 	}
 
@@ -3404,12 +3463,30 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	}
 
 	/*
+	 * An exchange moves the target into the source directory as well.
+	 * Linux does not hold an exchange to this rule or to the access
+	 * check for that direction, so an exchange from the log is replayed
+	 * as it was done.
+	 */
+	if (exchange && !zfsvfs->z_replay && sdzp != tdzp &&
+	    sdzp->z_pflags & ZFS_PROJINHERIT &&
+	    sdzp->z_projid != tzp->z_projid) {
+		error = SET_ERROR(EXDEV);
+		goto out;
+	}
+
+	/*
 	 * Must have write access at the source to remove the old entry
 	 * and write access at the target to create the new entry.
 	 * Note that if target and source are the same, this can be
 	 * done in a single check.
 	 */
 	if ((error = zfs_zaccess_rename(sdzp, szp, tdzp, tzp, cr)))
+		goto out;
+
+	/* An exchange is also a rename of the target onto the source. */
+	if (exchange && !zfsvfs->z_replay &&
+	    (error = zfs_zaccess_rename(tdzp, tzp, sdzp, szp, cr)))
 		goto out;
 
 	if ((*svpp)->v_type == VDIR) {
@@ -3432,6 +3509,22 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	}
 
 	/*
+	 * An exchange moves the target too, so a target directory has to
+	 * pass the same checks with the two sides swapped.
+	 */
+	if (exchange && (*tvpp)->v_type == VDIR) {
+		if ((tcnp->cn_namelen == 1 && tcnp->cn_nameptr[0] == '.') ||
+		    tdzp == tzp ||
+		    (scnp->cn_flags | tcnp->cn_flags) & ISDOTDOT) {
+			error = SET_ERROR(EINVAL);
+			goto out;
+		}
+
+		if ((error = zfs_rename_check(tzp, tdzp, sdzp)))
+			goto out;
+	}
+
+	/*
 	 * Does target exist?
 	 */
 	if (tzp) {
@@ -3443,9 +3536,24 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 #endif
 
 		/*
-		 * Source and target must be the same type.
+		 * Source and target must be the same type, unless they are
+		 * exchanged: then neither is removed.  A directory that
+		 * trades places with a file adds a ".." link to its new
+		 * parent, and zfs_link_create() would refuse one too many.
 		 */
-		if ((*svpp)->v_type == VDIR) {
+		if (exchange) {
+			boolean_t s_is_dir = (*svpp)->v_type == VDIR;
+			boolean_t t_is_dir = (*tvpp)->v_type == VDIR;
+
+			if (sdzp != tdzp &&
+			    ((s_is_dir && !t_is_dir &&
+			    tdzp->z_links >= ZFS_LINK_MAX) ||
+			    (t_is_dir && !s_is_dir &&
+			    sdzp->z_links >= ZFS_LINK_MAX))) {
+				error = SET_ERROR(EMLINK);
+				goto out;
+			}
+		} else if ((*svpp)->v_type == VDIR) {
 			if ((*tvpp)->v_type != VDIR) {
 				error = SET_ERROR(ENOTDIR);
 				goto out;
@@ -3472,7 +3580,8 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	tx = dmu_tx_create(zfsvfs->z_os);
 	dmu_tx_hold_sa(tx, szp->z_sa_hdl, ZFS_SEQ_MAY_GROW(szp));
 	dmu_tx_hold_sa(tx, sdzp->z_sa_hdl, ZFS_SEQ_MAY_GROW(sdzp));
-	dmu_tx_hold_zap(tx, sdzp->z_id, FALSE, snm);
+	/* An exchange puts the target under the source name. */
+	dmu_tx_hold_zap(tx, sdzp->z_id, exchange ? TRUE : FALSE, snm);
 	dmu_tx_hold_zap(tx, tdzp->z_id, TRUE, tnm);
 	if (sdzp != tdzp) {
 		dmu_tx_hold_sa(tx, tdzp->z_sa_hdl, ZFS_SEQ_MAY_GROW(tdzp));
@@ -3491,10 +3600,32 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 		goto out_seq;
 	}
 
-	if (tzp)	/* Attempt to remove the existing target */
+	if (exchange) {
+		error = zfs_rename_exchange(sdzp, snm, szp, tdzp, tnm, tzp,
+		    tx);
+		if (error == 0) {
+			zfs_log_rename_exchange(zilog, tx, TX_RENAME_EXCHANGE,
+			    sdzp, snm, tdzp, tnm, szp);
+			/*
+			 * Both vnodes have a new name, and a directory has
+			 * a new "..".  Drop the old entries and enter the
+			 * new names, as cache_vop_rename() does for a plain
+			 * rename.
+			 */
+			if (zfsvfs->z_use_namecache) {
+				cache_purge(*svpp);
+				cache_purge(*tvpp);
+				if (!zfsvfs->z_replay) {
+					cache_enter(tdvp, *svpp, tcnp);
+					cache_enter(sdvp, *tvpp, scnp);
+				}
+			}
+		}
+	} else if (tzp) {	/* Attempt to remove the existing target */
 		error = zfs_link_destroy(tdzp, tnm, tzp, tx, 0, NULL);
+	}
 
-	if (error == 0) {
+	if (error == 0 && !exchange) {
 		error = zfs_link_create(tdzp, tnm, szp, tx, ZRENAMING);
 		if (error == 0) {
 			szp->z_pflags |= ZFS_AV_MODIFIED;
@@ -5507,6 +5638,13 @@ struct vop_rename_args {
 };
 #endif
 
+/* The renameat2(2) flags that zfs_do_rename() implements on this kernel. */
+#if defined(AT_RENAME_EXCHANGE)
+#define	ZFS_AT_RENAME_FLAGS	(AT_RENAME_NOREPLACE | AT_RENAME_EXCHANGE)
+#elif defined(AT_RENAME_NOREPLACE)
+#define	ZFS_AT_RENAME_FLAGS	AT_RENAME_NOREPLACE
+#endif
+
 static int
 zfs_freebsd_rename(struct vop_rename_args *ap)
 {
@@ -5530,7 +5668,7 @@ zfs_freebsd_rename(struct vop_rename_args *ap)
 #endif
 
 #ifdef AT_RENAME_NOREPLACE
-	if (error == 0 && (ap->a_flags & ~(AT_RENAME_NOREPLACE)) != 0)
+	if (error == 0 && (ap->a_flags & ~ZFS_AT_RENAME_FLAGS) != 0)
 		error = EOPNOTSUPP;
 #endif
 
