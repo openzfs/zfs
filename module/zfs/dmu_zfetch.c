@@ -272,7 +272,7 @@ dmu_zfetch_stream_create(zfetch_t *zf, uint64_t blkid)
 	 * for all the streams to be non-overlapping.
 	 */
 	uint32_t max_streams = MAX(1, MIN(zfetch_max_streams,
-	    (zf->zf_dnode->dn_maxblkid << zf->zf_dnode->dn_datablkshift) /
+	    (dnode_maxblkid(zf->zf_dnode) << zf->zf_dnode->dn_datablkshift) /
 	    zfetch_max_distance));
 	if (zf->zf_numstreams >= max_streams) {
 		t = now - zfetch_min_sec_reap;
@@ -464,7 +464,7 @@ dmu_zfetch_prime(zfetch_t *zf, uint64_t blkid, uint64_t end_blkid)
 	if (!spa_indirect_vdevs_loaded(spa))
 		return (B_FALSE);
 
-	uint64_t maxblkid = dn->dn_maxblkid;
+	uint64_t maxblkid = dnode_maxblkid(dn);
 	unsigned int dbs = dn->dn_datablkshift;
 
 	if (blkid >= maxblkid)
@@ -555,7 +555,7 @@ dmu_zfetch_prepare(zfetch_t *zf, uint64_t blkid, uint64_t nblks,
 	 * A fast path for small files for which no prefetch will happen,
 	 * unless streams exist, since a prime may be waiting.
 	 */
-	uint64_t maxblkid = zf->zf_dnode->dn_maxblkid;
+	uint64_t maxblkid = dnode_maxblkid(zf->zf_dnode);
 	if (maxblkid < 2 && (maxblkid == 0 || zf->zf_numstreams == 0)) {
 		if (!have_lock)
 			rw_exit(&zf->zf_dnode->dn_struct_rwlock);

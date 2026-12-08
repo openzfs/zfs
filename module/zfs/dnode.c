@@ -1950,8 +1950,12 @@ dnode_set_blksz(dnode_t *dn, uint64_t size, int ibs, dmu_tx_t *tx)
 
 	rw_enter(&dn->dn_struct_rwlock, RW_WRITER);
 
-	/* Check for any allocated blocks beyond the first */
-	if (dn->dn_maxblkid != 0)
+	/*
+	 * Check for any allocated blocks beyond the first.  dn_maxblkid may
+	 * still be raised without the lock, but only by dbuf_dirty() of a
+	 * held dbuf, which the dn_dbufs check below catches.
+	 */
+	if (dnode_maxblkid(dn) != 0)
 		goto fail;
 
 	mutex_enter(&dn->dn_dbufs_mtx);
@@ -2062,13 +2066,78 @@ out:
 	return (ret);
 }
 
+/* Number of levels necessary to support the given maxblkid. */
+static int
+dnode_blkid_nlevels(dnode_t *dn, uint64_t blkid)
+{
+	int epbs = dn->dn_indblkshift - SPA_BLKPTRSHIFT;
+	int nlevels = 1;
+
+	for (uint64_t sz = dn->dn_nblkptr;
+	    sz <= blkid && sz >= dn->dn_nblkptr; sz <<= epbs)
+		nlevels++;
+
+	ASSERT3U(nlevels, <=, DN_MAX_LEVELS);
+	return (nlevels);
+}
+
+static void
+dnode_atomic_max_64(uint64_t *p, uint64_t v)
+{
+	uint64_t old = atomic_load_64(p);
+
+	while (old < v) {
+		uint64_t prev = atomic_cas_64(p, old, v);
+		if (prev == old)
+			break;
+		old = prev;
+	}
+}
+
+static void
+dnode_raise_maxblkid(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx)
+{
+	/*
+	 * We use the (otherwise unused) top bit of dn_next_maxblkid[txgoff]
+	 * to indicate that this field is set. This allows us to set the
+	 * maxblkid to 0 on an existing object in dnode_sync().
+	 */
+	dnode_atomic_max_64(&dn->dn_next_maxblkid[tx->tx_txg & TXG_MASK],
+	    blkid | DMU_NEXT_MAXBLKID_SET);
+	dnode_atomic_max_64(&dn->dn_maxblkid, blkid);
+}
+
+/*
+ * Make dn_maxblkid cover blkid without taking dn_struct_rwlock.  Returns
+ * B_FALSE if dn_nlevels has to grow first, which requires the writer lock;
+ * the caller must then use dnode_new_blkid().
+ */
+boolean_t
+dnode_new_blkid_fast(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx)
+{
+	ASSERT(blkid != DMU_BONUS_BLKID);
+	ASSERT(blkid != DMU_SPILL_BLKID);
+
+	if (blkid <= dnode_maxblkid(dn))
+		return (B_TRUE);
+
+	/*
+	 * dn_nlevels only grows, under the writer lock, so if it is enough
+	 * now, it stays enough.
+	 */
+	if (dnode_blkid_nlevels(dn, blkid) > dn->dn_nlevels)
+		return (B_FALSE);
+
+	dnode_raise_maxblkid(dn, blkid, tx);
+	return (B_TRUE);
+}
+
 /* read-holding callers must not rely on the lock being continuously held */
 void
 dnode_new_blkid(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx, boolean_t have_read,
     boolean_t force)
 {
-	int epbs, new_nlevels;
-	uint64_t sz;
+	int new_nlevels;
 
 	ASSERT(blkid != DMU_BONUS_BLKID);
 
@@ -2076,56 +2145,35 @@ dnode_new_blkid(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx, boolean_t have_read,
 	    RW_READ_HELD(&dn->dn_struct_rwlock) :
 	    RW_WRITE_HELD(&dn->dn_struct_rwlock));
 
-	/*
-	 * if we have a read-lock, check to see if we need to do any work
-	 * before upgrading to a write-lock.
-	 */
-	if (have_read) {
-		if (blkid <= dn->dn_maxblkid)
-			return;
+	if (!force && dnode_new_blkid_fast(dn, blkid, tx))
+		return;
 
-		if (!rw_tryupgrade(&dn->dn_struct_rwlock)) {
-			rw_exit(&dn->dn_struct_rwlock);
-			rw_enter(&dn->dn_struct_rwlock, RW_WRITER);
-		}
+	if (have_read && !rw_tryupgrade(&dn->dn_struct_rwlock)) {
+		rw_exit(&dn->dn_struct_rwlock);
+		rw_enter(&dn->dn_struct_rwlock, RW_WRITER);
 	}
 
-	/*
-	 * Raw sends (indicated by the force flag) require that we take the
-	 * given blkid even if the value is lower than the current value.
-	 */
-	if (!force && blkid <= dn->dn_maxblkid)
-		goto out;
-
-	/*
-	 * We use the (otherwise unused) top bit of dn_next_maxblkid[txgoff]
-	 * to indicate that this field is set. This allows us to set the
-	 * maxblkid to 0 on an existing object in dnode_sync().
-	 */
-	dn->dn_maxblkid = blkid;
-	dn->dn_next_maxblkid[tx->tx_txg & TXG_MASK] =
-	    blkid | DMU_NEXT_MAXBLKID_SET;
-
-	/*
-	 * Compute the number of levels necessary to support the new maxblkid.
-	 * Raw sends will ensure nlevels is set correctly for us.
-	 */
-	new_nlevels = 1;
-	epbs = dn->dn_indblkshift - SPA_BLKPTRSHIFT;
-	for (sz = dn->dn_nblkptr;
-	    sz <= blkid && sz >= dn->dn_nblkptr; sz <<= epbs)
-		new_nlevels++;
-
-	ASSERT3U(new_nlevels, <=, DN_MAX_LEVELS);
-
-	if (!force) {
+	new_nlevels = dnode_blkid_nlevels(dn, blkid);
+	if (force) {
+		/*
+		 * Raw sends require that we take the given blkid even if the
+		 * value is lower than the current value, and will ensure
+		 * nlevels is set correctly for us.
+		 */
+		ASSERT3U(dn->dn_nlevels, >=, new_nlevels);
+		atomic_store_64(&dn->dn_maxblkid, blkid);
+		dn->dn_next_maxblkid[tx->tx_txg & TXG_MASK] =
+		    blkid | DMU_NEXT_MAXBLKID_SET;
+	} else {
+		/*
+		 * Grow the tree first, so that lock holders never see
+		 * dn_maxblkid beyond what dn_nlevels can address.
+		 */
 		if (new_nlevels > dn->dn_nlevels)
 			dnode_set_nlevels_impl(dn, new_nlevels, tx);
-	} else {
-		ASSERT3U(dn->dn_nlevels, >=, new_nlevels);
+		dnode_raise_maxblkid(dn, blkid, tx);
 	}
 
-out:
 	if (have_read)
 		rw_downgrade(&dn->dn_struct_rwlock);
 }
@@ -2264,10 +2312,10 @@ dnode_free_range(dnode_t *dn, uint64_t off, uint64_t len, dmu_tx_t *tx)
 	if (ISP2(blksz)) {
 		head = P2NPHASE(off, blksz);
 		blkoff = P2PHASE(off, blksz);
-		if ((off >> blkshift) > dn->dn_maxblkid)
+		if ((off >> blkshift) > dnode_maxblkid(dn))
 			return;
 	} else {
-		ASSERT0(dn->dn_maxblkid);
+		ASSERT0(dnode_maxblkid(dn));
 		if (off == 0 && len >= blksz) {
 			/*
 			 * Freeing the whole block; fast-track this request.
@@ -2305,7 +2353,7 @@ dnode_free_range(dnode_t *dn, uint64_t off, uint64_t len, dmu_tx_t *tx)
 		return;
 
 	/* If the remaining range is past end of file, we're done */
-	if ((off >> blkshift) > dn->dn_maxblkid)
+	if ((off >> blkshift) > dnode_maxblkid(dn))
 		return;
 
 	ASSERT(ISP2(blksz));
@@ -2361,7 +2409,7 @@ dnode_free_range(dnode_t *dn, uint64_t off, uint64_t len, dmu_tx_t *tx)
 		first = blkid >> epbs;
 		dnode_dirty_l1(dn, first, tx);
 		if (trunc)
-			last = dn->dn_maxblkid >> epbs;
+			last = dnode_maxblkid(dn) >> epbs;
 		else
 			last = (blkid + nblks - 1) >> epbs;
 		if (last != first)

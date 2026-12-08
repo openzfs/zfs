@@ -268,7 +268,8 @@ typedef struct dnode_phys {
 struct dnode {
 	/*
 	 * Protects the structure of the dnode, including the number of levels
-	 * of indirection (dn_nlevels), dn_maxblkid, and dn_next_*
+	 * of indirection (dn_nlevels) and dn_next_*.  dn_maxblkid and
+	 * dn_next_maxblkid are special, see dnode_maxblkid().
 	 */
 	krwlock_t dn_struct_rwlock;
 
@@ -382,6 +383,21 @@ struct dnode {
 #define	DMU_NEXT_MAXBLKID_SET		(1ULL << 63)
 
 /*
+ * In open context dn_maxblkid and dn_next_maxblkid[] only grow, which is
+ * done with atomics and usually without dn_struct_rwlock, see
+ * dnode_new_blkid_fast().  They are lowered only when the whole object is
+ * freed or by raw receive, which callers serialize against writes to the
+ * object.  So lockless readers see a lower bound, and, since a dirty L0
+ * dbuf is published only after dn_maxblkid covers it, anyone who observes
+ * the dbuf as dirty also observes dn_maxblkid covering it.
+ */
+static inline uint64_t
+dnode_maxblkid(dnode_t *dn)
+{
+	return (atomic_load_64(&dn->dn_maxblkid));
+}
+
+/*
  * Adds a level of indirection between the dbuf and the dnode to avoid
  * iterating descendent dbufs in dnode_move(). Handles are not allocated
  * individually, but as an array of child dnodes in dnode_hold_impl().
@@ -436,6 +452,7 @@ int dnode_set_nlevels(dnode_t *dn, int nlevels, dmu_tx_t *tx);
 int dnode_set_blksz(dnode_t *dn, uint64_t size, int ibs, dmu_tx_t *tx);
 void dnode_free_range(dnode_t *dn, uint64_t off, uint64_t len, dmu_tx_t *tx);
 void dnode_diduse_space(dnode_t *dn, int64_t space);
+boolean_t dnode_new_blkid_fast(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx);
 void dnode_new_blkid(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx,
     boolean_t have_read, boolean_t force);
 uint64_t dnode_block_freed(dnode_t *dn, uint64_t blkid);
