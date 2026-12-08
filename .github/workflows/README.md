@@ -212,6 +212,13 @@ Available via `specific_os` or `ZTS_OS_OVERRIDE`:
     `Status: Maintainer Approved` or `Status: Changes Requested`, unless
     someone other than a bot added it last; it comes back when the
     approval goes, from a review or a push, and no revision is needed
+  - `Status: Re-review Needed`, on PRs other than drafts that were
+    reviewed and have changed since: a push that removes the review labels
+    adds it, and so does marking ready for review a PR without review
+    labels whose reviews by others than its author and bots are all of
+    other commits than its head.  It goes when the PR becomes a draft, and
+    every 3 hours once a review of the code the PR has now comes in,
+    unless someone other than a bot added it last
   - size labels, from the lines each PR changes
   - `Component: CI`, `Component: Test Suite`, `Type: Documentation` and
     `Type: Building`, for PRs that change only CI, tests, documentation or

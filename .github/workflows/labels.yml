@@ -218,10 +218,14 @@ jobs:
               approved=true
             fi
           done <<< "$have"
+          if jq -e '.pull_request.draft' "$GITHUB_EVENT_PATH" > /dev/null; then
+            exit 0
+          fi
+          # Its reviews are of older code now.
+          gh pr edit "$PR" --add-label "Status: Re-review Needed"
           # The approval is gone, so the PR needs a review again, unless it
-          # is a draft or asks for revision, which the step above handles.
+          # asks for revision, which the step above handles.
           if [ -n "$approved" ] && jq -e '.pull_request |
-              (.draft | not) and
               all(.labels[].name; . != "Status: Changes Requested")' \
               "$GITHUB_EVENT_PATH" > /dev/null; then
             gh pr edit "$PR" --add-label "Status: Review Needed"
@@ -452,7 +456,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr edit $ISSUE --remove-label "Status: Review Needed,Status: Inactive,Status: Changes Requested,Status: Stale" --add-label "Status: Work in Progress"
+          gh pr edit $ISSUE --remove-label "Status: Review Needed,Status: Re-review Needed,Status: Inactive,Status: Changes Requested,Status: Stale" --add-label "Status: Work in Progress"
 
   rfr:
     runs-on: ubuntu-latest
@@ -463,6 +467,31 @@ jobs:
           ISSUE: ${{ github.event.pull_request.html_url }}
         run: |
           gh pr edit $ISSUE --remove-label "Status: Inactive,Status: Changes Requested,Status: Stale,Status: Work in Progress" --add-label "Status: Review Needed"
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # A PR reviewed, then changed while a draft, needs a review of what
+          # changed: it has reviews by others than its author and bots, none
+          # of its head commit, and none of the review labels, which a push
+          # that changes the code removes.
+          if jq -e '.pull_request.labels | any(.[].name; test(
+              "^Status: (Contributor|Maintainer) (Reviewed|Approved)$"))' \
+              "$GITHUB_EVENT_PATH" > /dev/null; then
+            exit 0
+          fi
+          if ! gh api --paginate "repos/$GH_REPO/pulls/$PR/reviews" \
+              > "$RUNNER_TEMP/reviews.json"; then
+            echo "::warning::Could not read the reviews of PR #$PR"
+          elif jq -se --slurpfile e "$GITHUB_EVENT_PATH" '
+              $e[0].pull_request as $p | [.[][] | select(.state != "PENDING"
+              and .user.type != "Bot" and .user.login != $p.user.login)] |
+              length > 0 and all(.[]; .commit_id != $p.head.sha)' \
+              "$RUNNER_TEMP/reviews.json" > /dev/null; then
+            gh pr edit "$PR" --add-label "Status: Re-review Needed"
+          fi
 
   reviewed:
     runs-on: ubuntu-latest
@@ -497,8 +526,11 @@ jobs:
           # "Status: Accepted", to accept a PR.  The PR gets
           # "Status: Changes Requested", unless it is a draft, when the latest
           # verdict of someone with write access asks for changes to its head
-          # commit, which no push has replaced yet; a push removes it.  A
-          # review event cannot label a PR from a fork, hence a periodic run.
+          # commit, which no push has replaced yet; a push removes it.  It
+          # loses "Status: Re-review Needed", which a push that removes its
+          # review labels adds, once a review of the code it has now is in,
+          # unless someone other than a bot added it last.  A review event
+          # cannot label a PR from a fork, hence a periodic run.
           # Labels are added only for the reviews submitted since 10 minutes
           # before the last successful periodic run started, so that a
           # failed or skipped run misses none and a label removed by hand
@@ -512,7 +544,8 @@ jobs:
               "Status: Maintainer Reviewed|0a5c2b|Reviewed by someone with push access other than its author|" \
               "Status: Maintainer Approved|116329|Approved by someone with push access other than its author|Status: Accepted" \
               "Status: Changes Requested|e60000|Changes are required for the PR to be accepted|Status: Revision Needed" \
-              "Status: Review Needed|fbca04|Ready for review and testing|Status: Code Review Needed"; do
+              "Status: Review Needed|fbca04|Ready for review and testing|Status: Code Review Needed" \
+              "Status: Re-review Needed|fef2c0|Reviewed, then changed: ready for a review of what changed|"; do
             IFS='|' read -r name color desc old <<< "$l"
             if grep -qixF "$name" <<< "$labels"; then
               continue
@@ -724,12 +757,13 @@ jobs:
             unsure=$(jq -c --arg since "$since" --argjson current "$current" \
                 "$defs"'unsure($since; $current)' <<< "$p")
             keep=$unsure
-            # Who added each label last, for these and for the request for
-            # review that an approval or a request for changes replaces.
+            # Who added each label last, for these and for the requests for
+            # review that a review of the code or a verdict replaces.
             by='{}'
             if [ "$unsure" != '[]' ] ||
                 jq -e '(.isDraft | not) and any(.labels.nodes[].name;
-                    . == "Status: Review Needed")' \
+                    . == "Status: Review Needed" or
+                    . == "Status: Re-review Needed")' \
                 > /dev/null <<< "$p"; then
               # shellcheck disable=SC2016
               if by=$(gh api graphql -F number="$pr" \
@@ -760,9 +794,10 @@ jobs:
               fi
             fi
             # An approval or a request for changes replaces the request for
-            # review, unless someone other than a bot added that last; when
-            # the approval goes with no request for changes in its place,
-            # the request for review comes back.
+            # review, and any review of the code it has now the request for
+            # a review of what changed, unless someone other than a bot added
+            # them last; when the approval goes with no request for changes
+            # in its place, the request for review comes back.
             jq -r --arg since "$since" --argjson current "$current" \
                 --argjson keep "$keep" "$defs"'.headRefOid as $head |
                 [.labels.nodes[].name] as $have |
@@ -786,7 +821,11 @@ jobs:
                     elif any($del[]; . == "Status: Maintainer Approved") and
                         all($have[]; . != "Status: Review Needed") then
                       "POST\tStatus: Review Needed"
-                    else empty end)' <<< "$p" |
+                    else empty end),
+                (select((.isDraft | not) and
+                    verdicts($since; $current) != []) |
+                    $have[] | select(. == "Status: Re-review Needed") |
+                    "CHECK\t\(.)")' <<< "$p" |
             while IFS=$'\t' read -r method l; do
               if [ "$method" = CHECK ]; then
                 if ! jq -e --arg l "$l" '.[$l] == "Bot"' \
