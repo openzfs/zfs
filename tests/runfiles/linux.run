@@ -118,6 +118,16 @@ tags = ['functional', 'cli_root', 'zpool_reopen']
 tests = ['zpool_split_wholedisk']
 tags = ['functional', 'cli_root', 'zpool_split']
 
+[tests/functional/content_generation:Linux]
+tests = ['content_generation_api', 'content_generation_content',
+    'content_generation_durable', 'content_generation_format',
+    'content_generation_holes', 'content_generation_identity',
+    'content_generation_layout', 'content_generation_mmap',
+    'content_generation_neighbour', 'content_generation_recv',
+    'content_generation_rewrite', 'content_generation_stable',
+    'content_generation_stress', 'content_generation_writer']
+tags = ['functional', 'content_generation']
+
 [tests/functional/dedup:Linux]
 tests = ['dedup_legacy_gang']
 tags = ['functional', 'dedup']

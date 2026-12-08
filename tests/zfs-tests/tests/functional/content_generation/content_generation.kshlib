@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026, iXsystems, Inc.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+CGEN_XATTR=openzfs.file.content_generation
+
+#
+# Print the content generation of the file, or the name of the errno.
+#
+function cgen # file
+{
+	# A read that blocks fails the test instead of hanging it with txgs held.
+	timeout 60 content_generation get $1 || echo TIMEOUT
+}
+
+#
+# Succeed if the argument is a generation value rather than an errno name.
+#
+function cgen_valid
+{
+	((${#1} == 64)) && [[ $1 == +([0-9a-f]) ]]
+}
+
+#
+# Sync the pool and set CGEN to the generation of the file, which must then
+# be available.  Call it directly, not in a command substitution, so that a
+# failure ends the test.
+#
+function cgen_synced # file [pool]
+{
+	log_must zpool sync ${2:-$TESTPOOL}
+	CGEN=$(cgen $1)
+	cgen_valid $CGEN || log_fail "$1: $CGEN after zpool sync"
+}
+
+#
+# Fail unless the generation of the file is the value or errno name given.
+#
+function cgen_expect # expected file
+{
+	typeset v=$(cgen $2)
+
+	[[ $v == $1 ]] || log_fail "$2: expected $1, got $v"
+}
+
+#
+# Print the number of block levels of a file, from zdb.
+#
+function cgen_levels # dataset file
+{
+	typeset obj=$(stat -c %i $2)
+
+	zdb -dd $1 $obj | awk -v o=$obj '$1 == o { print $2; exit }'
+}
+
+#
+# Print the birth txgs of the data blocks of a file, from zdb.
+#
+function cgen_births # dataset file
+{
+	zdb -ddddd $1 $(stat -c %i $2) | awk '$2 == "L0" {
+		for (i = 3; i <= NF; i++)
+			if ($i ~ /^B=/)
+				print $i
+	}'
+}
+
+#
+# Keep txgs open until the test syncs them, so that dirty state can be
+# observed.  Frees, scrubs and resilvers sync txgs back to back, so wait for
+# them first; the sync makes the new timeout apply at once.
+#
+function cgen_hold_txgs # pool
+{
+	save_tunable TXG_TIMEOUT
+	log_must set_tunable64 TXG_TIMEOUT 3600
+	log_must zpool wait -t free,resilver,scrub $1
+	log_must zpool sync -f $1
+}
+
+function cgen_release_txgs
+{
+	restore_tunable TXG_TIMEOUT
+}
+
+#
+# Start "content_generation hold" on a file in the background and wait
+# until it has touched every page.
+#
+function cgen_hold # file r|w
+{
+	typeset ready=$TEST_BASE_DIR/cgen_hold.ready.$$
+
+	rm -f $ready
+	content_generation hold $1 $2 $ready &
+	CGEN_HOLD_PID=$!
+	typeset -i i=0
+	while [[ ! -e $ready ]]; do
+		if ! kill -0 $CGEN_HOLD_PID 2>/dev/null || ((i++ >= 100)); then
+			cgen_unhold
+			log_fail "content_generation hold $1 $2"
+		fi
+		sleep 0.1
+	done
+	rm -f $ready
+}
+
+function cgen_unhold
+{
+	if [[ -n $CGEN_HOLD_PID ]]; then
+		kill -TERM $CGEN_HOLD_PID
+		wait $CGEN_HOLD_PID
+		CGEN_HOLD_PID=""
+	fi
+}
+
+#
+# Invert one byte of the file, so that its content certainly changes.
+#
+function cgen_flip # file offset
+{
+	python3 -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+off = int(sys.argv[2])
+b = os.pread(fd, 1, off)
+if len(b) != 1 or os.pwrite(fd, bytes([b[0] ^ 0xff]), off) != 1:
+    sys.exit("cannot flip byte %d of %s" % (off, sys.argv[1]))' "$1" "$2"
+}
+
+#
+# Punch a hole with fallocate(2).  The fallocate(1) command also calls
+# fsync(2), and the first fsync on a dataset syncs a txg to create the ZIL,
+# which would hide the dirty state a test wants to see.
+#
+function cgen_punch # file offset length
+{
+	python3 -c 'import ctypes, ctypes.util, os, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+falloc = getattr(libc, "fallocate64", None) or libc.fallocate
+falloc.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+    ctypes.c_int64]
+fd = os.open(sys.argv[1], os.O_WRONLY)
+# FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+if falloc(fd, 3, int(sys.argv[2]), int(sys.argv[3])) != 0:
+    sys.exit("fallocate: " + os.strerror(ctypes.get_errno()))' "$@"
+}
