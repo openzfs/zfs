@@ -7458,7 +7458,7 @@ int
 zpool_do_list(int argc, char **argv)
 {
 	int c;
-	int ret = 0;
+	int ret = 0, err = 0;
 	list_cbdata_t cb = { 0 };
 	static char default_props[] =
 	    "name,size,allocated,free,checkpoint,expandsize,fragmentation,"
@@ -7552,7 +7552,7 @@ zpool_do_list(int argc, char **argv)
 
 	for (;;) {
 		if ((list = pool_list_get(argc, argv, &cb.cb_proplist,
-		    ZFS_TYPE_POOL, cb.cb_literal, &ret)) == NULL)
+		    ZFS_TYPE_POOL, cb.cb_literal, &err)) == NULL)
 			return (1);
 
 		if (pool_list_count(list) == 0)
@@ -7612,6 +7612,13 @@ zpool_do_list(int argc, char **argv)
 		(void) printf("no pools available\n");
 		ret = 0;
 	}
+
+	/*
+	 * Like for_each_pool(), report an error from pool_list_get().  It is
+	 * kept apart from ret, which decides above whether JSON is printed.
+	 */
+	if (err != 0)
+		ret = 1;
 
 	pool_list_free(list);
 	zprop_free_list(cb.cb_proplist);
