@@ -4470,6 +4470,48 @@ error:
 	return (ret);
 }
 
+struct recv_enc_child_arg {
+	const char *parent;
+	boolean_t found;
+	boolean_t mounted;
+	char child[MAXNAMELEN];
+	char mounted_child[MAXNAMELEN];
+};
+
+/*
+ * zfs_iter_filesystems() callback: note whether this child inherits its
+ * encryption from the receive destination (i.e. it is encrypted, but not
+ * its own encryption root, and its encryption root is the destination),
+ * and whether it or any dataset below it is mounted. The walk recurses
+ * because a mount anywhere below the destination, not just on a direct
+ * child, would be orphaned by replacing the head (see zfs_receive_one()).
+ */
+static int
+recv_enc_inheriting_child_cb(zfs_handle_t *zhp, void *arg)
+{
+	struct recv_enc_child_arg *a = arg;
+	boolean_t is_encroot = B_FALSE;
+	char encroot[MAXNAMELEN] = { 0 };
+
+	if (zfs_is_mounted(zhp, NULL)) {
+		a->mounted = B_TRUE;
+		(void) strlcpy(a->mounted_child, zfs_get_name(zhp),
+		    sizeof (a->mounted_child));
+	}
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) != ZIO_CRYPT_OFF &&
+	    zfs_crypto_get_encryption_root(zhp, &is_encroot, encroot) == 0 &&
+	    !is_encroot && strcmp(encroot, a->parent) == 0) {
+		a->found = B_TRUE;
+		(void) strlcpy(a->child, zfs_get_name(zhp), sizeof (a->child));
+	}
+	(void) zfs_iter_filesystems(zhp, recv_enc_inheriting_child_cb,
+	    arg);
+
+	zfs_close(zhp);
+	return (0);
+}
+
 /*
  * Restores a backup of tosnap from the file descriptor specified by infd.
  */
@@ -4909,6 +4951,10 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		 * time. The -F flag may still be used for deleting
 		 * intermediate snapshots that would otherwise prevent the
 		 * receive from working.
+		 *
+		 * As an explicit opt-in, --allow-encryption-change lets a
+		 * forced raw receive replace the head across the encryption
+		 * boundary; the kernel re-checks everything.
 		 */
 		encrypted = zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) !=
 		    ZIO_CRYPT_OFF;
@@ -4922,7 +4968,8 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		}
 
 		if (stream_wantsnewfs && flags->force &&
-		    ((raw && !encrypted) || encrypted)) {
+		    ((raw && !encrypted) || encrypted) &&
+		    !(flags->allow_enc_change && raw)) {
 			zfs_close(zhp);
 			zfs_error_aux(hdl,
 			    "zfs receive -F cannot be used to destroy an "
@@ -4930,6 +4977,67 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			    "unencrypted one with an encrypted one");
 			err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
 			goto out;
+		}
+
+		/*
+		 * Replacing the head across the encryption boundary is
+		 * refused if any child inherits its encryption from the
+		 * destination; such children would be left referencing the
+		 * old crypto object. The kernel enforces the same
+		 * restriction, this just produces a clearer error.
+		 *
+		 * It is also refused while the destination or any dataset
+		 * below it is mounted. Unlike a normal receive, the
+		 * machinery cannot remount the new head, since it cannot be
+		 * mounted until its key is loaded; a mount surviving the
+		 * receive would be orphaned by the later mount of the new
+		 * head, wedging unmount, export and destroy. The kernel
+		 * enforces the same restriction.
+		 *
+		 * This covers both boundary cases the kernel gates: a full
+		 * receive onto an existing dataset, and a raw incremental
+		 * onto an unencrypted destination. A raw incremental onto
+		 * an encrypted destination is a normal raw receive and must
+		 * keep working while mounted even if the flag was given.
+		 */
+		if (flags->force && flags->allow_enc_change && raw &&
+		    (stream_wantsnewfs || !encrypted)) {
+			struct recv_enc_child_arg arg;
+
+			if (zfs_is_mounted(zhp, NULL)) {
+				zfs_close(zhp);
+				zfs_error_aux(hdl,
+				    "destination '%s' is mounted; unmount it "
+				    "first", name);
+				err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
+				goto out;
+			}
+			arg.parent = name;
+			arg.found = B_FALSE;
+			arg.mounted = B_FALSE;
+			arg.child[0] = '\0';
+			arg.mounted_child[0] = '\0';
+			(void) zfs_iter_filesystems(zhp,
+			    recv_enc_inheriting_child_cb, &arg);
+			if (arg.found) {
+				zfs_close(zhp);
+				zfs_error_aux(hdl,
+				    "cannot replace '%s' across the "
+				    "encryption boundary: child dataset '%s' "
+				    "inherits its encryption from '%s'",
+				    name, arg.child, name);
+				err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
+				goto out;
+			}
+			if (arg.mounted) {
+				zfs_close(zhp);
+				zfs_error_aux(hdl,
+				    "dataset '%s' below '%s' is mounted; "
+				    "unmount it first", arg.mounted_child,
+				    name);
+				err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
+				goto out;
+			}
 		}
 
 		if (!flags->dryrun && zhp->zfs_type == ZFS_TYPE_FILESYSTEM &&
@@ -5060,6 +5168,19 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 	    stream_wantsnewfs, raw, toplevel, rcvprops, cmdprops, origprops,
 	    &oxprops, &wkeydata, &wkeylen, errbuf)) != 0)
 		goto out;
+
+	/*
+	 * Pass --allow-encryption-change to the kernel as a boolean in the
+	 * cmdprops (localprops) nvlist. The kernel removes it from the
+	 * property list before applying any properties and uses it only to
+	 * set drc_allow_enc_change in the receive cookie.
+	 */
+	if (flags->allow_enc_change) {
+		if (oxprops == NULL)
+			oxprops = fnvlist_alloc();
+		fnvlist_add_boolean_value(oxprops, "allow_encryption_change",
+		    B_TRUE);
+	}
 
 	/*
 	 * When sending with properties (zfs send -p), the encryption property
