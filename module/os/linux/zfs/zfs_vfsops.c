@@ -608,6 +608,7 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
 	    &zfsvfs->z_attr_table);
 	if (error != 0)
 		return (error);
+	sa_set_hint(os, SA_ZPL_PARENT_COOKIE(zfsvfs));
 
 	if (zfsvfs->z_version >= ZPL_VERSION_SA)
 		sa_register_update_callback(os, zfs_sa_upgrade);
@@ -2177,6 +2178,7 @@ void
 zfs_init(void)
 {
 	zfs_znode_init();
+	zfs_dirent_name_init();
 	dmu_objset_register_type(DMU_OST_ZFS, zpl_get_file_info);
 	register_filesystem(&zpl_fs_type);
 }
@@ -2190,6 +2192,7 @@ zfs_fini(void)
 	taskq_wait(system_delay_taskq);
 	taskq_wait(system_taskq);
 	unregister_filesystem(&zpl_fs_type);
+	zfs_dirent_name_fini();
 	zfs_znode_fini();
 }
 
