@@ -141,12 +141,6 @@ noreuse_reason = 'POSIX_FADV_NOREUSE needs Linux 6.3+'
 dontcache_reason = 'Kernel RWF_DONTCACHE support required'
 
 #
-# splice(2) does not lock the file offset, so a dry run of zfs send can
-# overwrite its own output when stdout is a file.
-#
-splice_fpos_reason = 'Kernel splice(2) does not lock the file position'
-
-#
 # Some tests skip themselves when kmemleak and CPU mitigations are enabled,
 # because they would run for too long.
 #
@@ -226,7 +220,6 @@ maybe = {
     'pam/setup': ['SKIP', "pamtester might be not available"],
     'projectquota/setup': ['SKIP', exec_reason],
     'renameat2/setup': ['SKIP', renameat2_reason],
-    'rsend/send-c_stream_size_estimate': ['FAIL', splice_fpos_reason],
     'trim/setup': ['SKIP', trim_reason],
     'uncached/uncached_dontcache': ['SKIP', dontcache_reason],
     'uncached/uncached_noreuse': ['SKIP', noreuse_reason],
