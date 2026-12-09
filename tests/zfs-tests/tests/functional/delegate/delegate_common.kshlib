@@ -522,9 +522,15 @@ function verify_userprop
 
 	typeset stamp=${perm}.${user}.$RANDOM
 
+	# Only a value set on $dtst itself shows that the user could set
+	# it: $dtst may inherit "$user:ts" from a parent, even with this
+	# same stamp, and may keep a local value from an earlier check.
+	# Clear the local value, then read back only a local one.
+	log_must zfs inherit "$user:ts" $dtst
 	user_run $user zfs set "$user:ts=$stamp" $dtst
 	sync_pool ${dtst%%/*}
-	if [[ $stamp != $(get_prop "$user:ts" $dtst) ]]; then
+	if [[ $stamp != $(zfs get -Hpo value -s local "$user:ts" $dtst) ]]
+	then
 		return 1
 	fi
 
