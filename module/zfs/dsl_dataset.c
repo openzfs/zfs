@@ -274,10 +274,34 @@ dsl_dataset_block_kill(dsl_dataset_t *ds, const blkptr_t *bp, dmu_tx_t *tx,
 		return (0);
 
 	ASSERT(dmu_tx_is_syncing(tx));
-	ASSERT(BP_GET_BIRTH(bp) <= tx->tx_txg);
+
+	/*
+	 * A block cannot be born after the txg that frees it.  A BP that
+	 * says so is damaged (e.g. a bit flip in memory before its parent
+	 * was written), and its birth would decide wrongly whether a
+	 * snapshot still references the block: freeing it could free a
+	 * snapshot's data.  As for other on-disk damage, panic unless
+	 * zfs_recover is set, and then leak the block instead: account for
+	 * it as freed, but don't free it.
+	 */
+	boolean_t leak = B_FALSE;
+	if (unlikely(BP_GET_BIRTH(bp) > tx->tx_txg)) {
+		zfs_panic_recover("%s: freeing block pointer born in txg "
+		    "%llu, after the current txg %llu: DVA[0]=%llu:%llx:%llx",
+		    spa_name(spa), (u_longlong_t)BP_GET_BIRTH(bp),
+		    (u_longlong_t)tx->tx_txg,
+		    (u_longlong_t)DVA_GET_VDEV(&bp->blk_dva[0]),
+		    (u_longlong_t)DVA_GET_OFFSET(&bp->blk_dva[0]),
+		    (u_longlong_t)DVA_GET_ASIZE(&bp->blk_dva[0]));
+		cmn_err(CE_WARN, "%s: leaking block pointer born in txg %llu "
+		    "instead of freeing it in txg %llu", spa_name(spa),
+		    (u_longlong_t)BP_GET_BIRTH(bp), (u_longlong_t)tx->tx_txg);
+		leak = B_TRUE;
+	}
 
 	if (ds == NULL) {
-		dsl_free(tx->tx_pool, tx->tx_txg, bp);
+		if (!leak)
+			dsl_free(tx->tx_pool, tx->tx_txg, bp);
 		dsl_pool_mos_diduse_space(tx->tx_pool,
 		    -used, -compressed, -uncompressed);
 		return (used);
@@ -309,7 +333,8 @@ dsl_dataset_block_kill(dsl_dataset_t *ds, const blkptr_t *bp, dmu_tx_t *tx,
 		 * are very heavy and can lead to out-of-memory conditions if
 		 * something tries to free millions of blocks on the same txg.
 		 */
-		boolean_t defer = spa_version(spa) >= SPA_VERSION_DEADLISTS &&
+		boolean_t defer = !leak &&
+		    spa_version(spa) >= SPA_VERSION_DEADLISTS &&
 		    (BP_IS_GANG(bp) || BP_GET_DEDUP(bp) ||
 		    brt_maybe_exists(spa, bp));
 
@@ -317,7 +342,7 @@ dsl_dataset_block_kill(dsl_dataset_t *ds, const blkptr_t *bp, dmu_tx_t *tx,
 			dprintf_bp(bp, "putting on free list: %s", "");
 			bpobj_enqueue(&ds->ds_dir->dd_pool->dp_free_bpobj,
 			    bp, B_FALSE, tx);
-		} else {
+		} else if (!leak) {
 			dprintf_bp(bp, "freeing ds=%llu",
 			    (u_longlong_t)ds->ds_object);
 			dsl_free(tx->tx_pool, tx->tx_txg, bp);

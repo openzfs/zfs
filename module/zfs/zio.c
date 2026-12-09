@@ -1431,11 +1431,97 @@ zio_write_override(zio_t *zio, blkptr_t *bp, int copies, int gang_copies,
 	zio->io_bp_override = bp;
 }
 
+/*
+ * Check the parts of a block pointer that freeing it relies on, before any
+ * DDT, BRT, gang or metaslab work is done with it.  Each DVA must name a
+ * concrete or indirect top-level vdev, with an offset and size that are
+ * aligned and within one metaslab, and a dedup BP must use a checksum that
+ * has a DDT.  Otherwise the free would trip a VERIFY in the metaslab code,
+ * dereference a NULL vdev or DDT, or free space past the end of the block.
+ * Such a BP comes from damage that the checksum of its parent does not
+ * catch (e.g. a bit flip in memory before the parent was written), and the
+ * free is retried on every writable import, so it makes the pool unusable.
+ *
+ * As for other on-disk damage, this panics unless zfs_recover is set.  With
+ * zfs_recover set the block is leaked instead: it stays allocated in the
+ * space maps but is no longer referenced, which zdb -b reports as leaked
+ * space.  The DSL accounting was already updated by the caller.
+ *
+ * Fields that the free does not use (type, compression, LSIZE, ...) are not
+ * checked here, so a BP whose DVAs are fine is freed as before.
+ */
+static boolean_t
+zio_free_bp_check(spa_t *spa, uint64_t txg, const blkptr_t *bp)
+{
+	char why[64] = "";
+	int d;
+
+	if (BP_IS_EMBEDDED(bp))
+		return (B_TRUE);
+
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	for (d = 0; d < BP_GET_NDVAS(bp); d++) {
+		const dva_t *dva = &bp->blk_dva[d];
+		uint64_t offset = DVA_GET_OFFSET(dva);
+		uint64_t asize = DVA_GET_ASIZE(dva);
+
+		if (!DVA_IS_VALID(dva) || !zfs_dva_valid(spa, dva, bp)) {
+			(void) snprintf(why, sizeof (why), "invalid DVA");
+			break;
+		}
+		vdev_t *vd = spa->spa_root_vdev->vdev_child[DVA_GET_VDEV(dva)];
+		if (vd->vdev_ops->vdev_op_remap != NULL)
+			continue;
+		if (DVA_GET_GANG(dva))
+			asize = vdev_gang_header_asize(vd);
+		if (!IS_P2ALIGNED(offset | asize, 1ULL << vd->vdev_ashift)) {
+			(void) snprintf(why, sizeof (why), "misaligned DVA");
+			break;
+		}
+		if ((offset >> vd->vdev_ms_shift) >= vd->vdev_ms_count ||
+		    (offset >> vd->vdev_ms_shift) !=
+		    ((offset + asize - 1) >> vd->vdev_ms_shift)) {
+			(void) snprintf(why, sizeof (why),
+			    "DVA outside of one metaslab");
+			break;
+		}
+	}
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+
+	if (why[0] == '\0' && BP_GET_DEDUP(bp) &&
+	    (BP_GET_CHECKSUM(bp) >= ZIO_CHECKSUM_FUNCTIONS ||
+	    spa->spa_ddt[BP_GET_CHECKSUM(bp)] == NULL)) {
+		d = 0;
+		(void) snprintf(why, sizeof (why),
+		    "dedup BP with non-dedup CHECKSUM %llu",
+		    (u_longlong_t)BP_GET_CHECKSUM(bp));
+	}
+
+	if (why[0] == '\0')
+		return (B_TRUE);
+
+	/* Panics unless zfs_recover is set; logs the full BP either way. */
+	(void) zfs_blkptr_verify_log(spa, bp, BLK_VERIFY_HALT,
+	    "freeing blkptr at %px: DVA %d: %s", bp, d, why);
+	cmn_err(CE_WARN, "%s: leaking invalid block pointer in txg %llu "
+	    "instead of freeing it: DVA[%d]=%llu:%llx:%llx: %s",
+	    spa_name(spa), (u_longlong_t)txg, d,
+	    (u_longlong_t)DVA_GET_VDEV(&bp->blk_dva[d]),
+	    (u_longlong_t)DVA_GET_OFFSET(&bp->blk_dva[d]),
+	    (u_longlong_t)DVA_GET_ASIZE(&bp->blk_dva[d]), why);
+	return (B_FALSE);
+}
+
+static zio_t *zio_free_sync_impl(zio_t *pio, spa_t *spa, uint64_t txg,
+    const blkptr_t *bp, zio_flag_t flags);
+
 void
 zio_free(spa_t *spa, uint64_t txg, const blkptr_t *bp)
 {
 
 	(void) zfs_blkptr_verify(spa, bp, BLK_CONFIG_NEEDED, BLK_VERIFY_HALT);
+	if (!zio_free_bp_check(spa, txg, bp))
+		return;
 
 	/*
 	 * The check for EMBEDDED is a performance optimization.  We
@@ -1464,7 +1550,7 @@ zio_free(spa_t *spa, uint64_t txg, const blkptr_t *bp)
 		metaslab_check_free(spa, bp);
 		bplist_append(&spa->spa_free_bplist[txg & TXG_MASK], bp);
 	} else {
-		VERIFY0P(zio_free_sync(NULL, spa, txg, bp, 0));
+		VERIFY0P(zio_free_sync_impl(NULL, spa, txg, bp, 0));
 	}
 }
 
@@ -1475,6 +1561,20 @@ zio_free(spa_t *spa, uint64_t txg, const blkptr_t *bp)
  */
 zio_t *
 zio_free_sync(zio_t *pio, spa_t *spa, uint64_t txg, const blkptr_t *bp,
+    zio_flag_t flags)
+{
+	/*
+	 * Most BPs freed here come straight from disk (bpobjs, deadlists,
+	 * async destroy, gang members) and have not been checked yet.
+	 */
+	if (!zio_free_bp_check(spa, txg, bp))
+		return (NULL);
+
+	return (zio_free_sync_impl(pio, spa, txg, bp, flags));
+}
+
+static zio_t *
+zio_free_sync_impl(zio_t *pio, spa_t *spa, uint64_t txg, const blkptr_t *bp,
     zio_flag_t flags)
 {
 	ASSERT(!BP_IS_HOLE(bp));
@@ -3454,11 +3554,30 @@ zio_gang_issue(zio_t *zio)
 	ASSERT(BP_IS_GANG(bp) && zio->io_gang_leader == zio);
 	ASSERT(zio->io_child_type > ZIO_CHILD_GANG);
 
-	if (zio->io_child_error[ZIO_CHILD_GANG] == 0)
+	if (zio->io_child_error[ZIO_CHILD_GANG] == 0) {
 		zio_gang_tree_issue(zio, zio->io_gang_tree, bp, zio->io_abd,
 		    0);
-	else
+	} else {
 		zio_gang_tree_free(&zio->io_gang_tree);
+		/*
+		 * A gang header that can't be read when its block is freed
+		 * (e.g. a damaged BP has the gang bit set on a plain block)
+		 * fails the free, which suspends the pool, and the free is
+		 * retried on every writable import.  With zfs_recover set,
+		 * leak the header and its members instead.
+		 */
+		if (zio->io_type == ZIO_TYPE_FREE && zfs_recover) {
+			cmn_err(CE_WARN, "%s: leaking gang block in txg %llu "
+			    "instead of freeing it: gang header can't be read "
+			    "(error %d): DVA[0]=%llu:%llx:%llx",
+			    spa_name(zio->io_spa), (u_longlong_t)zio->io_txg,
+			    zio->io_child_error[ZIO_CHILD_GANG],
+			    (u_longlong_t)DVA_GET_VDEV(&bp->blk_dva[0]),
+			    (u_longlong_t)DVA_GET_OFFSET(&bp->blk_dva[0]),
+			    (u_longlong_t)DVA_GET_ASIZE(&bp->blk_dva[0]));
+			zio->io_child_error[ZIO_CHILD_GANG] = 0;
+		}
+	}
 
 	zio->io_pipeline = ZIO_INTERLOCK_PIPELINE;
 
@@ -3819,11 +3938,14 @@ zio_brt_free(zio_t *zio)
 
 	bp = zio->io_bp;
 
-	if (BP_GET_LEVEL(bp) > 0 ||
-	    BP_IS_METADATA(bp) ||
-	    !brt_maybe_exists(zio->io_spa, bp)) {
+	/*
+	 * Only L0 data blocks are cloned, but don't rely on the BP's level
+	 * and type to say so: if damage made a cloned block look like
+	 * metadata, skipping the BRT here would free it while its clones
+	 * still reference it.  A block without a BRT entry is freed as usual.
+	 */
+	if (!brt_maybe_exists(zio->io_spa, bp))
 		return (zio);
-	}
 
 	if (!brt_entry_decref(zio->io_spa, bp)) {
 		/*
