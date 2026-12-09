@@ -78,7 +78,7 @@ for disk in $DISKLIST; do
 			(( j = j + 1 ))
 		done
 		is_pool_resilvered $TESTPOOL || \
-		    log_file "Pool didn't resilver after online"
+		    log_fail "Pool didn't resilver after online"
 
 		(( i = i + 1 ))
 	done

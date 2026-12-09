@@ -55,6 +55,4 @@ while [[ $i -lt ${#args[*]} ]]; do
 	(( i = i + 1 ))
 done
 
-cleanup 
-
 log_pass "'zpool status' with correct options succeeded"

@@ -53,9 +53,9 @@ log_onexit cleanup
 
 log_assert "'zfs rename -pp' should work as expected."
 
-log_must_not datasetexists "$TESTPOOL/notexist"
-log_must_not datasetexists "$TESTPOOL/notexist/new"
-log_must_not datasetexists "$TESTPOOL/notexist/new2"
+log_mustnot datasetexists "$TESTPOOL/notexist"
+log_mustnot datasetexists "$TESTPOOL/notexist/new"
+log_mustnot datasetexists "$TESTPOOL/notexist/new2"
 
 log_must verify_opt_p_ops "rename" "fs" "$TESTPOOL/$TESTFS" \
 	"$TESTPOOL/notexist/new/$TESTFS1" "-pp"
