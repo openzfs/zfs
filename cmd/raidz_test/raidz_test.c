@@ -630,6 +630,76 @@ run_rec_check(raidz_test_opts_t *opts)
 }
 
 static int
+run_raidz2_rec_check(void)
+{
+	enum { data_cols = 4, last_data = PARITY_PQ + data_cols - 1 };
+	static const int targets[][2] = {
+		{ CODE_P, PARITY_PQ },
+		{ CODE_Q, last_data },
+		{ PARITY_PQ, last_data },
+	};
+	raidz_test_opts_t opts = rto_opts_defaults;
+	int err = 0;
+
+	/* Four data columns, with and without a short final column. */
+	opts.rto_dcols = data_cols;
+	for (size_t sectors = 7; sectors <= 8; sectors++) {
+		opts.rto_dsize = sectors << opts.rto_ashift;
+		int ret = init_raidz_golden_map(&opts, PARITY_PQ);
+		if (ret != 0) {
+			fini_raidz_map(&opts.zio_golden, &opts.rm_golden);
+			return (ret);
+		}
+		const raidz_row_t *golden = opts.rm_golden->rm_row[0];
+
+		for (const char *const *impl = raidz_impl_names; *impl != NULL;
+		    impl++) {
+			if (vdev_raidz_impl_set(*impl) != 0)
+				continue;
+
+			int before = err;
+			for (size_t i = 0; i < ARRAY_SIZE(targets); i++) {
+				zio_t *zio;
+				raidz_map_t *rm = init_raidz_map(&opts, &zio,
+				    PARITY_PQ);
+				raidz_row_t *rr = rm->rm_row[0];
+				VERIFY0(strcmp(rm->rm_ops->name, *impl));
+
+				/* Start with reference parity. */
+				for (unsigned int c = 0; c < PARITY_PQ; c++) {
+					abd_copy(CODE_COL(rr, c),
+					    CODE_COL(golden, c),
+					    CODE_COL_SIZE(golden, c));
+				}
+				corrupt_colums(rm, targets[i],
+				    ARRAY_SIZE(targets[i]));
+				if (!rto_opts.rto_sanity) {
+					vdev_raidz_reconstruct(rm, targets[i],
+					    ARRAY_SIZE(targets[i]));
+				}
+
+				if (cmp_data(&opts, rm) != 0) {
+					ERR("RAIDZ2 %s/%zu: "
+					    "columns %d and %d failed\n",
+					    *impl, sectors, targets[i][0],
+					    targets[i][1]);
+					err++;
+				}
+				fini_raidz_map(&zio, &rm);
+			}
+			if (err == before) {
+				LOG(D_INFO,
+				    "RAIDZ2 %s, %zu data sectors: [PASS]\n",
+				    *impl, sectors);
+			}
+		}
+		fini_raidz_map(&opts.zio_golden, &opts.rm_golden);
+	}
+
+	return (err);
+}
+
+static int
 run_test(raidz_test_opts_t *opts)
 {
 	int err = 0;
@@ -832,10 +902,12 @@ main(int argc, char **argv)
 
 	if (rto_opts.rto_benchmark) {
 		run_raidz_benchmark();
-	} else if (rto_opts.rto_sweep) {
-		err = run_sweep();
 	} else {
-		err = run_test(NULL);
+		err = run_raidz2_rec_check();
+		if (rto_opts.rto_sweep)
+			err |= run_sweep();
+		else
+			err |= run_test(NULL);
 	}
 
 	mprotect(rand_data, SPA_MAXBLOCKSIZE, PROT_READ | PROT_WRITE);
