@@ -207,54 +207,52 @@ find_runfile() {
 # called by the CI.  It will periodically need to be updated as new
 # tests are added, but everything will still work even if a test is not in
 # the database.
-declare -A testdb=(["redundancy"]=1608 ["mmp"]=1423 ["events"]=926
-["rsend"]=754 ["raidz"]=683 ["zpool_import"]=606 ["bclone"]=541 ["slog"]=515
-["replacement"]=504 ["l2arc"]=498 ["fault"]=484 ["pool_checkpoint"]=429
-["zpool_scrub"]=422 ["trim"]=402 ["zpool_create"]=380 ["zdb"]=353
-["no_space"]=290 ["compression"]=289 ["removal"]=279 ["direct"]=278
-["zpool_upgrade"]=244 ["mmap"]=244 ["procfs"]=208 ["zfs_get"]=206 ["dedup"]=200
-["zvol_misc"]=192 ["btree"]=180 ["zpool_expand"]=168 ["zpool_add"]=161
-["mv_files"]=160 ["zfs_clone"]=152 ["zfs_destroy"]=151 ["delegate"]=146
-["zpool_reopen"]=145 ["block_cloning"]=141 ["alloc_class"]=141
-["zpool_wait"]=137 ["cache"]=124 ["redacted_send"]=118 ["scan"]=116
-["zfs_rename"]=114 ["zfs_receive"]=104 ["zpool_prefetch"]=95
-["zpool_resilver"]=78 ["zpool_replace"]=78 ["zpool_initialize"]=75
-["zfs_rollback"]=73 ["zfs_unmount"]=71 ["zfs_set"]=70 ["zpool_trim"]=69
-["gang_blocks"]=69 ["cp_files"]=65 ["checksum"]=63 ["zfs_list"]=58 ["io"]=58
-["inheritance"]=57 ["deadman"]=57 ["pyzfs"]=55 ["zvol_stress"]=53
-["zpool_status"]=53 ["atime"]=52 ["zpool_export"]=51 ["ctime"]=48
-["zfs_snapshot"]=45 ["zfs_share"]=43 ["large_dnode"]=43 ["vdev_zaps"]=42
-["nopwrite"]=42 ["history"]=42 ["zpool_split"]=39 ["refreserv"]=39
-["largest_pool"]=38 ["write_dirs"]=36 ["zpool_events"]=35 ["quota"]=35
-["snapdir"]=33 ["zfs_set"]=32 ["zfs"]=30 ["zpool_iostat"]=28 ["zfs_copies"]=28
-["zfs_upgrade"]=27 ["mount"]=26 ["zfs_send"]=25 ["misc"]=24 ["zpool_status"]=23
-["zpool_get"]=22 ["upgrade"]=22 ["pool_names"]=22 ["zvol_swap"]=21 ["zhack"]=20
-["inuse"]=20 ["zfs_mount"]=19 ["zap_shrink"]=19 ["synctask_core"]=19
-["zfs_create"]=18 ["online_offline"]=18 ["userquota"]=17 ["link_count"]=17
-["zfs_rewrite"]=16 ["zstream"]=15 ["failmode"]=15 ["fadvise"]=15
-["async_destroy"]=15 ["zpool_sync"]=14 ["zfs_diff"]=14 ["reservation"]=14
-["luks"]=13 ["snapshot"]=12 ["pam"]=11 ["zpool_iostat"]=10
-["zpool_condense"]=10 ["rename_dirs"]=10 ["zpool_clear"]=9 ["truncate"]=8
-["snapused"]=8 ["log_spacemap"]=8 ["bootfs"]=8 ["syncfs"]=7 ["refquota"]=7
-["limits"]=7 ["casenorm"]=7 ["zpool_set"]=6 ["user_namespace"]=6 ["zinject"]=5
-["zfs_inherit"]=5 ["grow"]=5 ["clean_mirror"]=5 ["zpool_online"]=4
-["projectquota"]=4 ["cachefile"]=4 ["zpool_attach"]=3 ["zfs_property"]=3
-["xattr"]=3 ["idmap_mount"]=3 ["fallocate"]=3 ["zpool_offline"]=2 ["zpool"]=2
-["zfs_wait"]=2 ["zfs_unshare"]=2 ["zfs_ids_to_path"]=2 ["suid"]=2 ["sparse"]=2
-["scrub_mirror"]=2 ["off"]=2 ["zvol_cli"]=1 ["zpool_remove"]=1
-["zpool_history"]=1 ["zpool_destroy"]=1 ["zoned_uid"]=1 ["zfs_unload-key"]=1
-["zfs_promote"]=1 ["zfs_load-key"]=1 ["zfs_list"]=1 ["zfs_bookmark"]=1
-["stat"]=1 ["poolversion"]=1 ["migration"]=1 ["cache"]=1 ["zvol_ENOSPC"]=0
-["zpool_wait"]=0 ["zpool_set"]=0 ["zpool_reguid"]=0 ["zpool_list"]=0
-["zpool_labelclear"]=0 ["zpool_influxdb"]=0 ["zpool_detach"]=0 ["zpool"]=0
-["zpool"]=0 ["zfs_sysfs"]=0 ["zfs_reservation"]=0 ["zfs_program"]=0
-["zfs_change-key"]=0 ["zfs"]=0 ["zfs"]=0 ["vdev_disk"]=0 ["unlink"]=0
-["uncached"]=0 ["tmpfile"]=0 ["simd"]=0 ["send_xdr_encoding"]=0 ["rootpool"]=0
-["renameat2"]=0 ["posix-sa"]=0 ["posix"]=0 ["posix"]=0 ["nestedfs"]=0
-["lua_core"]=0 ["longname"]=0 ["libzfs"]=0 ["lease"]=0 ["large_files"]=0
-["json"]=0 ["hkdf"]=0 ["getfsuuid"]=0 ["exec"]=0 ["dos_attributes"]=0
-["devices"]=0 ["device_access"]=0 ["crypto"]=0 ["crtime"]=0 ["chattr"]=0
-["arc"]=0 ["append"]=0)
+declare -A testdb=(["mmp"]=1226 ["fault"]=908 ["events"]=774 ["raidz"]=712
+["l2arc"]=471 ["slog"]=450 ["zpool_scrub"]=436 ["zpool_import"]=429
+["bclone"]=413 ["redundancy"]=355 ["replacement"]=320 ["rsend"]=305
+["trim"]=290 ["compression"]=270 ["direct"]=259 ["zpool_wait"]=254
+["zpool_create"]=251 ["pool_checkpoint"]=246 ["procfs"]=211 ["removal"]=210
+["mmap"]=184 ["btree"]=180 ["zvol_misc"]=173 ["zpool_upgrade"]=155
+["zpool_expand"]=149 ["zpool_export"]=149 ["zpool_reopen"]=128
+["zpool_initialize"]=126 ["anyraid"]=120 ["mv_files"]=118 ["zpool_add"]=113
+["cache"]=109 ["zfs_get"]=109 ["alloc_class"]=84 ["no_space"]=83
+["block_cloning"]=82 ["zfs_clone"]=75 ["zpool_replace"]=75 ["dedup"]=71
+["io"]=70 ["zfs_set"]=68 ["redacted_send"]=67 ["zpool_status"]=66
+["delegate"]=62 ["checksum"]=59 ["zfs_rename"]=56 ["deadman"]=55
+["zpool_trim"]=55 ["atime"]=52 ["ctime"]=48 ["zfs_rollback"]=47
+["zfs_destroy"]=44 ["pyzfs"]=42 ["cp_files"]=41 ["zdb"]=41 ["zvol_stress"]=38
+["zfs_list"]=37 ["inheritance"]=36 ["zfs_receive"]=36 ["zfs_unmount"]=36
+["quota"]=35 ["snapdir"]=33 ["zpool_events"]=33 ["zpool_iostat"]=33
+["zstream"]=32 ["failmode"]=30 ["zfs"]=30 ["zfs_share"]=30 ["nopwrite"]=29
+["zpool_prefetch"]=27 ["largest_pool"]=25 ["mount"]=25 ["zpool_resilver"]=25
+["misc"]=24 ["gang_blocks"]=23 ["pool_names"]=22 ["zpool_split"]=22
+["history"]=21 ["projectquota"]=20 ["write_dirs"]=20 ["zfs_send"]=19
+["zhack"]=19 ["zfs_upgrade"]=18 ["zfs_copies"]=17 ["zfs_snapshot"]=17
+["fadvise"]=15 ["pam"]=15 ["refreserv"]=15 ["synctask_core"]=15
+["async_destroy"]=13 ["upgrade"]=13 ["luks"]=12 ["reservation"]=12
+["zfs_diff"]=12 ["zfs_rewrite"]=12 ["link_count"]=11 ["online_offline"]=11
+["inuse"]=10 ["large_dnode"]=10 ["rename_dirs"]=10 ["userquota"]=10
+["zap_shrink"]=10 ["zpool_condense"]=10 ["zfs_create"]=9 ["zpool_get"]=9
+["zfs_mount"]=8 ["fallocate"]=7 ["log_spacemap"]=7 ["syncfs"]=7 ["refquota"]=6
+["snapshot"]=6 ["truncate"]=6 ["user_namespace"]=6 ["zpool_clear"]=6
+["bootfs"]=5 ["casenorm"]=5 ["limits"]=5 ["snapused"]=5 ["zpool_set"]=5
+["zvol_swap"]=5 ["clean_mirror"]=4 ["grow"]=4 ["zfs_inherit"]=4 ["zinject"]=4
+["idmap_mount"]=3 ["scrub_mirror"]=3 ["vdev_zaps"]=3 ["zfs_load-key"]=3
+["zfs_property"]=3 ["zfs_wait"]=3 ["zpool_offline"]=3 ["crtime"]=2
+["zfs_change-key"]=2 ["zpool_online"]=2 ["acl"]=1 ["arc"]=1 ["cachefile"]=1
+["device_access"]=1 ["migration"]=1 ["sparse"]=1 ["test_runner"]=1 ["xattr"]=1
+["zfs_bookmark"]=1 ["zpool"]=1 ["zpool_attach"]=1 ["zpool_destroy"]=1
+["zpool_labelclear"]=1 ["zpool_remove"]=1 ["zpool_sync"]=1 ["append"]=0
+["chattr"]=0 ["crypto"]=0 ["devices"]=0 ["dos_attributes"]=0 ["exec"]=0
+["getfsuuid"]=0 ["hkdf"]=0 ["json"]=0 ["large_files"]=0 ["lease"]=0
+["libzfs"]=0 ["longname"]=0 ["lua_core"]=0 ["nestedfs"]=0 ["poolversion"]=0
+["posix"]=0 ["posix-sa"]=0 ["renameat2"]=0 ["rootpool"]=0
+["send_xdr_encoding"]=0 ["simd"]=0 ["stat"]=0 ["suid"]=0 ["tmpfile"]=0
+["uncached"]=0 ["unlink"]=0 ["vdev_disk"]=0 ["zfs_ids_to_path"]=0
+["zfs_jail"]=0 ["zfs_program"]=0 ["zfs_promote"]=0 ["zfs_reservation"]=0
+["zfs_sysfs"]=0 ["zfs_unload-key"]=0 ["zfs_unshare"]=0 ["zoned_uid"]=0
+["zpool_detach"]=0 ["zpool_history"]=0 ["zpool_influxdb"]=0 ["zpool_list"]=0
+["zpool_reguid"]=0 ["zvol_ENOSPC"]=0 ["zvol_cli"]=0)
 
 # Given a TAGS with a format like "1/3" or "2/3" then divide up the test list
 # into portions and print that portion.  So "1/3" for "the first third of the
