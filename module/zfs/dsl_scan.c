@@ -3864,21 +3864,18 @@ dsl_scan_active(dsl_scan_t *scn)
 		return (B_FALSE);
 	if (spa_shutting_down(spa))
 		return (B_FALSE);
-	if ((dsl_scan_is_running(scn) && !dsl_scan_is_paused_scrub(scn)) ||
-	    (scn->scn_async_destroying && !scn->scn_async_stalled))
+	if (dsl_scan_is_running(scn) && !dsl_scan_is_paused_scrub(scn))
+		return (B_TRUE);
+	if (spa_suspend_async_destroy(spa))
+		return (B_FALSE);
+	if (scn->scn_async_destroying && !scn->scn_async_stalled)
 		return (B_TRUE);
 
 	if (spa_version(scn->scn_dp->dp_spa) >= SPA_VERSION_DEADLISTS) {
 		(void) bpobj_space(&scn->scn_dp->dp_free_bpobj,
 		    &used, &comp, &uncomp);
 	}
-	/*
-	 * Ignore livelists while async destroy is suspended.  The deleter
-	 * sleeps until a later sync wakes it, so this must not keep the
-	 * sync thread running.
-	 */
-	clones_left = spa_livelist_delete_check(spa) &&
-	    !spa_suspend_async_destroy(spa);
+	clones_left = spa_livelist_delete_check(spa);
 	return ((used != 0) || (clones_left));
 }
 
