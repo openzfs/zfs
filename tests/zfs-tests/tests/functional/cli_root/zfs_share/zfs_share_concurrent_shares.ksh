@@ -80,6 +80,45 @@ function sub_fail
 }
 
 #
+# libzfs updates the exports file before 'zfs share', 'zfs unshare' or
+# 'zfs set sharenfs' returns, so is_exported must agree with it at once.
+# The NFS server applies the file on its own time: on FreeBSD, libzfs
+# only sends SIGHUP to mountd(8), and mountd answers 'showmount -E' from
+# its old list until it reloads, which it delays while another reload
+# (from any of the concurrent shares) ran less than 250 ms ago.  So wait
+# up to 10 seconds for is_shared to agree.
+#
+function check_shared # filesystem mountpoint yes|no step
+{
+	typeset filesystem=$1 mntp=$2 want=$3 step=$4
+
+	if [[ $want == yes ]]; then
+		is_exported $mntp || sub_fail "File system $filesystem" \
+		    "is not in the exports file ($step)."
+	else
+		is_exported $mntp && sub_fail "File system $filesystem" \
+		    "is still in the exports file ($step)."
+	fi
+
+	for retry in $(seq 1 10); do
+		if [[ $want == yes ]]; then
+			is_shared $mntp && return 0
+		else
+			not_shared $mntp && return 0
+		fi
+
+		log_note "Wait $retry / 10 for shared=$want $mntp ($step)"
+		sleep 1
+	done
+
+	if [[ $want == yes ]]; then
+		sub_fail "File system $filesystem is not shared ($step)."
+	else
+		sub_fail "File system $filesystem is still shared ($step)."
+	fi
+}
+
+#
 # Main test routine.
 #
 # Given a file system this routine will attempt
@@ -95,52 +134,18 @@ function test_share # filesystem
 
 	zfs set sharenfs=on $filesystem || \
 	    sub_fail "zfs set sharenfs=on $filesystem failed."
-
-	#
-	# Verify 'zfs share' results in a shared mount.  We check this
-	# multiple times because of Fedora 37+ it's been observed in
-	# the CI that the share may not be immediately reported.
-	#
-	for retry in $(seq 1 10); do
-		is_shared $mntp && break
-
-		log_note "Wait $retry / 10 for is_shared $mntp (set sharenfs)"
-
-		if [[ $retry -eq 10 ]]; then
-			sub_fail "File system $filesystem is not shared (set sharenfs)."
-		fi
-
-		sleep 1
-	done
+	check_shared $filesystem $mntp yes "set sharenfs"
 
 	#
 	# Verify 'zfs unshare' works as well.
 	#
 	zfs unshare $filesystem || \
 	    sub_fail "zfs unshare $filesystem failed."
-	is_shared $mntp && \
-	    sub_fail "File system $filesystem is still shared."
-
+	check_shared $filesystem $mntp no "zfs unshare"
 
 	zfs share $filesystem || \
 	    sub_fail "zfs share $filesystem failed."
-
-	#
-	# Verify 'zfs share' results in a shared mount.  We check this
-	# multiple times because of Fedora 37+ it's been observed in
-	# the CI that the share may not be immediately reported.
-	#
-	for retry in $(seq 1 10); do
-		is_shared $mntp && break
-
-		log_note "Wait $retry / 10 for is_shared $mntp (zfs share)"
-
-		if [[ $retry -eq 10 ]]; then
-			sub_fail "File system $filesystem is not shared (zfs share)."
-		fi
-
-		sleep 1
-	done
+	check_shared $filesystem $mntp yes "zfs share"
 
 	#log_note "Sharing a shared file system fails."
 	zfs share $filesystem && \
@@ -214,8 +219,23 @@ for fs in {0..50}
 do
 	for pfs in $TESTFS1 $TESTFS2 $TESTFS3
 	do
-		log_must is_shared $TESTPOOL/$pfs/$fs
 		log_must is_exported $TESTPOOL/$pfs/$fs
+	done
+done
+
+# As in check_shared(): the NFS server may lag the exports file.
+typeset -i deadline=$((SECONDS + 10))
+for fs in {0..50}
+do
+	for pfs in $TESTFS1 $TESTFS2 $TESTFS3
+	do
+		typeset ds=$TESTPOOL/$pfs/$fs
+		until is_shared $ds; do
+			((SECONDS > deadline)) && \
+			    log_fail "$ds is not shared after zfs share -a"
+			log_note "Wait for is_shared $ds (zfs share -a)"
+			sleep 1
+		done
 	done
 done
 
