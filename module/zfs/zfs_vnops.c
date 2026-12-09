@@ -42,6 +42,7 @@
 #include <sys/dmu_objset.h>
 #include <sys/dsl_crypt.h>
 #include <sys/dsl_dataset.h>
+#include <sys/dsl_dir.h>
 #include <sys/spa.h>
 #include <sys/zio_checksum.h>
 #include <sys/txg.h>
@@ -49,6 +50,7 @@
 #include <sys/brt.h>
 #include <sys/dbuf.h>
 #include <sys/policy.h>
+#include <sys/sha2.h>
 #include <sys/zfeature.h>
 #include <sys/zfs_vnops.h>
 #include <sys/zfs_quota.h>
@@ -193,6 +195,101 @@ zfs_holey(znode_t *zp, ulong_t cmd, loff_t *off)
 	return (error);
 }
 #endif /* SEEK_HOLE && SEEK_DATA */
+
+/*
+ * A generation of a regular file's content: a SHA-256 of a format tag, the
+ * pool's GUID, the object number of the file's dsl_dir, the file's object
+ * number, its size, and the births of its top-level block pointers as last
+ * synced (dmu_object_top_births() explains why they move).  Once a change to
+ * the file's data is synced, the birth of a top-level pointer over it has
+ * moved; extending the file moves its size.  Metadata changes move neither.
+ * The value is meant to be compared for one file over time.  The pool,
+ * dsl_dir and object numbers keep apart the values of most other files, which
+ * can have the same births, but a file or dataset created after another was
+ * destroyed can reuse its numbers.  A snapshot shares the dsl_dir of its file
+ * system, so a snapshot's file has the value the file had then.  Promotion
+ * moves snapshots to another dsl_dir, but not owned ones, so the dsl_dir of a
+ * mounted dataset does not change.  The inputs name no address, checksum or
+ * data.  See zfsconcepts(7) for the guarantees and their limits.
+ *
+ * Returns EAGAIN, without waiting, syncing or writing anything back, while
+ * the generation could miss a change.
+ */
+#define	ZFS_CONTENT_GENERATION_FORMAT	0x32304E474353465AULL	/* ZFSCGN02 */
+
+static void
+zfs_content_generation_hash(znode_t *zp, uint64_t size,
+    const dmu_top_births_t *dtb, uint8_t *value)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	uint64_t w[5 + DMU_TOP_BIRTHS_MAX];
+	zio_cksum_t zc;
+	SHA2_CTX ctx;
+	int n = 0;
+
+	_Static_assert(ZFS_CONTENT_GENERATION_LEN == sizeof (zc),
+	    "content generation length mismatch");
+
+	w[n++] = LE_64(ZFS_CONTENT_GENERATION_FORMAT);
+	w[n++] = LE_64(spa_guid(dmu_objset_spa(zfsvfs->z_os)));
+	w[n++] = LE_64(dmu_objset_ds(zfsvfs->z_os)->ds_dir->dd_object);
+	w[n++] = LE_64(zp->z_id);
+	w[n++] = LE_64(size);
+	/* Words have a fixed size, so the length gives the number of births. */
+	for (int i = 0; i < dtb->dtb_count; i++)
+		w[n++] = LE_64(dtb->dtb_birth[i]);
+
+	SHA2Init(SHA256, &ctx);
+	SHA2Update(&ctx, w, n * sizeof (uint64_t));
+	/* SHA2Final() stores the digest as a byte string on every host. */
+	SHA2Final(&zc, &ctx);
+	memcpy(value, &zc, sizeof (zc));
+}
+
+int
+zfs_content_generation(znode_t *zp, uint8_t *value)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	zfs_locked_range_t *lr;
+	dmu_top_births_t dtb;
+	uint64_t size;
+	int error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	/*
+	 * Callers check the type, but a receive can change the type of a
+	 * cached znode's object.
+	 */
+	if (!S_ISREG(zp->z_mode)) {
+		error = SET_ERROR(EINVAL);
+		goto out;
+	}
+	lr = zfs_rangelock_tryenter(&zp->z_rangelock, 0, UINT64_MAX, RL_READER);
+	if (lr == NULL) {
+		error = SET_ERROR(EAGAIN);
+		goto out;
+	}
+	size = zp->z_size;
+	error = dmu_object_top_births(zfsvfs->z_os, zp->z_id, &dtb);
+	/*
+	 * A store through a mapping changes a cached page without the range
+	 * lock and reaches the data tree only through writeback, which takes
+	 * that lock.  The page is tagged dirty before the store and stays
+	 * dirty or under writeback until writeback has copied it, so if no
+	 * page is tagged after the births are copied, they cover the content.
+	 * A clean page holds what the data tree holds, as zfs_read() assumes.
+	 */
+	if (error == 0 && zn_has_dirty_cached_data(zp))
+		error = SET_ERROR(EAGAIN);
+	zfs_rangelock_exit(lr);
+
+	if (error == 0)
+		zfs_content_generation_hash(zp, size, &dtb, value);
+out:
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
 
 int
 zfs_access(znode_t *zp, int mode, int flag, cred_t *cr)

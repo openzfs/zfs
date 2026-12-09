@@ -1147,6 +1147,19 @@ int dmu_offset_next(objset_t *os, uint64_t object, boolean_t hole,
 int dmu_offset_next_nowait(objset_t *os, uint64_t object,
     boolean_t hole, uint64_t *off);
 
+/*
+ * The birth txgs of an object's top-level block pointers as last synced, as
+ * BP_GET_BIRTH() gives them.
+ */
+#define	DMU_TOP_BIRTHS_MAX	3
+typedef struct dmu_top_births {
+	uint64_t	dtb_birth[DMU_TOP_BIRTHS_MAX];
+	uint8_t		dtb_count;
+} dmu_top_births_t;
+
+int dmu_object_top_births(objset_t *os, uint64_t object,
+    dmu_top_births_t *dtb);
+
 int dmu_read_l0_bps(objset_t *os, uint64_t object, uint64_t offset,
     uint64_t length, struct blkptr *bps, size_t *nbpsp);
 int dmu_brt_clone(objset_t *os, uint64_t object, uint64_t offset,

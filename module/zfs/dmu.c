@@ -2853,6 +2853,105 @@ dmu_offset_next_nowait(objset_t *os, uint64_t object, boolean_t hole,
 	return (dmu_offset_next_impl(os, object, hole, off, B_FALSE));
 }
 
+/*
+ * Copy the births of an object's top-level block pointers as last synced, or
+ * return EAGAIN.  The caller must keep the writers of the object's data
+ * away, as the ZPL does with a range lock over the whole file.  Dirtiers that
+ * take no range lock, such as the accounting upgrade, change nothing that is
+ * copied here.
+ *
+ * Writing, cloning or freeing part of a block rewrites the indirect blocks
+ * above it in the same txg, up to the top-level pointer, whose logical birth
+ * becomes that txg.  Freeing all of a top-level pointer's range turns the
+ * pointer into a hole, born in that txg with hole_birth and at 0 without it,
+ * and cloning a hole that was never written over it leaves a hole born at 0.
+ * Either way the birth of a pointer that held data moves, while a hole born
+ * at 0 holds none.  An object can have several top-level pointers, and only
+ * the ones over a change move, so callers must compare every birth, not
+ * their maximum.
+ *
+ * The birth copied is BP_GET_BIRTH(): the logical birth, except for a level 0
+ * block marked as physically rewritten, whose rewrite txg is used instead.
+ * A physical rewrite keeps the logical birth on the claim that the data is
+ * unchanged, which the caller does not rely on.  A later remap moves that
+ * txg into the logical birth and so changes nothing copied here.
+ *
+ * dnode_is_dirty() reports a dnode from the first change to its data in a
+ * txg until that txg's blocks are written and their pointers stored, so a
+ * clean dnode's top-level pointers are final.  Its dnode block may still be
+ * written for another dnode.  Once a device removal has started on the pool,
+ * dbuf_remap() can then rewrite the pointers in that block, but only while
+ * db_data_pending is set under db_mtx, so refuse that state, and only then:
+ * otherwise a busy neighbour in the same block would hide the births for
+ * most of every txg sync.
+ *
+ * A dnode is clean before its txg's uberblock is written, and until then a
+ * crash loses the txg.  Values describe only data that is on disk, so
+ * refuse a top-level pointer born, logically or physically, above the last
+ * synced txg: a clone or a dedup hit keeps an older physical birth, and a
+ * physical rewrite keeps the older logical one.  The top-level births bound
+ * the whole tree, since writing a block rewrites the indirect blocks above it
+ * in the same txg.  The size and the other dnode fields name no block and are
+ * not bounded.
+ *
+ * A frozen pool writes no uberblock past its freeze txg.  Read the synced
+ * txg first, so that a pool frozen between the two reads cannot lift the
+ * bound past its freeze txg.  A bound read early can only fail the check.
+ */
+int
+dmu_object_top_births(objset_t *os, uint64_t object, dmu_top_births_t *dtb)
+{
+	spa_t *spa = os->os_spa;
+	dnode_t *dn;
+	int err;
+
+	_Static_assert(DMU_TOP_BIRTHS_MAX == DN_MAX_NBLKPTR,
+	    "dmu_top_births_t birth count mismatch");
+	ASSERT(!DMU_OBJECT_IS_SPECIAL(object));
+
+	err = dnode_hold(os, object, FTAG, &dn);
+	if (err != 0)
+		return (err);
+
+	dmu_buf_impl_t *db = dn->dn_dbuf;
+	if (dnode_is_dirty(dn)) {
+		err = SET_ERROR(EAGAIN);
+	} else {
+		uint64_t synced = spa_last_synced_txg(spa);
+		/* Pairs with spa_freeze()'s SCL handoff to spa_sync(). */
+		membar_consumer();
+		uint64_t frozen = spa_freeze_txg(spa);
+		uint64_t ondisk = MIN(synced, frozen);
+
+		mutex_enter(&db->db_mtx);
+		dnode_phys_t *dnp = dn->dn_phys;
+		/*
+		 * A remap runs only while db_data_pending is set, which cannot
+		 * start while db_mtx is held, and only with an indirect vdev,
+		 * which exists only while the feature is active.
+		 */
+		if (db->db_data_pending != NULL &&
+		    spa_feature_is_active(spa, SPA_FEATURE_DEVICE_REMOVAL)) {
+			err = SET_ERROR(EAGAIN);
+		} else if (dnp->dn_nblkptr > DMU_TOP_BIRTHS_MAX) {
+			err = SET_ERROR(EIO);
+		} else {
+			dtb->dtb_count = dnp->dn_nblkptr;
+			for (int i = 0; i < dnp->dn_nblkptr; i++) {
+				const blkptr_t *bp = &dnp->dn_blkptr[i];
+				dtb->dtb_birth[i] = BP_GET_BIRTH(bp);
+				if (MAX(BP_GET_LOGICAL_BIRTH(bp),
+				    BP_GET_PHYSICAL_BIRTH(bp)) > ondisk)
+					err = SET_ERROR(EAGAIN);
+			}
+		}
+		mutex_exit(&db->db_mtx);
+	}
+
+	dnode_rele(dn, FTAG);
+	return (err);
+}
+
 int
 dmu_read_l0_bps(objset_t *os, uint64_t object, uint64_t offset, uint64_t length,
     blkptr_t *bps, size_t *nbpsp)

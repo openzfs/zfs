@@ -274,6 +274,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/cli_user/zfs_list/zfs_list.kshlib \
 	functional/compression/compress.cfg \
 	functional/compression/testpool_zstd.tar.gz \
+	functional/content_generation/content_generation.kshlib \
 	functional/deadman/deadman.cfg \
 	functional/delegate/delegate.cfg \
 	functional/delegate/delegate_common.kshlib \
@@ -1657,6 +1658,22 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/compression/l2arc_encrypted.ksh \
 	functional/compression/l2arc_encrypted_no_compressed_arc.ksh \
 	functional/compression/setup.ksh \
+	functional/content_generation/cleanup.ksh \
+	functional/content_generation/content_generation_api.ksh \
+	functional/content_generation/content_generation_content.ksh \
+	functional/content_generation/content_generation_durable.ksh \
+	functional/content_generation/content_generation_format.ksh \
+	functional/content_generation/content_generation_holes.ksh \
+	functional/content_generation/content_generation_identity.ksh \
+	functional/content_generation/content_generation_layout.ksh \
+	functional/content_generation/content_generation_mmap.ksh \
+	functional/content_generation/content_generation_neighbour.ksh \
+	functional/content_generation/content_generation_recv.ksh \
+	functional/content_generation/content_generation_rewrite.ksh \
+	functional/content_generation/content_generation_stable.ksh \
+	functional/content_generation/content_generation_stress.ksh \
+	functional/content_generation/content_generation_writer.ksh \
+	functional/content_generation/setup.ksh \
 	functional/cp_files/cleanup.ksh \
 	functional/cp_files/cp_files_001_pos.ksh \
 	functional/cp_files/cp_files_002_pos.ksh \
