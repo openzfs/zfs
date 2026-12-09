@@ -231,7 +231,6 @@ maybe = {
 
 if sys.platform.startswith('freebsd'):
     maybe.update({
-        'delegate/zfs_allow_003_pos': ['FAIL', known_reason],
         'pool_checkpoint/checkpoint_big_rewind': ['FAIL', 12622],
         'pool_checkpoint/checkpoint_indirect': ['FAIL', 12623],
         'resilver/resilver_restart_001': ['FAIL', known_reason],
