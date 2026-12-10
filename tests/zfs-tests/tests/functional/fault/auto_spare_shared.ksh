@@ -26,11 +26,21 @@
 # STRATEGY:
 # 1. Create two pools
 # 2. Add the same spare device to different pools
-# 3. Inject IO errors with a zinject error handler
-# 4. Start a scrub
-# 5. Verify the ZED kicks in a hot spare and check pool/device status
-# 6. Clear the fault
+# 3. Inject IO errors into the first pool and start a scrub
+# 4. Verify the ZED kicks in the hot spare and check pool/device status
+# 5. Fault the second pool's device the same way, and wait for the ZED
+#    to finish with it: the spare is in use, so the second pool must not
+#    get it
+# 6. Clear the fault in the first pool
 # 7. Verify the hot spare is available and check pool/device status
+#
+# The second pool is faulted only after the ZED is done with the first.
+# The ZED diagnoses an I/O fault on a 15 second timer that starts when
+# the errors trip its SERD engine, so each pool's fault lands at a time
+# set by its own errors.  If both pools fail at once, the second
+# diagnosis can land after step 6 has released the spare.  The ZED then
+# rightly gives the spare to the second pool, and it stays INUSE
+# instead of AVAIL.
 #
 
 verify_runnable "both"
@@ -80,20 +90,36 @@ for spare in $SPARE_FILEDEV $SPARE_DISKDEV; do
 	log_must wait_hotspare_state $TESTPOOL $spare "AVAIL"
 	log_must wait_hotspare_state $TESTPOOL1 $spare "AVAIL"
 
-	# 3. Inject IO errors with a zinject error handler
+	# 3. Inject IO errors into the first pool and start a scrub
 	log_must zinject -d $FAIL_FILEDEVPOOL1 -e io -T all -f 100 $TESTPOOL
-	log_must zinject -d $FAIL_FILEDEVPOOL2 -e io -T all -f 100 $TESTPOOL1
-
-	# 4. Start a scrub
 	log_must zpool scrub $TESTPOOL
-	log_must zpool scrub $TESTPOOL1
 
-	# 5. Verify the ZED kicks in a hot spare and check pool/device status
+	# 4. Verify the ZED kicks in a hot spare and check pool/device status
 	log_note "Wait for ZED to auto-spare"
 	log_must wait_vdev_state $TESTPOOL $FAIL_FILEDEVPOOL1 "FAULTED" 60
 	log_must wait_vdev_state $TESTPOOL $spare "ONLINE" 60
 	log_must wait_hotspare_state $TESTPOOL $spare "INUSE"
 	log_must check_state $TESTPOOL "" "DEGRADED"
+
+	# 5. Fault the second pool's device; the spare is in use, so the
+	# ZED must not attach it there.  "no spare for" is the ZED's last
+	# word on this fault: its retire agent logs it after its second
+	# and last attempt to attach a spare.
+	typeset -i nospare=$(grep -c "no spare for '$FAIL_FILEDEVPOOL2'" \
+	    $ZED_LOG)
+	log_must zinject -d $FAIL_FILEDEVPOOL2 -e io -T all -f 100 $TESTPOOL1
+	log_must zpool scrub $TESTPOOL1
+	log_must wait_vdev_state $TESTPOOL1 $FAIL_FILEDEVPOOL2 "FAULTED" 60
+	typeset -i i=0
+	while (( $(grep -c "no spare for '$FAIL_FILEDEVPOOL2'" $ZED_LOG) \
+	    <= nospare )); do
+		(( i++ < 60 )) || log_fail "ZED did not finish with $TESTPOOL1"
+		sleep 1
+	done
+	log_must wait_hotspare_state $TESTPOOL1 $spare "INUSE"
+	log_must check_vdev_state $TESTPOOL $spare "ONLINE"
+	log_mustnot eval "zpool status $TESTPOOL1 | grep -q ' spare-[0-9]'"
+	log_must check_state $TESTPOOL1 "" "DEGRADED"
 
 	# 6. Clear the fault
 	log_must zinject -c all
