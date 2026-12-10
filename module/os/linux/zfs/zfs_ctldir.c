@@ -1103,63 +1103,85 @@ exportfs_flush(void)
 }
 
 /*
- * Returns the path in char format for given struct path. Uses
- * d_path exported by kernel to convert struct path to char
- * format. Returns the correct path for mountpoints and chroot
- * environments.
- *
- * If chroot environment has directories that are mounted with
- * --bind or --rbind flag, d_path returns the complete path inside
- * chroot environment but does not return the absolute path, i.e.
- * the path to chroot environment is missing.
+ * The snapshot mount helper resolves the mountpoint path against the
+ * root usermode helpers start in, normally that of PID 1.  So d_path()
+ * runs in a task of zfsctl_mntpoint_taskq, which has the same root:
+ * kernel threads share it through init_task before Linux 7.3, and since
+ * then taskq_thread() wraps each task in scoped_with_init_fs(), which
+ * zfs.ko cannot use as it refers to the GPL-only userspace_init_fs.
+ * The task does no lookup, so it cannot trigger an automount; the
+ * caller releases the root it takes.
  */
-static int
-get_root_path(struct path *path, char *buff, int len)
+static taskq_t *zfsctl_mntpoint_taskq;
+
+typedef struct {
+	struct path	zma_path;	/* the root of the mount */
+	struct path	zma_root;	/* the root of the task */
+	char		*zma_buf;
+	int		zma_len;
+	int		zma_error;
+} zfsctl_mntpoint_arg_t;
+
+static void
+zfsctl_mntpoint_task(void *arg)
 {
-	char *path_buffer, *path_ptr;
-	int error = 0;
+	zfsctl_mntpoint_arg_t *zma = arg;
+	char *p;
 
-	path_get(path);
-	path_buffer = kmem_zalloc(len, KM_SLEEP);
-	path_ptr = d_path(path, path_buffer, len);
-	if (IS_ERR(path_ptr))
-		error = SET_ERROR(-PTR_ERR(path_ptr));
-	else
-		strcpy(buff, path_ptr);
+	task_lock(current);
+	get_fs_root(current->fs, &zma->zma_root);
+	task_unlock(current);
 
-	kmem_free(path_buffer, len);
-	path_put(path);
-	return (error);
+	/*
+	 * The helper cannot use a mount outside its root, e.g. one in
+	 * another mount namespace.  Check again after d_path(): it gives a
+	 * path even for a mount detached meanwhile.
+	 */
+	if (!path_is_under(&zma->zma_path, &zma->zma_root)) {
+		zma->zma_error = SET_ERROR(EXDEV);
+		return;
+	}
+	p = d_path(&zma->zma_path, zma->zma_buf, zma->zma_len);
+	if (IS_ERR(p)) {
+		zma->zma_error = SET_ERROR(-PTR_ERR(p));
+		return;
+	}
+	if (!path_is_under(&zma->zma_path, &zma->zma_root)) {
+		zma->zma_error = SET_ERROR(EXDEV);
+		return;
+	}
+	memmove(zma->zma_buf, p, strlen(p) + 1);
+	zma->zma_error = 0;
 }
 
 /*
- * Returns if the current process root is chrooted or not. Linux
- * kernel exposes the task_struct for current process and init.
- * Since init process root points to actual root filesystem when
- * Linux runtime is reached, we can compare the current process
- * root with init process root to determine if root of the current
- * process is different from init, which can reliably determine if
- * current process is in chroot context or not.
+ * Store in buf the path of a mount as the snapshot mount helper sees it.
+ * EXDEV means to use the cached mountpoint: the mount does not show the
+ * root of the filesystem (e.g. a bind mount of .zfs), the helper does not
+ * see it, or the taskq is missing or the dispatch fails.
  */
 static int
-is_current_chrooted(void)
+zfsctl_helper_mntpoint(struct vfsmount *mnt, char *buf, int len)
 {
-	struct task_struct *curr = current, *global = &init_task;
-	struct path cr_root, gl_root;
+	zfsctl_mntpoint_arg_t zma = {
+		.zma_path = { .mnt = mnt, .dentry = mnt->mnt_root },
+		.zma_buf = buf,
+		.zma_len = len,
+		.zma_error = 0,
+	};
+	taskqid_t id;
 
-	task_lock(curr);
-	get_fs_root(curr->fs, &cr_root);
-	task_unlock(curr);
+	if (mnt->mnt_root != mnt->mnt_sb->s_root ||
+	    zfsctl_mntpoint_taskq == NULL)
+		return (SET_ERROR(EXDEV));
+	id = taskq_dispatch(zfsctl_mntpoint_taskq, zfsctl_mntpoint_task, &zma,
+	    TQ_SLEEP);
+	if (id == TASKQID_INVALID)
+		return (SET_ERROR(EXDEV));
+	taskq_wait_id(zfsctl_mntpoint_taskq, id);
+	path_put(&zma.zma_root);
 
-	task_lock(global);
-	get_fs_root(global->fs, &gl_root);
-	task_unlock(global);
-
-	int chrooted = !path_equal(&cr_root, &gl_root);
-	path_put(&gl_root);
-	path_put(&cr_root);
-
-	return (chrooted);
+	return (zma.zma_error);
 }
 
 /*
@@ -1238,15 +1260,29 @@ zfsctl_snapshot_mount(struct path *path, int flags)
 	char *argv[] = { "/usr/bin/env", "mount", "-i", "-t", "zfs", "-n",
 	    "-o", NULL, NULL, NULL, NULL };
 	char *envp[] = { NULL };
-	int error;
+	char *m;
+	int error, mnt_error, n;
 	struct path spath;
 
 	if (ip == NULL)
 		return (SET_ERROR(EISDIR));
 
+	/*
+	 * Get the mountpoint as the helper sees it.  This waits for
+	 * zfsctl_mntpoint_taskq, so do it before zfs_enter().
+	 */
+	m = kmem_zalloc(MAXPATHLEN, KM_SLEEP);
+	mnt_error = zfsctl_helper_mntpoint(path->mnt, m, MAXPATHLEN);
+	if (mnt_error != 0 && mnt_error != EXDEV) {
+		kmem_free(m, MAXPATHLEN);
+		return (mnt_error);
+	}
+
 	zfsvfs = ITOZSB(ip);
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+	if ((error = zfs_enter(zfsvfs, FTAG)) != 0) {
+		kmem_free(m, MAXPATHLEN);
 		return (error);
+	}
 
 	full_name = kmem_zalloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
 	full_path = kmem_zalloc(MAXPATHLEN, KM_SLEEP);
@@ -1255,55 +1291,42 @@ zfsctl_snapshot_mount(struct path *path, int flags)
 	error = zfsctl_snapshot_name(zfsvfs, dname(dentry),
 	    ZFS_MAX_DATASET_NAME_LEN, full_name);
 	if (error) {
+		kmem_free(m, MAXPATHLEN);
 		zfs_exit(zfsvfs, FTAG);
 		goto error;
 	}
 
-	if (is_current_chrooted() == 0) {
-		/*
-		 * Current process is not in chroot context
-		 */
-
-		char *m = kmem_zalloc(MAXPATHLEN, KM_SLEEP);
-		struct path mnt_path;
-		mnt_path.mnt = path->mnt;
-		mnt_path.dentry = path->mnt->mnt_root;
-
-		/*
-		 * Get path to current mountpoint
-		 */
-		error = get_root_path(&mnt_path, m, MAXPATHLEN);
-		if (error != 0) {
-			kmem_free(m, MAXPATHLEN);
-			zfs_exit(zfsvfs, FTAG);
-			goto error;
-		}
-		mutex_enter(&zfsvfs->z_vfs->vfs_mntpt_lock);
-		if (zfsvfs->z_vfs->vfs_mntpoint != NULL) {
-			/*
-			 * If current mnountpoint and vfs_mntpoint are not same,
-			 * store current mountpoint in vfs_mntpoint.
-			 */
-			if (strcmp(zfsvfs->z_vfs->vfs_mntpoint, m) != 0) {
-				kmem_strfree(zfsvfs->z_vfs->vfs_mntpoint);
-				zfsvfs->z_vfs->vfs_mntpoint = kmem_strdup(m);
-			}
-		} else
-			zfsvfs->z_vfs->vfs_mntpoint = kmem_strdup(m);
-		mutex_exit(&zfsvfs->z_vfs->vfs_mntpt_lock);
-		kmem_free(m, MAXPATHLEN);
-	}
-
 	/*
-	 * Construct a mount point path from sb of the ctldir inode and dirent
-	 * name, instead of from d_path(), so that chroot'd process doesn't fail
-	 * on mount.zfs(8).
+	 * Build the path from the mountpoint as the helper sees it, and
+	 * cache that if it changed.  Otherwise, use the cached one.
 	 */
 	mutex_enter(&zfsvfs->z_vfs->vfs_mntpt_lock);
-	snprintf(full_path, MAXPATHLEN, "%s/.zfs/snapshot/%s",
-	    zfsvfs->z_vfs->vfs_mntpoint ? zfsvfs->z_vfs->vfs_mntpoint : "",
-	    dname(dentry));
+	if (mnt_error == 0) {
+		n = snprintf(full_path, MAXPATHLEN, "%s/.zfs/snapshot/%s", m,
+		    dname(dentry));
+		if (zfsvfs->z_vfs->vfs_mntpoint == NULL ||
+		    strcmp(zfsvfs->z_vfs->vfs_mntpoint, m) != 0) {
+			char *mntpt = kmem_strdup(m);
+
+			if (mntpt != NULL) {
+				if (zfsvfs->z_vfs->vfs_mntpoint != NULL)
+					kmem_strfree(
+					    zfsvfs->z_vfs->vfs_mntpoint);
+				zfsvfs->z_vfs->vfs_mntpoint = mntpt;
+			}
+		}
+	} else {
+		n = snprintf(full_path, MAXPATHLEN, "%s/.zfs/snapshot/%s",
+		    zfsvfs->z_vfs->vfs_mntpoint ?
+		    zfsvfs->z_vfs->vfs_mntpoint : "", dname(dentry));
+	}
 	mutex_exit(&zfsvfs->z_vfs->vfs_mntpt_lock);
+	kmem_free(m, MAXPATHLEN);
+	if (n >= MAXPATHLEN) {
+		zfs_exit(zfsvfs, FTAG);
+		error = SET_ERROR(ENAMETOOLONG);
+		goto error;
+	}
 
 	snprintf(options, 7, "%s",
 	    zfs_snapshot_no_setuid ? "nosuid" : "suid");
@@ -1533,7 +1556,8 @@ zfsctl_shares_lookup(struct inode *dip, char *name, struct inode **ipp,
 
 /*
  * Initialize the various pieces we'll need to create and manipulate .zfs
- * directories.  Currently this is unused but available.
+ * directories: the snapshot entry trees and the taskq that gets the
+ * mountpoint of a filesystem for its snapshot automounts.
  */
 void
 zfsctl_init(void)
@@ -1545,6 +1569,12 @@ zfsctl_init(void)
 	    sizeof (zfs_snapentry_t), offsetof(zfs_snapentry_t,
 	    se_node_objsetid));
 	rw_init(&zfs_snapshot_lock, NULL, RW_DEFAULT, NULL);
+	zfsctl_mntpoint_taskq = taskq_create("z_snapdir_mntpt", 1,
+	    defclsyspri, 1, INT_MAX, TASKQ_PREPOPULATE);
+	if (zfsctl_mntpoint_taskq == NULL) {
+		cmn_err(CE_WARN, "zfs: cannot create the taskq for "
+		    ".zfs/snapshot mountpoints; they will not be updated");
+	}
 }
 
 /*
@@ -1557,6 +1587,10 @@ zfsctl_fini(void)
 	avl_destroy(&zfs_snapshots_by_name);
 	avl_destroy(&zfs_snapshots_by_objsetid);
 	rw_destroy(&zfs_snapshot_lock);
+	if (zfsctl_mntpoint_taskq != NULL) {
+		taskq_destroy(zfsctl_mntpoint_taskq);
+		zfsctl_mntpoint_taskq = NULL;
+	}
 }
 
 module_param(zfs_admin_snapshot, int, 0644);

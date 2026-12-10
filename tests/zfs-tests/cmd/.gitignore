@@ -1,6 +1,7 @@
 /badsend
 /btree_test
 /chg_usr_exec
+/chroot_cat
 /clonefile
 /clone_after_trunc
 /clone_mmap_cached
