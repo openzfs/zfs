@@ -329,13 +329,19 @@ typedef struct dmu_buf_impl {
  * Assert that the value of db.db_data cannot currently be changed.  Either
  * it's locked, or it's in an immutable state.
  */
+#ifdef NDEBUG
+#define	assert_db_data_addr_locked(x)		((void) sizeof ((uintptr_t)(x)))
+#else
 void assert_db_data_addr_locked(const dmu_buf_impl_t *db);
+#endif
 /*
- * Assert that the provided dbuf's contents can only be accessed by the caller,
- * and by no other thread.  Either it must be locked, or in a state where
- * locking is not required.
+ * Assert that the provided dbuf's contents can be safely accessed.  Either it
+ * must be locked, or in a state where locking is not required.
  */
-#ifdef __linux__
+#ifdef NDEBUG
+#define	assert_db_data_contents_locked(x, y)	\
+	((void) sizeof ((uintptr_t)(x)), (void) sizeof ((uintptr_t)(y)))
+#elif defined(__linux__)
 void assert_db_data_contents_locked(dmu_buf_impl_t *db, boolean_t wr);
 #else
 void assert_db_data_contents_locked(const dmu_buf_impl_t *db, boolean_t wr);

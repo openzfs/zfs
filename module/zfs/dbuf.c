@@ -276,6 +276,7 @@ static unsigned long dbuf_metadata_cache_target_bytes(void);
 static uint_t dbuf_cache_hiwater_pct = 10;
 static uint_t dbuf_cache_lowater_pct = 10;
 
+#ifndef NDEBUG
 void
 assert_db_data_addr_locked(const dmu_buf_impl_t *db)
 {
@@ -306,6 +307,7 @@ assert_db_data_contents_locked(const dmu_buf_impl_t *db, boolean_t writer)
 	else
 		ASSERT(RW_LOCK_HELD(&db->db_rwlock));
 }
+#endif
 
 /*
  * db_rwlock protects indirect blocks and the meta-dnode data block, as in
