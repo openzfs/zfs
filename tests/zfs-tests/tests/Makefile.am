@@ -1763,6 +1763,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/dos_attributes/read_dos_attrs_001.ksh \
 	functional/dos_attributes/setup.ksh \
 	functional/dos_attributes/write_dos_attrs_001.ksh \
+	functional/dos_attributes/write_dos_attrs_ro_bind.ksh \
 	functional/events/cleanup.ksh \
 	functional/events/events_001_pos.ksh \
 	functional/events/events_002_pos.ksh \
