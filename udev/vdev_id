@@ -287,6 +287,7 @@ get_multipath_name() {
 	# udev appends -part for DEVTYPE=partition itself.
 	[ "$DEVTYPE" != "partition" ] || return 0
 	case $suffix in
+	-part[0-9]*) PART=$suffix ;;
 	p*) PART=$(printf '%s\n' "$suffix" |
 		sed -n 's/.*p\([0-9][0-9]*\)$/-part\1/p') ;;
 	*)  PART="-part$suffix" ;;
