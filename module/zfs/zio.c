@@ -6245,20 +6245,6 @@ zio_done(zio_t *zio)
 				mutex_exit(&zio->io_vd->vdev_stat_lock);
 			}
 		}
-
-		if ((zio->io_error == EIO || !(zio->io_flags &
-		    (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_PROPAGATE))) &&
-		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
-		    zio == zio->io_logical) {
-			/*
-			 * For logical I/O requests, tell the SPA to log the
-			 * error and generate a logical data ereport.
-			 */
-			spa_log_error(zio->io_spa, &zio->io_bookmark,
-			    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
-			(void) zfs_ereport_post(FM_EREPORT_ZFS_DATA,
-			    zio->io_spa, NULL, &zio->io_bookmark, zio, 0);
-		}
 	}
 
 	if (zio->io_error && zio == zio->io_logical) {
@@ -6298,6 +6284,29 @@ zio_done(zio_t *zio)
 		 * to send out preliminary ereports before we suspend
 		 * processing.
 		 */
+
+		/*
+		 * Tell the SPA to log the error and generate a logical data
+		 * ereport, unless the same data will be written again: by
+		 * this write, reexecuted, or, for a dmu_sync() write, by the
+		 * txg the ZIL then waits for.  A write that suspends the pool
+		 * is written again only if the pool resumes, so it still
+		 * posts the data ereport, but stays out of the error log.
+		 */
+		if ((zio->io_error == EIO || !(zio->io_flags &
+		    (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_PROPAGATE))) &&
+		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
+		    !(IO_IS_ALLOCATING(zio) &&
+		    ((zio->io_post & ZIO_POST_REEXECUTE) ||
+		    (zio->io_flags & ZIO_FLAG_ZILWRITE)))) {
+			if (!(IO_IS_ALLOCATING(zio) &&
+			    (zio->io_post & ZIO_POST_SUSPEND))) {
+				spa_log_error(zio->io_spa, &zio->io_bookmark,
+				    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
+			}
+			(void) zfs_ereport_post(FM_EREPORT_ZFS_DATA,
+			    zio->io_spa, NULL, &zio->io_bookmark, zio, 0);
+		}
 	}
 
 	/*
