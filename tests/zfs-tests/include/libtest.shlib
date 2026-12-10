@@ -3972,7 +3972,7 @@ function get_xattr # name path
 		getextattr -qq user "${name}" "${path}"
 		;;
 	*)
-		attr -qg "${name}" "${path}"
+		xattrutil -p user get "${path}" "${name}"
 		;;
 	esac
 }
@@ -3988,7 +3988,7 @@ function set_xattr # name value path
 		setextattr user "${name}" "${value}" "${path}"
 		;;
 	*)
-		attr -qs "${name}" -V "${value}" "${path}"
+		xattrutil -p user set "${path}" "${name}"="${value}"
 		;;
 	esac
 }
@@ -4003,7 +4003,7 @@ function set_xattr_stdin # name value
 		setextattr -i user "${name}" "${path}"
 		;;
 	*)
-		attr -qs "${name}" "${path}"
+		xattrutil -p user set "${path}" "${name}"
 		;;
 	esac
 }
@@ -4018,7 +4018,7 @@ function rm_xattr # name path
 		rmextattr -q user "${name}" "${path}"
 		;;
 	*)
-		attr -qr "${name}" "${path}"
+		xattrutil -p user remove "${path}" "${name}"
 		;;
 	esac
 }
@@ -4032,7 +4032,7 @@ function ls_xattr # path
 		lsextattr -qq user "${path}"
 		;;
 	*)
-		attr -ql "${path}"
+		xattrutil -p user list "${path}"
 		;;
 	esac
 }
