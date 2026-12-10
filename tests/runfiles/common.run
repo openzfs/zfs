@@ -720,7 +720,7 @@ user =
 tags = ['functional', 'cli_user', 'zpool_iostat']
 
 [tests/functional/cli_user/zpool_list]
-tests = ['zpool_list_001_pos', 'zpool_list_002_neg']
+tests = ['zpool_list_001_pos', 'zpool_list_002_neg', 'zpool_list_003_pos']
 user =
 tags = ['functional', 'cli_user', 'zpool_list']
 
