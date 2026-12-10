@@ -159,6 +159,17 @@ jobs:
       timeout-minutes: 60
       run: .github/workflows/scripts/qemu-1-setup.sh
 
+    # freebsd-ci-image.yml keeps FreeBSD CI's test image cached, as its
+    # server can be very slow.  Take any revision: qemu-2-start.sh looks
+    # for a newer one.  Only that workflow saves it, in master's scope.
+    - name: Restore FreeBSD CI test image
+      if: env.REUSED_JOB == '' && matrix.os == 'freebsd16-0c'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/freebsd-ci-image
+        key: freebsd16-ci-image-
+        restore-keys: freebsd16-ci-image-
+
     - name: Start build machine
       if: env.REUSED_JOB == ''
       # The CURRENT fallback downloads a full test image from FreeBSD CI.

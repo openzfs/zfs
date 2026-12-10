@@ -262,20 +262,35 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
     curl --fail -LSs -o "$IMG" "$URLxz"
   elif [ "$OS" = freebsd16-0c ]; then
     # FreeBSD CI publishes a test VM even when there are no release snapshots.
-    ci_url=https://artifact.ci.freebsd.org/snapshot/main
-    ci_revision=$(curl --fail -LSs "$ci_url/latest_testvm/amd64/amd64/revision.txt")
-    [[ "$ci_revision" =~ ^[0-9a-f]{40}$ ]]
-    echo "Using FreeBSD CI test image at $ci_revision"
-    image_url="$ci_url/$ci_revision/amd64/amd64/disk-test.img.zst"
-    # A stopped axel resumes from its state file when run again.
-    for i in 1 2 3; do
-      $AXEL -p -n 8 -o "$IMG.zst" "$image_url" && break
-      if [ $i = 3 ]; then
-        rm -f "$IMG.zst" "$IMG.zst.st"
-        $CURL --retry 3 -o "$IMG.zst" "$image_url"
+    # Its server can take over an hour for the image, so zfs-qemu.yml
+    # restores the image freebsd-ci-image.yml last cached.  Try for a newer
+    # one, but if that fails, any cached image is better than none.
+    CI_IMAGE=.github/workflows/scripts/freebsd-ci-image.sh
+    dir=~/freebsd-ci-image
+    cached=$(cat $dir/revision.txt 2>/dev/null || true)
+    latest=$($CI_IMAGE revision || true)
+    echo "FreeBSD CI test image: latest ${latest:-unknown}, cached ${cached:-none}"
+    if [ -n "$latest" ] && [ "$latest" != "$cached" ]; then
+      # With a cached image, spend at most 20 minutes on a newer one.
+      # Without one, only the step timeout limits it ("timeout 0").
+      if timeout -k 1m "$([ -n "$cached" ] && echo 20m || echo 0)" \
+          $CI_IMAGE fetch "$latest" /mnt/tests/freebsd-ci; then
+        dir=/mnt/tests/freebsd-ci
+      elif [ -n "$cached" ]; then
+        echo "::warning::Could not download FreeBSD CI test image" \
+          "$latest, using cached image $cached"
       fi
-    done
-    mv "$IMG.zst" "$IMG"
+    elif [ -z "$latest" ] && [ -n "$cached" ]; then
+      echo "::warning::Could not look up the latest FreeBSD CI test image," \
+        "using cached image $cached"
+    fi
+    if [ ! -s $dir/revision.txt ]; then
+      echo "No FreeBSD CI test image for $OS" >&2
+      exit 1
+    fi
+    ci_revision=$(cat $dir/revision.txt)
+    echo "Using FreeBSD CI test image at $ci_revision"
+    IMG=$dir/disk-test.img.zst
   else
     echo "No FreeBSD snapshot image found for $OS" >&2
     exit 1

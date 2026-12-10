@@ -239,6 +239,10 @@ Available via `specific_os` or `ZTS_OS_OVERRIDE`:
   fails on the test commit and passes on the PR head (see below)
 - `zfs-qemu-packages.yml`: manually dispatched, builds release RPMs or
   tests RPM installation from the ZFS yum repo
+- `freebsd-ci-image.yml`: every 6 hours, caches the newest FreeBSD CI
+  test image for the `freebsd16-0c` QEMU job, which restores it from the
+  cache.  The job downloads a newer image only when the cached one is out
+  of date, for at most 20 minutes, and otherwise boots the cached one
 
 ### Failing test, then fix (`zfs-precheck.yml`)
 
