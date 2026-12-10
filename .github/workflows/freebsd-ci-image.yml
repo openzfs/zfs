@@ -1,0 +1,62 @@
+name: freebsd-ci-image
+
+# The freebsd16-0c job of zfs-qemu.yml boots the test image that FreeBSD's
+# CI publishes, about once a day, on a single server that can take over
+# an hour to download it from.  Keep the latest image in the Actions
+# cache.  PR runs can restore caches saved on their base branch but save
+# only to their own scope, so this workflow saves it on master, and
+# zfs-qemu.yml never saves it.  Only the newest image is kept.
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  refresh:
+    if: github.repository == 'openzfs/zfs' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # to delete older images from the cache
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Look up the latest image
+        id: revision
+        run: |
+          revision=$(.github/workflows/scripts/freebsd-ci-image.sh revision)
+          echo "key=freebsd16-ci-image-$revision" | tee -a "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: ~/freebsd-ci-image
+          key: ${{ steps.revision.outputs.key }}
+          lookup-only: true
+      # Nothing else to fall back on here, so let axel resume for up to
+      # 3 hours on a slow day before curl starts over.
+      - name: Download the image
+        if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 240
+        run: |
+          sudo apt-get -y update
+          sudo apt-get -y install axel
+          .github/workflows/scripts/freebsd-ci-image.sh fetch \
+            ${{ steps.revision.outputs.revision }} ~/freebsd-ci-image 9
+      - uses: actions/cache/save@v6
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/freebsd-ci-image
+          key: ${{ steps.revision.outputs.key }}
+      - name: Delete older images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEY: ${{ steps.revision.outputs.key }}
+        run: |
+          gh cache list --ref "$GITHUB_REF" --key freebsd16-ci-image- \
+            --json key --jq '.[].key' | grep -vxF "$KEY" | \
+            xargs -r -n 1 gh cache delete --ref "$GITHUB_REF"
