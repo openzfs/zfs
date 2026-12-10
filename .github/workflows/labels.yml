@@ -567,15 +567,50 @@ jobs:
               since=$(date -u -d '-4 hours' +%Y-%m-%dT%H:%M:%SZ)
             fi
           fi
+          # Prints the open PRs that the GraphQL query $1 reads, $2 a
+          # request.  A request that gets a server error or a body that is
+          # not JSON, as GitHub sends under load, is made again for the
+          # same PRs, half as many down to 10; any other failure, or one
+          # at 10, fails.
+          open_prs() {
+            local first=$2 cursor page status
+            while :; do
+              # -i prints the status line and headers before the body.
+              page=$(gh api -i graphql -F first="$first" \
+                  ${cursor:+-f "endCursor=$cursor"} -f owner="${GH_REPO%/*}" \
+                  -f repo="${GH_REPO#*/}" -f query="$1" < /dev/null) || true
+              status=$(sed -n 's/^HTTP[^ ]* //p; q' <<< "$page")
+              page=$(sed '1,/^\r$/d' <<< "$page")
+              if [ "${status%% *}" = 200 ] &&
+                  jq -e '.data and .errors == null' > /dev/null 2>&1 \
+                  <<< "$page"; then
+                jq -c '.data.repository.pullRequests.nodes[]' <<< "$page"
+                cursor=$(jq -r '.data.repository.pullRequests.pageInfo |
+                    select(.hasNextPage) | .endCursor' <<< "$page")
+                if [ -z "$cursor" ]; then
+                  return 0
+                fi
+              elif [ "$first" -gt 10 ] && { [[ $status = 5* ]] ||
+                  ! jq -e . > /dev/null 2>&1 <<< "$page"; }; then
+                first=$((first / 2 > 10 ? first / 2 : 10))
+                echo "::warning::Listing PRs failed (${status:-no answer})," \
+                    "retrying $first at a time" >&2
+              else
+                echo "::error::Listing PRs failed (${status:-no answer})," \
+                    "$first at a time" >&2
+                return 1
+              fi
+            done
+          }
           # The last 100 reviews of every open PR, and the latest verdict of
           # each reviewer with write access, 50 PRs a request; the names that
           # start with $ are GraphQL variables.
           # shellcheck disable=SC2016
-          gh api graphql --paginate -f owner="${GH_REPO%/*}" \
-              -f repo="${GH_REPO#*/}" -f query='
-              query($owner: String!, $repo: String!, $endCursor: String) {
+          open_prs '
+              query($owner: String!, $repo: String!, $first: Int!,
+                  $endCursor: String) {
                 repository(owner: $owner, name: $repo) {
-                  pullRequests(states: OPEN, first: 50, after: $endCursor) {
+                  pullRequests(states: OPEN, first: $first, after: $endCursor) {
                     pageInfo { hasNextPage endCursor }
                     nodes {
                       number
@@ -609,8 +644,7 @@ jobs:
                     }
                   }
                 }
-              }' --jq '.data.repository.pullRequests.nodes[]' \
-              > "$RUNNER_TEMP/prs.json"
+              }' 50 > "$RUNNER_TEMP/prs.json"
           # The names that start with $ are jq variables.
           # shellcheck disable=SC2016
           defs='
