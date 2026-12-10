@@ -6789,8 +6789,262 @@ typedef struct list_cbdata {
 	nvlist_t	*cb_jsobj;
 	boolean_t	cb_json_as_int;
 	boolean_t	cb_json_pool_key_guid;
+	boolean_t	cb_vdev_cols;
+	nvlist_t	*cb_vdev_props;
 } list_cbdata_t;
 
+/*
+ * A column of 'zpool list -o' that is a vdev property and not a pool property
+ * is a ZPROP_USERPROP entry with the vdev property's name: the pool code,
+ * which looks only at the entries it knows, then shows "-" for it, and
+ * list_get_proplist() is the only place that makes one.
+ */
+static boolean_t
+list_vdev_only(const zprop_list_t *pl)
+{
+	return (pl->pl_prop == ZPROP_USERPROP &&
+	    vdev_name_to_prop(pl->pl_user_prop) != VDEV_PROP_INVAL);
+}
+
+static boolean_t
+list_vdev_align_right(const zprop_list_t *pl)
+{
+	return (vdev_prop_align_right(vdev_name_to_prop(pl->pl_user_prop)));
+}
+
+/*
+ * Make the columns of 'zpool list -o'.  Each name is looked up as a pool
+ * property first, as 'zpool list' always did, and a name that is not one but
+ * is a vdev property becomes a vdev-only column.  A name that is neither is
+ * refused.
+ */
+static int
+list_get_proplist(const char *props, zprop_list_t **listp)
+{
+	zprop_list_t **last = listp;
+	zprop_list_t *pl;
+	size_t len = strlen(props) + 1;
+	char *copy = safe_malloc(len);
+	char *rest, *name;
+	int ret;
+
+	*listp = NULL;
+
+	/* With no vdev-only name this is all there is to it. */
+	(void) strlcpy(copy, props, len);
+	libzfs_print_on_error(g_zfs, B_FALSE);
+	ret = zprop_get_list(g_zfs, copy, listp, ZFS_TYPE_POOL);
+	libzfs_print_on_error(g_zfs, B_TRUE);
+	if (ret == 0) {
+		free(copy);
+		return (0);
+	}
+	zprop_free_list(*listp);
+	*listp = NULL;
+
+	(void) strlcpy(copy, props, len);
+	rest = copy;
+	while ((name = strsep(&rest, ",")) != NULL) {
+		zprop_list_t *vl = NULL;
+
+		pl = NULL;
+		if (strcmp(name, "all") != 0) {
+			libzfs_print_on_error(g_zfs, B_FALSE);
+			if (zprop_get_list(g_zfs, name, &pl,
+			    ZFS_TYPE_POOL) != 0) {
+				zprop_free_list(pl);
+				pl = NULL;
+				/* A user property is the pool's. */
+				if (zprop_get_list(g_zfs, name, &vl,
+				    ZFS_TYPE_VDEV) != 0 ||
+				    vl->pl_prop == ZPROP_USERPROP) {
+					zprop_free_list(vl);
+					vl = NULL;
+				}
+			}
+			libzfs_print_on_error(g_zfs, B_TRUE);
+		}
+
+		if (pl != NULL) {
+			*last = pl;
+			while (*last != NULL)
+				last = &(*last)->pl_next;
+			continue;
+		}
+
+		if (vl == NULL) {
+			if (strcmp(name, "all") == 0) {
+				(void) fprintf(stderr,
+				    "invalid property '%s'\n", name);
+			} else {
+				/* Say why, as 'zpool list' always did. */
+				(void) zprop_get_list(g_zfs, name, &pl,
+				    ZFS_TYPE_POOL);
+				zprop_free_list(pl);
+			}
+			zprop_free_list(*listp);
+			*listp = NULL;
+			free(copy);
+			return (-1);
+		}
+		zprop_free_list(vl);
+
+		pl = safe_malloc(sizeof (*pl));
+		(void) memset(pl, 0, sizeof (*pl));
+		pl->pl_prop = ZPROP_USERPROP;
+		pl->pl_user_prop = safe_malloc(strlen(name) + 1);
+		(void) memcpy(pl->pl_user_prop, name, strlen(name) + 1);
+		pl->pl_width = strlen(name);
+		*last = pl;
+		last = &pl->pl_next;
+	}
+
+	free(copy);
+	return (0);
+}
+
+
+/* The widths of the vdev-only columns are those of their headers, to start. */
+static void
+list_reset_vdev_props(list_cbdata_t *cb)
+{
+	fnvlist_free(cb->cb_vdev_props);
+	cb->cb_vdev_props = NULL;
+	if (!cb->cb_vdev_cols)
+		return;
+	cb->cb_vdev_props = fnvlist_alloc();
+	for (zprop_list_t *pl = cb->cb_proplist; pl != NULL;
+	    pl = pl->pl_next) {
+		if (list_vdev_only(pl))
+			pl->pl_width = strlen(pl->pl_user_prop);
+	}
+}
+
+typedef struct list_vdev_data {
+	list_cbdata_t	*lv_cb;
+	nvlist_t	*lv_props;	/* of the pool, by vdev guid */
+} list_vdev_data_t;
+
+/*
+ * Get the vdev-only properties of a vdev with zpool_get_vdev_prop(), as
+ * 'zpool get' does, keyed by the vdev's guid, and widen their columns to the
+ * values.  Each property takes a call of its own: vdev_prop_get() stops at
+ * the first property whose lookup fails, so a request for several could leave
+ * the next ones out.  A property that cannot be read or is empty has no entry.
+ */
+static int
+list_get_vdev_props_cb(void *zhp_data, nvlist_t *nv, void *data)
+{
+	zpool_handle_t *zhp = zhp_data;
+	list_vdev_data_t *lv = data;
+	nvlist_t *props, *prop;
+	char guidstr[32], value[ZFS_MAXPROPLEN];
+	zprop_source_t src;
+	uint64_t guid;
+
+	/* The row of the pool is the root vdev's, and shows "-". */
+	if (strcmp(fnvlist_lookup_string(nv, ZPOOL_CONFIG_TYPE),
+	    VDEV_TYPE_ROOT) == 0)
+		return (0);
+	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &guid) != 0)
+		return (0);
+	(void) snprintf(guidstr, sizeof (guidstr), "%llu", (u_longlong_t)guid);
+	/* A spare in use is listed twice. */
+	if (nvlist_exists(lv->lv_props, guidstr))
+		return (0);
+
+	props = fnvlist_alloc();
+	for (zprop_list_t *pl = lv->lv_cb->cb_proplist; pl != NULL;
+	    pl = pl->pl_next) {
+		if (!list_vdev_only(pl))
+			continue;
+		if (zpool_get_vdev_prop(zhp, guidstr,
+		    vdev_name_to_prop(pl->pl_user_prop), NULL, value,
+		    sizeof (value), &src, lv->lv_cb->cb_literal) != 0 ||
+		    value[0] == '\0')
+			continue;
+		prop = fnvlist_alloc();
+		fnvlist_add_string(prop, ZPROP_VALUE, value);
+		fnvlist_add_uint64(prop, ZPROP_SOURCE, src);
+		fnvlist_add_nvlist(props, pl->pl_user_prop, prop);
+		fnvlist_free(prop);
+		pl->pl_width = MAX(pl->pl_width, strlen(value));
+	}
+	fnvlist_add_nvlist(lv->lv_props, guidstr, props);
+	fnvlist_free(props);
+	return (0);
+}
+
+/* Get the vdev-only properties of the vdevs of a pool, once. */
+static void
+list_get_vdev_props(zpool_handle_t *zhp, list_cbdata_t *cb)
+{
+	list_vdev_data_t lv;
+
+	lv.lv_cb = cb;
+	lv.lv_props = fnvlist_alloc();
+	libzfs_print_on_error(g_zfs, B_FALSE);
+	(void) for_each_vdev(zhp, list_get_vdev_props_cb, &lv);
+	libzfs_print_on_error(g_zfs, B_TRUE);
+	fnvlist_add_nvlist(cb->cb_vdev_props, zpool_get_name(zhp),
+	    lv.lv_props);
+	fnvlist_free(lv.lv_props);
+}
+
+/*
+ * The value of a vdev-only column on the row of a vdev, as fetched by
+ * list_get_vdev_props(), or NULL if there is none.
+ */
+static const char *
+list_vdev_prop_value(list_cbdata_t *cb, zpool_handle_t *zhp, nvlist_t *nv,
+    const zprop_list_t *pl, zprop_source_t *src)
+{
+	nvlist_t *pool, *vdev, *prop;
+	char guidstr[32];
+	uint64_t guid;
+
+	*src = ZPROP_SRC_NONE;
+	if (cb->cb_vdev_props == NULL ||
+	    nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &guid) != 0)
+		return (NULL);
+	(void) snprintf(guidstr, sizeof (guidstr), "%llu", (u_longlong_t)guid);
+	if (nvlist_lookup_nvlist(cb->cb_vdev_props, zpool_get_name(zhp),
+	    &pool) != 0 || nvlist_lookup_nvlist(pool, guidstr, &vdev) != 0 ||
+	    nvlist_lookup_nvlist(vdev, pl->pl_user_prop, &prop) != 0)
+		return (NULL);
+	*src = fnvlist_lookup_uint64(prop, ZPROP_SOURCE);
+	return (fnvlist_lookup_string(prop, ZPROP_VALUE));
+}
+
+/*
+ * Show the vdev-only column of a vdev, or add it to the vdev's JSON
+ * properties, where a property that cannot be read is left out.
+ */
+static void
+collect_vdev_only_prop(list_cbdata_t *cb, zpool_handle_t *zhp, nvlist_t *nv,
+    const zprop_list_t *pl, nvlist_t *props)
+{
+	zprop_source_t src;
+	const char *value = list_vdev_prop_value(cb, zhp, nv, pl, &src);
+
+	if (cb->cb_json) {
+		if (value != NULL) {
+			(void) zprop_nvlist_one_property(pl->pl_user_prop,
+			    value, src, NULL, NULL, props, cb->cb_json_as_int);
+		}
+		return;
+	}
+	if (value == NULL)
+		value = "-";
+	if (cb->cb_scripted)
+		(void) printf("\t%s", value);
+	else if (list_vdev_align_right(pl))
+		(void) printf("  %*s", (int)pl->pl_width, value);
+	else if (pl->pl_next == NULL)
+		(void) printf("  %s", value);
+	else
+		(void) printf("  %-*s", (int)pl->pl_width, value);
+}
 
 /*
  * Given a list of columns to display, print an appropriate line. If
@@ -6836,6 +7090,9 @@ print_line(list_cbdata_t *cb, const char *vdev_name)
 					    pl->pl_user_prop[i]);
 				headerbuf[i] = '\0';
 				header = headerbuf;
+				if (list_vdev_only(pl))
+					right_justify =
+					    list_vdev_align_right(pl);
 			}
 
 		}
@@ -6925,6 +7182,9 @@ collect_pool(zpool_handle_t *zhp, list_cbdata_t *cb)
 				propstr = property;
 
 			right_justify = zpool_prop_align_right(pl->pl_prop);
+		} else if (list_vdev_only(pl)) {
+			propstr = "-";
+			right_justify = list_vdev_align_right(pl);
 		} else if ((zpool_prop_feature(pl->pl_user_prop) ||
 		    zpool_prop_unsupported(pl->pl_user_prop)) &&
 		    zpool_prop_get_feature(zhp, pl->pl_user_prop, property,
@@ -6940,7 +7200,8 @@ collect_pool(zpool_handle_t *zhp, list_cbdata_t *cb)
 		}
 
 		if (cb->cb_json) {
-			if (pl->pl_prop == ZPOOL_PROP_NAME)
+			if (pl->pl_prop == ZPOOL_PROP_NAME ||
+			    list_vdev_only(pl))
 				continue;
 			const char *prop_name;
 			if (pl->pl_prop != ZPROP_USERPROP)
@@ -7131,6 +7392,10 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 		 */
 		for (zprop_list_t *pl = cb->cb_proplist; pl != NULL;
 		    pl = pl->pl_next) {
+			if (list_vdev_only(pl)) {
+				collect_vdev_only_prop(cb, zhp, nv, pl, props);
+				continue;
+			}
 			switch (pl->pl_prop) {
 			case ZPOOL_PROP_SIZE:
 				if (VDEV_STAT_VALID(vs_pspace, c) &&
@@ -7431,6 +7696,10 @@ get_namewidth_list(zpool_handle_t *zhp, void *data)
 
 	cb->cb_namewidth = width;
 
+	/* The header is printed before any pool, so the widths come first. */
+	if (cb->cb_vdev_cols && cb->cb_verbose)
+		list_get_vdev_props(zhp, cb);
+
 	return (0);
 }
 
@@ -7444,6 +7713,8 @@ get_namewidth_list(zpool_handle_t *zhp, void *data)
  *	-o	List of properties to display.  Defaults to
  *		"name,size,allocated,free,expandsize,fragmentation,capacity,"
  *		"dedupratio,health,altroot"
+ *		A name that is not a pool property but is a vdev property is
+ *		shown on the rows of the vdevs.
  *	-p	Display values in parsable (exact) format.
  *	-P	Display full path for vdev name.
  *	-T	Display a timestamp in date(1) or Unix format
@@ -7547,8 +7818,10 @@ zpool_do_list(int argc, char **argv)
 
 	get_interval_count(&argc, argv, &interval, &count);
 
-	if (zprop_get_list(g_zfs, props, &cb.cb_proplist, ZFS_TYPE_POOL) != 0)
+	if (list_get_proplist(props, &cb.cb_proplist) != 0)
 		usage(B_FALSE);
+	for (zprop_list_t *pl = cb.cb_proplist; pl != NULL; pl = pl->pl_next)
+		cb.cb_vdev_cols |= list_vdev_only(pl);
 
 	for (;;) {
 		if ((list = pool_list_get(argc, argv, &cb.cb_proplist,
@@ -7566,6 +7839,7 @@ zpool_do_list(int argc, char **argv)
 		}
 
 		cb.cb_namewidth = 0;
+		list_reset_vdev_props(&cb);
 		(void) pool_list_iter(list, B_FALSE, get_namewidth_list, &cb);
 
 		if (timestamp_fmt != NODATE) {
@@ -7614,6 +7888,7 @@ zpool_do_list(int argc, char **argv)
 	}
 
 	pool_list_free(list);
+	fnvlist_free(cb.cb_vdev_props);
 	zprop_free_list(cb.cb_proplist);
 	return (ret);
 }

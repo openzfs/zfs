@@ -506,7 +506,7 @@ tags = ['functional', 'cli_root', 'zpool_export']
 [tests/functional/cli_root/zpool_get]
 tests = ['zpool_get_001_pos', 'zpool_get_002_pos', 'zpool_get_003_pos',
     'zpool_get_004_neg', 'zpool_get_005_pos', 'zpool_get_006_pos',
-    'vdev_get_001_pos', 'vdev_get_all']
+    'vdev_get_001_pos', 'vdev_get_all', 'zpool_list_vdev_props']
 tags = ['functional', 'cli_root', 'zpool_get']
 
 [tests/functional/cli_root/zpool_history]
