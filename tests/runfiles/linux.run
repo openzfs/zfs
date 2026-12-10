@@ -223,7 +223,8 @@ tests = ['simd_supported']
 tags = ['functional', 'simd']
 
 [tests/functional/snapshot:Linux]
-tests = ['snapshot_015_pos', 'snapshot_016_pos', 'snapdir_statfs_fsid']
+tests = ['snapshot_015_pos', 'snapshot_016_pos', 'snapdir_statfs_fsid',
+    'snapdir_automount_mntpoint']
 tags = ['functional', 'snapshot']
 
 [tests/functional/syncfs:Linux]
