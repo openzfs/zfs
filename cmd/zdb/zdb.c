@@ -6362,6 +6362,7 @@ dump_one_objset(const char *dsname, void *arg)
 				global_feature_count[
 				    SPA_FEATURE_REDACTION_LIST_SPILL]++;
 			}
+			dnode_rele(rl, FTAG);
 		}
 		if (dbn->dbn_phys.zbm_flags & ZBM_FLAG_HAS_FBN)
 			global_feature_count[SPA_FEATURE_BOOKMARK_WRITTEN]++;

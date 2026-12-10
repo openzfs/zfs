@@ -27,6 +27,7 @@
 # 2. Verify that the redaction list in the book mark (according to zdb)
 #    matches the list shown in the redact_snaps property.
 # 3. Verify that the received snapshot has a matching redaction list.
+# 4. Verify that zdb -d of a pool with a redaction bookmark succeeds.
 #
 
 typeset ds_name="props"
@@ -74,5 +75,10 @@ diff $tmpdir/prop_list $tmpdir/zdb_list || \
     log_fail "Property list differed from zdb output"
 diff $tmpdir/prop_list $tmpdir/recvd_prop_list || \
     log_fail "Received property list differed from sent"
+
+# zdb -d of a pool holds each redaction list to count the feature refcounts,
+# and can't exit until it has released them.
+sync_pool $POOL
+log_must timeout 120 zdb -d $POOL
 
 log_pass "The redaction list is consistent between sent and received datasets."
