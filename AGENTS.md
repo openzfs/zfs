@@ -117,6 +117,18 @@ zfs_scratch_dir=$(mktemp -d /var/tmp/zfs-zloop.XXXXXX) || exit 1
 - Before opening an upstream PR, push the final branch to your fork and
   wait for CI to pass for the exact PR head SHA. Supported PR workflows can
   then reuse the completed fork results.
+- Rerun only failed jobs (`gh run rerun RUN --job JOB`); a fork job left
+  failed runs again upstream. Triage QEMU failures from `summary.txt` in
+  the run's artifact, not the job log.
+- Run `.github/workflows/scripts/reuse-ci.py predict BRANCH [--pr N]`
+  before opening or updating a PR, and open it from, or push, the commit
+  that ran. Results follow the tree: rewording that commit keeps them,
+  except checkstyle's. Rebasing, a change of CI type, results older than
+  seven days or a fork `ZTS_OS_OVERRIDE` make upstream test again; see
+  "Using fork CI before opening a PR" in `.github/workflows/README.md`.
+- To update a PR, push the new commit to another fork branch and wait for
+  CI there: a push to the PR branch starts the PR run at once, and only its
+  QEMU jobs wait for fork results. Then push that commit to the PR branch.
 - Open no more than five upstream PRs per day unless agreed in advance
   with the maintainers.
 - Base ordinary PRs on `master`; use commit subject/body lines <= 72 characters
