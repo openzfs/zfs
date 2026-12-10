@@ -4676,6 +4676,16 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			return (err);
 		}
 
+		/* a non-raw receive encrypts the blocks with our own suite */
+		if (!drc->drc_raw && drro->drr_blksz > drc->drc_max_blksz) {
+			err = recv_check_fail(ERANGE, errbuf, sizeof (errbuf),
+			    "DRR_OBJECT block size %u is more than the "
+			    "destination's encryption allows; send without -L",
+			    drro->drr_blksz);
+			recv_report_stream_error(drc->drc_errors, errbuf);
+			return (err);
+		}
+
 		size = DRR_OBJECT_PAYLOAD_SIZE(drro);
 
 		if (size != 0)
@@ -5422,6 +5432,14 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 		if (!drc->drc_newfs)
 			drc->drc_keynvl = fnvlist_dup(keynvl);
 	}
+
+	/*
+	 * Read the destination's suite once, from its crypto key object, so
+	 * that the check in receive_read_record() needs no loaded key.
+	 */
+	dsl_pool_config_enter(drc->drc_ds->ds_dir->dd_pool, FTAG);
+	drc->drc_max_blksz = dsl_dataset_max_blksz(drc->drc_ds);
+	dsl_pool_config_exit(drc->drc_ds->ds_dir->dd_pool, FTAG);
 
 	if (drc->drc_featureflags & DMU_BACKUP_FEATURE_RESUMING) {
 		err = resume_check(drc, drc->drc_begin_nvl,

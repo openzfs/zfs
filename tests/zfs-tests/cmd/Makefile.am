@@ -120,6 +120,11 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/stride_dd
 
 scripts_zfs_tests_bin_PROGRAMS += %D%/threadsappend
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/vdev_set_props
+%C%_vdev_set_props_LDADD = \
+	libzfs_core.la \
+	libnvpair.la
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/ereports
 %C%_ereports_LDADD = \
 	libnvpair.la \
@@ -139,6 +144,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/edonr_test %D%/skein_test \
 %C%_blake3_test_LDADD = $(%C%_skein_test_LDADD)
 
 if BUILD_LINUX
+scripts_zfs_tests_bin_PROGRAMS += %D%/compat_ioctl
 scripts_zfs_tests_bin_PROGRAMS += %D%/getfsuuid
 scripts_zfs_tests_bin_PROGRAMS += %D%/getversion
 scripts_zfs_tests_bin_PROGRAMS += %D%/user_ns_exec

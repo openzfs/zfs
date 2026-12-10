@@ -46,6 +46,8 @@ typedef struct dmu_recv_cookie {
 	boolean_t drc_raw;
 	boolean_t drc_clone;
 	boolean_t drc_spill;
+	/* Largest block a non-raw receive can encrypt for the destination. */
+	uint64_t drc_max_blksz;
 	/* This non-raw incremental diverges the ivset of a raw lineage. */
 	boolean_t drc_ivset_diverged;
 	nvlist_t *drc_keynvl;

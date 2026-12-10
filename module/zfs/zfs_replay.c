@@ -640,6 +640,16 @@ zfs_replay_link(void *arg1, void *arg2, boolean_t byteswap)
 	return (error);
 }
 
+/*
+ * The flag that asks zfs_rename() for an exchange.  FreeBSD has its own,
+ * on the kernels that can exchange at all.
+ */
+#if defined(__linux__)
+#define	ZFS_REPLAY_RENAME_EXCHANGE	RENAME_EXCHANGE
+#elif defined(AT_RENAME_EXCHANGE)
+#define	ZFS_REPLAY_RENAME_EXCHANGE	AT_RENAME_EXCHANGE
+#endif
+
 static int
 do_zfs_replay_rename(zfsvfs_t *zfsvfs, _lr_rename_t *lr, char *sname,
     char *tname, uint64_t rflags, vattr_t *wo_vap)
@@ -647,12 +657,14 @@ do_zfs_replay_rename(zfsvfs_t *zfsvfs, _lr_rename_t *lr, char *sname,
 	znode_t *sdzp, *tdzp;
 	int error, vflg = 0;
 
-	/* Only Linux currently supports RENAME_* flags. */
+	/* Only Linux supports RENAME_* flags other than the exchange. */
 #ifdef __linux__
 	VERIFY0(rflags & ~(RENAME_EXCHANGE | RENAME_WHITEOUT));
 
 	/* wo_vap must be non-NULL iff. we're doing RENAME_WHITEOUT */
 	VERIFY_EQUIV(rflags & RENAME_WHITEOUT, wo_vap != NULL);
+#elif defined(ZFS_REPLAY_RENAME_EXCHANGE)
+	VERIFY0(rflags & ~ZFS_REPLAY_RENAME_EXCHANGE);
 #else
 	VERIFY0(rflags);
 #endif
@@ -672,8 +684,9 @@ do_zfs_replay_rename(zfsvfs_t *zfsvfs, _lr_rename_t *lr, char *sname,
 	error = zfs_rename(sdzp, sname, tdzp, tname, kcred, vflg, rflags,
 	    wo_vap);
 #else
-	error = zfs_rename(sdzp, sname, tdzp, tname, kcred, vflg, rflags,
-	    0, wo_vap);
+	/* FreeBSD takes the AT_RENAME_* flags of its own renameat2(2). */
+	error = zfs_rename(sdzp, sname, tdzp, tname, kcred, vflg, 0,
+	    (uint_t)rflags, wo_vap);
 #endif
 
 	zrele(tdzp);
@@ -702,7 +715,7 @@ zfs_replay_rename(void *arg1, void *arg2, boolean_t byteswap)
 static int
 zfs_replay_rename_exchange(void *arg1, void *arg2, boolean_t byteswap)
 {
-#ifdef __linux__
+#ifdef ZFS_REPLAY_RENAME_EXCHANGE
 	zfsvfs_t *zfsvfs = arg1;
 	lr_rename_t *lrr = arg2;
 	_lr_rename_t *lr = &lrr->lr_rename;
@@ -715,8 +728,8 @@ zfs_replay_rename_exchange(void *arg1, void *arg2, boolean_t byteswap)
 	/* sname and tname follow lr_rename_t */
 	char *sname = (char *)&lrr->lr_data[0];
 	char *tname = (char *)&lrr->lr_data[strlen(sname)+1];
-	return (do_zfs_replay_rename(zfsvfs, lr, sname, tname, RENAME_EXCHANGE,
-	    NULL));
+	return (do_zfs_replay_rename(zfsvfs, lr, sname, tname,
+	    ZFS_REPLAY_RENAME_EXCHANGE, NULL));
 #else
 	return (SET_ERROR(ENOTSUP));
 #endif

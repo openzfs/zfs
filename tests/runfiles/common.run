@@ -38,7 +38,8 @@ tests = ['alloc_class_001_pos', 'alloc_class_002_neg', 'alloc_class_003_pos',
     'alloc_class_007_pos', 'alloc_class_008_pos', 'alloc_class_009_pos',
     'alloc_class_010_pos', 'alloc_class_011_neg', 'alloc_class_012_pos',
     'alloc_class_013_pos', 'alloc_class_014_pos', 'alloc_class_015_neg',
-    'alloc_class_016_pos', 'alloc_class_017_pos', 'alloc_class_018_pos']
+    'alloc_class_016_pos', 'alloc_class_017_pos', 'alloc_class_018_pos',
+    'alloc_class_019_pos', 'alloc_class_020_pos']
 tags = ['functional', 'alloc_class']
 
 [tests/functional/anyraid]
@@ -235,8 +236,9 @@ tests = ['zfs_create_001_pos', 'zfs_create_002_pos', 'zfs_create_003_pos',
     'zfs_create_007_pos', 'zfs_create_008_neg', 'zfs_create_009_neg',
     'zfs_create_010_neg', 'zfs_create_011_pos', 'zfs_create_012_pos',
     'zfs_create_013_pos', 'zfs_create_014_pos', 'zfs_create_015_pos',
-    'zfs_create_encrypted', 'zfs_create_crypt_combos', 'zfs_create_dryrun',
-    'zfs_create_nomount', 'zfs_create_refreserv', 'zfs_create_verbose']
+    'zfs_create_encrypted', 'zfs_create_crypt_ccm_blksz',
+    'zfs_create_crypt_combos', 'zfs_create_dryrun', 'zfs_create_nomount',
+    'zfs_create_refreserv', 'zfs_create_verbose']
 tags = ['functional', 'cli_root', 'zfs_create']
 
 [tests/functional/cli_root/zpool_prefetch]
@@ -732,7 +734,8 @@ tags = ['functional', 'cli_user', 'zpool_status']
 tests = ['compress_001_pos', 'compress_002_pos', 'compress_003_pos',
     'compress_004_pos',
     'l2arc_compressed_arc', 'l2arc_compressed_arc_disabled',
-    'l2arc_encrypted', 'l2arc_encrypted_no_compressed_arc']
+    'l2arc_encrypted', 'l2arc_encrypted_no_compressed_arc',
+    'l2arc_encrypted_recompress']
 tags = ['functional', 'compression']
 
 [tests/functional/cp_files]
@@ -818,6 +821,12 @@ tags = ['functional', 'failmode']
 tests = ['fallocate_punch-hole']
 tags = ['functional', 'fallocate']
 
+[tests/functional/fault]
+tests = ['suspend_resume_reexecute']
+pre =
+post =
+tags = ['functional', 'fault']
+
 [tests/functional/features/async_destroy]
 tests = ['async_destroy_001_pos']
 tags = ['functional', 'features', 'async_destroy']
@@ -831,7 +840,8 @@ tags = ['functional', 'features', 'large_dnode']
 tests = ['gang_blocks_001_pos', 'gang_blocks_redundant',
     'gang_blocks_ddt_copies', 'gang_blocks_dyn_header_pos',
     'gang_blocks_dyn_header_neg', 'gang_blocks_dyn_header_import',
-    'gang_blocks_dyn_multi', 'gang_blocks_special_fallback',
+    'gang_blocks_dyn_multi', 'gang_blocks_min_alloc',
+    'gang_blocks_special_fallback',
     'gang_blocks_scrub_copies',
     'gang_blocks_degraded_vdev']
 tags = ['functional', 'gang_blocks']
@@ -1035,7 +1045,9 @@ tests = ['removal_all_vdev', 'removal_cancel', 'removal_check_space',
     'remove_mirror', 'remove_mirror_sanity', 'remove_raidz',
     'remove_indirect', 'remove_attach_mirror', 'removal_reservation',
     'removal_with_hole', 'removal_with_missing_log',
-    'removal_with_resilver']
+    'removal_with_resilver', 'removal_scrub_after_replace',
+    'removal_spare_damage', 'removal_split_resilver',
+    'removal_with_rebuild', 'removal_with_split_damage']
 tags = ['functional', 'removal']
 
 [tests/functional/rename_dirs]
@@ -1047,9 +1059,9 @@ tests = ['attach_import', 'attach_multiple', 'attach_rebuild',
     'attach_resilver', 'attach_resilver_sit_out', 'detach',
     'rebuild_disabled_feature', 'rebuild_draid_speculative',
     'rebuild_multiple', 'rebuild_online_leaf', 'rebuild_raidz',
-    'replace_import', 'replace_rebuild', 'replace_resilver',
-    'replace_resilver_sit_out', 'resilver_restart_001',
-    'resilver_restart_002', 'scrub_cancel']
+    'rebuild_reopen', 'replace_import', 'replace_rebuild', 'replace_resilver',
+    'replace_resilver_sit_out', 'resilver_restart_001', 'resilver_restart_002',
+    'scrub_cancel']
 tags = ['functional', 'replacement']
 
 [tests/functional/reservation]
@@ -1130,9 +1142,10 @@ tests = ['slog_001_pos', 'slog_002_pos', 'slog_003_pos', 'slog_004_pos',
     'slog_009_neg', 'slog_010_neg', 'slog_011_neg', 'slog_012_neg',
     'slog_013_pos', 'slog_014_pos', 'slog_015_neg', 'slog_replay_fs_001',
     'slog_replay_fs_002', 'slog_replay_fs_split_truncate',
-    'slog_replay_fs_split_write', 'slog_replay_indirect_eof',
-    'slog_replay_indirect_order', 'slog_replay_lwb_error',
-    'slog_replay_volume', 'slog_replay_volume_split_boundary',
+    'slog_replay_fs_split_write', 'slog_replay_fs_xattr_dir',
+    'slog_replay_indirect_eof', 'slog_replay_indirect_order',
+    'slog_replay_lwb_error', 'slog_replay_volume',
+    'slog_replay_volume_split_boundary',
     'slog_replay_volume_split_write', 'slog_016_pos',
     'slog_indirect_shared_error']
 tags = ['functional', 'slog']
@@ -1161,7 +1174,7 @@ tests = ['sparse_001_pos']
 tags = ['functional', 'sparse']
 
 [tests/functional/stat]
-tests = ['stat_001_pos', 'statx_dioalign']
+tests = ['stat_001_pos', 'statx_dioalign', 'statx_dioreadalign']
 tags = ['functional', 'stat']
 
 [tests/functional/suid]
@@ -1286,8 +1299,8 @@ tags = ['functional', 'zvol', 'zvol_cli']
 
 [tests/functional/zvol/zvol_misc]
 tests = ['zvol_misc_002_pos', 'zvol_misc_hierarchy', 'zvol_misc_rename_inuse',
-    'zvol_misc_snapdev', 'zvol_misc_trim', 'zvol_misc_volmode',
-    'zvol_misc_volmode_race', 'zvol_misc_zil']
+    'zvol_misc_snapdev', 'zvol_misc_snapdev_held', 'zvol_misc_trim',
+    'zvol_misc_volmode', 'zvol_misc_volmode_race', 'zvol_misc_zil']
 tags = ['functional', 'zvol', 'zvol_misc']
 
 [tests/functional/zvol/zvol_stress]

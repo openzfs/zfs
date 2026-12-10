@@ -191,9 +191,9 @@ Available via `specific_os` or `ZTS_OS_OVERRIDE`:
 - `zfs-arm.yml`: ARM build on `ubuntu-24.04-arm`
 - `zloop.yml`: host-side zloop
 - `labels.yml`: maintains PR labels:
-  - status labels, and every 3 hours `Status: Revision Needed` on PRs
-    other than drafts whose head a reviewer with write access has asked to
-    change
+  - status labels, and every 3 hours `Status: Changes Requested`, which
+    replaces `Status: Revision Needed`, on PRs other than drafts whose head
+    a reviewer with write access has asked to change
   - review labels, every 3 hours, from the reviews of the code a PR has
     now by others than its author and bots: `Status: Maintainer Reviewed`
     or `Status: Maintainer Approved` for a reviewer who can push to the
@@ -207,10 +207,18 @@ Available via `specific_os` or `ZTS_OS_OVERRIDE`:
     `Status: Maintainer Approved` replaces `Status: Accepted`: a
     maintainer can still add it by hand to accept a PR, and then only such
     a push removes it
-  - `Status: Code Review Needed` goes, on PRs other than drafts, once
-    a PR carries `Status: Maintainer Approved` or `Status: Revision Needed`,
-    unless someone other than a bot added it last; it comes back when the
+  - `Status: Review Needed`, which replaces `Status: Code Review Needed`,
+    goes, on PRs other than drafts, once a PR carries
+    `Status: Maintainer Approved` or `Status: Changes Requested`, unless
+    someone other than a bot added it last; it comes back when the
     approval goes, from a review or a push, and no revision is needed
+  - `Status: Re-review Needed`, on PRs other than drafts that were
+    reviewed and have changed since: a push that removes the review labels
+    adds it, and so does marking ready for review a PR without review
+    labels whose reviews by others than its author and bots are all of
+    other commits than its head.  It goes when the PR becomes a draft, and
+    every 3 hours once a review of the code the PR has now comes in,
+    unless someone other than a bot added it last
   - size labels, from the lines each PR changes
   - `Component: CI`, `Component: Test Suite`, `Type: Documentation` and
     `Type: Building`, for PRs that change only CI, tests, documentation or

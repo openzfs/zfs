@@ -63,6 +63,10 @@ tags = ['functional', 'chattr']
 tests = ['zfs_003_neg']
 tags = ['functional', 'cli_root', 'zfs']
 
+[tests/functional/cli_root/zfs_load-key:Linux]
+tests = ['zfs_load-key_initramfs']
+tags = ['functional', 'cli_root', 'zfs_load-key']
+
 [tests/functional/cli_root/zfs_mount:Linux]
 tests = ['zfs_mount_006_pos', 'zfs_mount_008_pos', 'zfs_mount_013_pos',
     'zfs_mount_014_neg', 'zfs_multi_mount']
@@ -141,7 +145,8 @@ tests = ['events_001_pos', 'events_002_pos', 'zed_rc_filter', 'zed_fd_spill',
     'zed_cksum_reported', 'zed_cksum_config', 'zed_io_config',
     'zed_slow_io', 'zed_slow_io_many_vdevs', 'zed_diagnose_multiple',
     'zed_synchronous_zedlet', 'slow_vdev_sit_out', 'slow_vdev_sit_out_neg',
-    'slow_vdev_degraded_sit_out', 'vdev_add_event']
+    'slow_vdev_degraded_sit_out', 'vdev_add_event', 'zed_reaper_stop',
+    'zed_zedlet_reap']
 tags = ['functional', 'events']
 
 [tests/functional/failmode:Linux]
@@ -162,6 +167,7 @@ tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
     'decompress_fault', 'fault_limits', 'scrub_after_resilver',
     'suspend_on_probe_errors', 'suspend_resume_single', 'suspend_draid_fgroups',
     'suspend_txg_sync_idle', 'suspend_zil_keep_first',
+    'write_reexecute_no_errlog',
     'zpool_status_-s']
 tags = ['functional', 'fault']
 
@@ -230,7 +236,7 @@ tags = ['functional', 'procfs']
 [tests/functional/projectquota:Linux]
 tests = ['defaultprojectquota_001_pos', 'defaultprojectquota_005_pos',
     'projectid_001_pos', 'projectid_002_pos', 'projectid_003_pos',
-    'projectid_004_pos',
+    'projectid_004_pos', 'projectid_005_pos',
     'projectquota_001_pos', 'projectquota_003_pos', 'projectquota_006_pos',
     'projectspace_001_pos', 'projectspace_002_pos', 'projectspace_003_pos',
     'projectspace_004_pos', 'projectspace_005_pos', 'projecttree_001_pos']

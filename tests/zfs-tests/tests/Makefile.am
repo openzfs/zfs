@@ -503,6 +503,8 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/alloc_class/alloc_class_016_pos.ksh \
 	functional/alloc_class/alloc_class_017_pos.ksh \
 	functional/alloc_class/alloc_class_018_pos.ksh \
+	functional/alloc_class/alloc_class_019_pos.ksh \
+	functional/alloc_class/alloc_class_020_pos.ksh \
 	functional/alloc_class/cleanup.ksh \
 	functional/alloc_class/setup.ksh \
 	functional/anyraid/anyraid_checkpoint.ksh \
@@ -830,6 +832,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/cli_root/zfs_create/zfs_create_013_pos.ksh \
 	functional/cli_root/zfs_create/zfs_create_014_pos.ksh \
 	functional/cli_root/zfs_create/zfs_create_015_pos.ksh \
+	functional/cli_root/zfs_create/zfs_create_crypt_ccm_blksz.ksh \
 	functional/cli_root/zfs_create/zfs_create_crypt_combos.ksh \
 	functional/cli_root/zfs_create/zfs_create_dryrun.ksh \
 	functional/cli_root/zfs_create/zfs_create_encrypted.ksh \
@@ -902,6 +905,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/cli_root/zfs_load-key/zfs_load-key_all.ksh \
 	functional/cli_root/zfs_load-key/zfs_load-key_file.ksh \
 	functional/cli_root/zfs_load-key/zfs_load-key_https.ksh \
+	functional/cli_root/zfs_load-key/zfs_load-key_initramfs.ksh \
 	functional/cli_root/zfs_load-key/zfs_load-key.ksh \
 	functional/cli_root/zfs_load-key/zfs_load-key_location.ksh \
 	functional/cli_root/zfs_load-key/zfs_load-key_noop.ksh \
@@ -1656,6 +1660,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/compression/l2arc_compressed_arc.ksh \
 	functional/compression/l2arc_encrypted.ksh \
 	functional/compression/l2arc_encrypted_no_compressed_arc.ksh \
+	functional/compression/l2arc_encrypted_recompress.ksh \
 	functional/compression/setup.ksh \
 	functional/cp_files/cleanup.ksh \
 	functional/cp_files/cp_files_001_pos.ksh \
@@ -1772,9 +1777,11 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/events/zed_fd_spill.ksh \
 	functional/events/zed_io_config.ksh \
 	functional/events/zed_rc_filter.ksh \
+	functional/events/zed_reaper_stop.ksh \
 	functional/events/zed_slow_io.ksh \
 	functional/events/zed_slow_io_many_vdevs.ksh \
 	functional/events/zed_synchronous_zedlet.ksh \
+	functional/events/zed_zedlet_reap.ksh \
 	functional/exec/cleanup.ksh \
 	functional/exec/exec_001_pos.ksh \
 	functional/exec/exec_002_neg.ksh \
@@ -1826,10 +1833,12 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/fault/fault_limits.ksh \
 	functional/fault/scrub_after_resilver.ksh \
 	functional/fault/suspend_on_probe_errors.ksh \
+	functional/fault/suspend_resume_reexecute.ksh \
 	functional/fault/suspend_resume_single.ksh \
 	functional/fault/suspend_txg_sync_idle.ksh \
 	functional/fault/suspend_zil_keep_first.ksh \
 	functional/fault/suspend_draid_fgroups.ksh \
+	functional/fault/write_reexecute_no_errlog.ksh \
 	functional/fault/setup.ksh \
 	functional/fault/zpool_status_-s.ksh \
 	functional/features/async_destroy/async_destroy_001_pos.ksh \
@@ -1857,6 +1866,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/gang_blocks/gang_blocks_dyn_header_import.ksh \
 	functional/gang_blocks/gang_blocks_dyn_header_pos.ksh \
 	functional/gang_blocks/gang_blocks_dyn_multi.ksh \
+	functional/gang_blocks/gang_blocks_min_alloc.ksh \
 	functional/gang_blocks/setup.ksh \
 	functional/getfsuuid/cleanup.ksh \
 	functional/getfsuuid/getfsuuid_001_pos.ksh \
@@ -2081,6 +2091,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/projectquota/projectid_002_pos.ksh \
 	functional/projectquota/projectid_003_pos.ksh \
 	functional/projectquota/projectid_004_pos.ksh \
+	functional/projectquota/projectid_005_pos.ksh \
 	functional/projectquota/projectquota_001_pos.ksh \
 	functional/projectquota/projectquota_002_pos.ksh \
 	functional/projectquota/projectquota_003_pos.ksh \
@@ -2220,6 +2231,9 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/removal/removal_reservation.ksh \
 	functional/removal/removal_resume_export.ksh \
 	functional/removal/removal_sanity.ksh \
+	functional/removal/removal_scrub_after_replace.ksh \
+	functional/removal/removal_spare_damage.ksh \
+	functional/removal/removal_split_resilver.ksh \
 	functional/removal/removal_with_add.ksh \
 	functional/removal/removal_with_create_fs.ksh \
 	functional/removal/removal_with_dedup.ksh \
@@ -2230,12 +2244,14 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/removal/removal_with_hole.ksh \
 	functional/removal/removal_with_missing_log.ksh \
 	functional/removal/removal_with_indirect.ksh \
+	functional/removal/removal_with_rebuild.ksh \
 	functional/removal/removal_with_remove.ksh \
 	functional/removal/removal_with_resilver.ksh \
 	functional/removal/removal_with_scrub.ksh \
 	functional/removal/removal_with_send.ksh \
 	functional/removal/removal_with_send_recv.ksh \
 	functional/removal/removal_with_snapshot.ksh \
+	functional/removal/removal_with_split_damage.ksh \
 	functional/removal/removal_with_write.ksh \
 	functional/removal/removal_with_zdb.ksh \
 	functional/removal/removal_with_zil.ksh \
@@ -2265,6 +2281,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/replacement/rebuild_multiple.ksh \
 	functional/replacement/rebuild_online_leaf.ksh \
 	functional/replacement/rebuild_raidz.ksh \
+	functional/replacement/rebuild_reopen.ksh \
 	functional/replacement/replace_import.ksh \
 	functional/replacement/replace_rebuild.ksh \
 	functional/replacement/replace_resilver.ksh \
@@ -2443,6 +2460,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/slog/slog_replay_fs_002.ksh \
 	functional/slog/slog_replay_fs_split_truncate.ksh \
 	functional/slog/slog_replay_fs_split_write.ksh \
+	functional/slog/slog_replay_fs_xattr_dir.ksh \
 	functional/slog/slog_replay_indirect_eof.ksh \
 	functional/slog/slog_replay_indirect_order.ksh \
 	functional/slog/slog_replay_lwb_error.ksh \
@@ -2509,6 +2527,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/stat/setup.ksh \
 	functional/stat/stat_001_pos.ksh \
 	functional/stat/statx_dioalign.ksh \
+	functional/stat/statx_dioreadalign.ksh \
 	functional/syncfs/syncfs_suspend.ksh \
 	functional/suid/cleanup.ksh \
 	functional/suid/setup.ksh \
@@ -2725,6 +2744,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/zvol/zvol_misc/zvol_misc_rename_open.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_write.ksh \
 	functional/zvol/zvol_misc/zvol_misc_snapdev.ksh \
+	functional/zvol/zvol_misc/zvol_misc_snapdev_held.ksh \
 	functional/zvol/zvol_misc/zvol_misc_trim.ksh \
 	functional/zvol/zvol_misc/zvol_misc_volmode.ksh \
 	functional/zvol/zvol_misc/zvol_misc_volmode_race.ksh \

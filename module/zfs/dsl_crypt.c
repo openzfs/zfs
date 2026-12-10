@@ -1183,6 +1183,50 @@ dsl_dir_get_crypt(dsl_dir_t *dd, uint64_t *crypt)
 	    DSL_CRYPTO_KEY_CRYPTO_SUITE, 8, 1, crypt));
 }
 
+/*
+ * Return the largest block size that the encryption suite of dataset ds
+ * can encrypt in one operation.  It reads the suite from the dataset's
+ * crypto key object, so the key need not be loaded.  If the suite cannot
+ * be read, return a size that every suite can encrypt.
+ */
+uint64_t
+dsl_dataset_max_blksz(dsl_dataset_t *ds)
+{
+	uint64_t crypt;
+
+	ASSERT(dsl_pool_config_held(ds->ds_dir->dd_pool));
+
+	if (dsl_dir_get_crypt(ds->ds_dir, &crypt) != 0)
+		return (SPA_OLD_MAXBLOCKSIZE);
+	return (zio_crypt_max_blksz(crypt));
+}
+
+/*
+ * Refuse a volume block size that the encryption suite of dataset dsname
+ * cannot encrypt in one operation.
+ */
+int
+dsl_crypto_check_blksz(const char *dsname, uint64_t blksz)
+{
+	dsl_pool_t *dp;
+	dsl_dataset_t *ds;
+	int ret;
+
+	ret = dsl_pool_hold(dsname, FTAG, &dp);
+	if (ret != 0)
+		return (ret);
+
+	ret = dsl_dataset_hold(dp, dsname, FTAG, &ds);
+	if (ret == 0) {
+		if (blksz > dsl_dataset_max_blksz(ds))
+			ret = SET_ERROR(ZFS_ERR_BADPROP);
+		dsl_dataset_rele(ds, FTAG);
+	}
+
+	dsl_pool_rele(dp, FTAG);
+	return (ret);
+}
+
 static void
 dsl_crypto_key_sync_impl(objset_t *mos, uint64_t dckobj, uint64_t crypt,
     uint64_t root_ddobj, uint64_t guid, uint8_t *iv, uint8_t *mac,
@@ -1877,6 +1921,9 @@ dsl_dataset_promote_crypt_sync(dsl_dir_t *target, dsl_dir_t *origin,
 	dsl_pool_t *dp = target->dd_pool;
 	dsl_dataset_t *targetds;
 	dsl_dataset_t *originds;
+	dsl_wrapping_key_t wkey_search;
+	dsl_wrapping_key_t *wkey;
+	avl_index_t where;
 	char *keylocation;
 
 	if (origin->dd_crypto_obj == 0)
@@ -1913,6 +1960,24 @@ dsl_dataset_promote_crypt_sync(dsl_dir_t *target, dsl_dir_t *origin,
 	rw_enter(&dp->dp_spa->spa_keystore.sk_wkeys_lock, RW_WRITER);
 	spa_keystore_change_key_sync_impl(rddobj, origin->dd_object,
 	    target->dd_object, NULL, B_FALSE, tx);
+
+	/*
+	 * The keystore indexes wrapping keys by their encryption root's ddobj.
+	 * Promote has just moved the root from origin to target, so the
+	 * in-memory entry has to move with it. Otherwise every later lookup
+	 * resolves the new root, finds no wrapping key, and reports the key as
+	 * unavailable even though it is loaded.
+	 */
+	wkey_search.wk_ddobj = origin->dd_object;
+	wkey = avl_find(&dp->dp_spa->spa_keystore.sk_wkeys, &wkey_search, NULL);
+	if (wkey != NULL) {
+		avl_remove(&dp->dp_spa->spa_keystore.sk_wkeys, wkey);
+		wkey->wk_ddobj = target->dd_object;
+		VERIFY(!avl_find(&dp->dp_spa->spa_keystore.sk_wkeys, wkey,
+		    &where));
+		avl_insert(&dp->dp_spa->spa_keystore.sk_wkeys, wkey, where);
+	}
+
 	rw_exit(&dp->dp_spa->spa_keystore.sk_wkeys_lock);
 
 	dsl_dataset_rele(targetds, FTAG);

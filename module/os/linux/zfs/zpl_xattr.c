@@ -505,11 +505,19 @@ zpl_xattr_set_dir(struct inode *ip, const char *name, const void *value,
 
 	ASSERT(xzp != NULL);
 
-	error = -zfs_freesp(xzp, 0, 0, xattr_mode, TRUE);
-	if (error)
-		goto out;
+	/*
+	 * Only the owner is fsync()ed, which commits only its own async
+	 * itxs.  Log the truncate and the write as sync, as zfs_open()
+	 * does for an O_SYNC open.
+	 */
+	if (atomic_inc_32_nv(&xzp->z_sync_cnt) == 1)
+		zil_async_to_sync(ZTOZSB(xzp)->z_log, xzp->z_id);
 
-	error = -zfs_write_simple(xzp, value, size, pos, NULL);
+	error = -zfs_freesp(xzp, 0, 0, xattr_mode, TRUE);
+	if (error == 0)
+		error = -zfs_write_simple(xzp, value, size, pos, NULL);
+
+	atomic_dec_32(&xzp->z_sync_cnt);
 out:
 	if (error == 0) {
 		zpl_inode_set_ctime_to_ts(ip, current_time(ip));

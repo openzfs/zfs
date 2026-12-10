@@ -44,6 +44,7 @@ sym:
 	.size	sym, . - sym
 
 
+/* The setjmp/longjmp save area must match JMP_BUF_CNT in ldo.c. */
 ENTRY(setjmp)
 	/* Store the stack pointer */
 	mov	x8, sp

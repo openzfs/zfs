@@ -3003,10 +3003,23 @@ zio_reexecute(void *arg)
 
 	/*
 	 * Now that all children have been reexecuted, execute the parent.
-	 * We don't reexecute "The Godfather" I/O here as it's the
-	 * responsibility of the caller to wait on it.
+	 *
+	 * A "Godfather" I/O is never a child, so we get here with one only
+	 * at the top of a reexecution, in one of two ways:
+	 *
+	 * - zio_resume() reexecutes the pool's suspend root.  That has never
+	 *   been executed, so io_executor is NULL.  zio_resume() executes it
+	 *   with zio_wait() next, so we must not execute it here.
+	 *
+	 * - zio_done() reexecutes a Godfather because some of its children
+	 *   must be reexecuted at once.  It has been executed but has not
+	 *   completed, so io_executor is set, and its waiter will wait
+	 *   forever unless we execute it again here.
+	 *
+	 * We don't need io_lock to read io_executor: nothing else executes
+	 * or completes the Godfather until we execute it below.
 	 */
-	if (!(pio->io_flags & ZIO_FLAG_GODFATHER)) {
+	if (!(pio->io_flags & ZIO_FLAG_GODFATHER) || pio->io_executor != NULL) {
 		pio->io_queued_timestamp = gethrtime();
 		__zio_execute(pio);
 	}
@@ -6232,20 +6245,6 @@ zio_done(zio_t *zio)
 				mutex_exit(&zio->io_vd->vdev_stat_lock);
 			}
 		}
-
-		if ((zio->io_error == EIO || !(zio->io_flags &
-		    (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_PROPAGATE))) &&
-		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
-		    zio == zio->io_logical) {
-			/*
-			 * For logical I/O requests, tell the SPA to log the
-			 * error and generate a logical data ereport.
-			 */
-			spa_log_error(zio->io_spa, &zio->io_bookmark,
-			    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
-			(void) zfs_ereport_post(FM_EREPORT_ZFS_DATA,
-			    zio->io_spa, NULL, &zio->io_bookmark, zio, 0);
-		}
 	}
 
 	if (zio->io_error && zio == zio->io_logical) {
@@ -6285,6 +6284,29 @@ zio_done(zio_t *zio)
 		 * to send out preliminary ereports before we suspend
 		 * processing.
 		 */
+
+		/*
+		 * Tell the SPA to log the error and generate a logical data
+		 * ereport, unless the same data will be written again: by
+		 * this write, reexecuted, or, for a dmu_sync() write, by the
+		 * txg the ZIL then waits for.  A write that suspends the pool
+		 * is written again only if the pool resumes, so it still
+		 * posts the data ereport, but stays out of the error log.
+		 */
+		if ((zio->io_error == EIO || !(zio->io_flags &
+		    (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_PROPAGATE))) &&
+		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
+		    !(IO_IS_ALLOCATING(zio) &&
+		    ((zio->io_post & ZIO_POST_REEXECUTE) ||
+		    (zio->io_flags & ZIO_FLAG_ZILWRITE)))) {
+			if (!(IO_IS_ALLOCATING(zio) &&
+			    (zio->io_post & ZIO_POST_SUSPEND))) {
+				spa_log_error(zio->io_spa, &zio->io_bookmark,
+				    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
+			}
+			(void) zfs_ereport_post(FM_EREPORT_ZFS_DATA,
+			    zio->io_spa, NULL, &zio->io_bookmark, zio, 0);
+		}
 	}
 
 	/*

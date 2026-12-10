@@ -76,7 +76,8 @@ static intptr_t stack_remaining(void) {
 #elif defined(__powerpc__)
 #define	JMP_BUF_CNT	26
 #elif defined(__aarch64__)
-#define	JMP_BUF_CNT	64
+/* setjmp_aarch64.S saves sp and x19-x30: 13 8-byte slots */
+#define	JMP_BUF_CNT	13
 #elif defined(__arm__)
 #define	JMP_BUF_CNT	65
 #elif defined(__mips__)
