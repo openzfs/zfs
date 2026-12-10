@@ -51,7 +51,8 @@
 # 7. Do it for the second child of a mirror when both children are damaged
 #    in different segments of every block and the scrub tries few of the
 #    combinations of segments, so that it can't reconstruct some blocks.
-#    Check that the file can be read once all combinations are tried.
+#    Check that the old leaf stays until a scrub that tries all
+#    combinations reads every block, and that the file can then be read.
 #
 verify_runnable "global"
 
@@ -158,6 +159,21 @@ function scrub_during_replace # old new [command [args]]
 	#
 	log_must mv $VDEV_HIDDEN $new
 	log_must zpool scrub $TESTPOOL
+
+	if [[ -n "$SCRUB_UNREPAIRED" ]]; then
+		#
+		# The new vdev keeps the txgs of the blocks that the scrub
+		# couldn't reconstruct in its DTL, so the old leaf stays until
+		# a scrub that tries all combinations reads them.
+		#
+		log_must zpool wait -t scrub,resilver $TESTPOOL
+		log_mustnot eval \
+		    "zpool status $TESTPOOL | grep -q 'with 0 errors'"
+		log_must vdevs_in_pool $TESTPOOL $old
+		log_must set_tunable32 RECONSTRUCT_INDIRECT_COMBINATIONS_MAX \
+		    $ORIG_COMBINATIONS_MAX
+		log_must zpool scrub $TESTPOOL
+	fi
 
 	log_must zpool wait -t scrub,resilver,replace $TESTPOOL
 	# A scheduled resilver would have run instead of the scrub.
@@ -277,10 +293,9 @@ SPLIT_POOL_SPREAD=""
 log_note "Replace the second child of a mirror when blocks can't be" \
     "reconstructed"
 setup_split_pool mirror $VDEV_B1 $VDEV_B2
+SCRUB_UNREPAIRED=1
 scrub_during_replace $VDEV_B2 $VDEV_NEW damage_mirror_and_limit
-log_must set_tunable32 RECONSTRUCT_INDIRECT_COMBINATIONS_MAX \
-    $ORIG_COMBINATIONS_MAX
-log_mustnot eval "zpool status $TESTPOOL | grep -q 'with 0 errors'"
+SCRUB_UNREPAIRED=""
 check_new_copy
 
 log_pass "A scrub instead of a resilver writes split blocks of a removed" \
