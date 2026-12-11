@@ -7212,6 +7212,25 @@ collect_list_stats(zpool_handle_t *zhp, const char *name, nvlist_t *nv,
 			case ZPOOL_PROP_NAME:
 				break;
 
+			/*
+			 * A user property or a feature has no value on a
+			 * vdev, and no entry in the property table to size
+			 * its column from.
+			 */
+			case ZPROP_USERPROP:
+				if (cb->cb_json) {
+					(void) zprop_nvlist_one_property(
+					    pl->pl_user_prop, "-",
+					    ZPROP_SRC_NONE, NULL, NULL, props,
+					    cb->cb_json_as_int);
+				} else if (scripted) {
+					(void) fputs("\t-", stdout);
+				} else {
+					(void) printf("  %*s",
+					    (int)pl->pl_width, "-");
+				}
+				break;
+
 			default:
 				collect_vdev_prop(pl->pl_prop, 0,
 				    NULL, scripted, B_FALSE, format,
