@@ -998,7 +998,7 @@ typedef struct spare_cbdata {
 	zpool_handle_t	*cb_zhp;
 } spare_cbdata_t;
 
-static boolean_t
+static nvlist_t *
 find_vdev(nvlist_t *nv, uint64_t search)
 {
 	uint64_t guid;
@@ -1007,16 +1007,18 @@ find_vdev(nvlist_t *nv, uint64_t search)
 
 	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &guid) == 0 &&
 	    search == guid)
-		return (B_TRUE);
+		return (nv);
 
 	if (nvlist_lookup_nvlist_array(nv, ZPOOL_CONFIG_CHILDREN,
 	    &child, &children) == 0) {
-		for (c = 0; c < children; c++)
-			if (find_vdev(child[c], search))
-				return (B_TRUE);
+		for (c = 0; c < children; c++) {
+			nvlist_t *found = find_vdev(child[c], search);
+			if (found != NULL)
+				return (found);
+		}
 	}
 
-	return (B_FALSE);
+	return (NULL);
 }
 
 static int
@@ -1029,7 +1031,7 @@ find_spare(zpool_handle_t *zhp, void *data)
 	verify(nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE,
 	    &nvroot) == 0);
 
-	if (find_vdev(nvroot, cbp->cb_guid)) {
+	if (find_vdev(nvroot, cbp->cb_guid) != NULL) {
 		cbp->cb_zhp = zhp;
 		return (1);
 	}
@@ -5164,6 +5166,13 @@ print_one_stat(uint64_t value, enum zfs_nicenum_format format,
 		print_stat_color(buf, column_size);
 }
 
+/* Removing a child can reduce its parent's cumulative I/O counters. */
+static uint64_t
+iostat_delta(uint64_t current, uint64_t previous)
+{
+	return (current >= previous ? current - previous : 0);
+}
+
 /*
  * Calculate the default vdev stats
  *
@@ -5178,10 +5187,12 @@ calc_default_iostats(vdev_stat_t *oldvs, vdev_stat_t *newvs,
 
 	memcpy(calcvs, newvs, sizeof (*calcvs));
 	for (i = 0; i < ARRAY_SIZE(calcvs->vs_ops); i++)
-		calcvs->vs_ops[i] = (newvs->vs_ops[i] - oldvs->vs_ops[i]);
+		calcvs->vs_ops[i] = iostat_delta(newvs->vs_ops[i],
+		    oldvs->vs_ops[i]);
 
 	for (i = 0; i < ARRAY_SIZE(calcvs->vs_bytes); i++)
-		calcvs->vs_bytes[i] = (newvs->vs_bytes[i] - oldvs->vs_bytes[i]);
+		calcvs->vs_bytes[i] = iostat_delta(newvs->vs_bytes[i],
+		    oldvs->vs_bytes[i]);
 }
 
 /*
@@ -5282,8 +5293,10 @@ calc_and_alloc_stats_ex(const char **names, unsigned int len, nvlist_t *oldnv,
 		if (oldnvx) {
 			verify(nvpair64_to_stat_array(oldnvx, names[j],
 			    &oldnva[j]) == 0);
-			for (i = 0; i < oldnva[j].count; i++)
-				calcnva[j].data[i] -= oldnva[j].data[i];
+			uint_t common = MIN(newnva[j].count, oldnva[j].count);
+			for (i = 0; i < common; i++)
+				calcnva[j].data[i] = iostat_delta(
+				    newnva[j].data[i], oldnva[j].data[i]);
 		}
 	}
 	free(newnva);
@@ -5578,6 +5591,40 @@ static const char *const class_name[] = {
 };
 
 /*
+ * Vdevs usually stay in the same slot. After a detach, the remaining
+ * children may move, or a leaf may replace the old node at that slot.
+ * A new child's first sample establishes its baseline.
+ */
+static nvlist_t *
+previous_vdev(nvlist_t *parent, const char *array, uint_t slot, nvlist_t *nv)
+{
+	nvlist_t **children;
+	uint_t count;
+
+	if (parent == NULL)
+		return (NULL);
+
+	if (nvlist_lookup_nvlist_array(parent, array, &children, &count) != 0)
+		return (nv);
+
+	uint64_t guid = fnvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID);
+
+	if (slot < count) {
+		nvlist_t *found = find_vdev(children[slot], guid);
+		if (found != NULL)
+			return (found);
+	}
+
+	for (uint_t i = 0; i < count; i++) {
+		if (fnvlist_lookup_uint64(children[i], ZPOOL_CONFIG_GUID) ==
+		    guid)
+			return (children[i]);
+	}
+
+	return (nv);
+}
+
+/*
  * Print out all the statistics for the given vdev.  This can either be the
  * toplevel configuration, or called recursively.  If 'name' is NULL, then this
  * is a verbose output, and we don't want to display the toplevel pool stats.
@@ -5588,8 +5635,8 @@ static unsigned int
 print_vdev_stats(zpool_handle_t *zhp, const char *name, nvlist_t *oldnv,
     nvlist_t *newnv, iostat_cbdata_t *cb, int depth)
 {
-	nvlist_t **oldchild, **newchild;
-	uint_t c, children, oldchildren;
+	nvlist_t **newchild;
+	uint_t c, children;
 	vdev_stat_t *oldvs, *newvs, *calcvs;
 	vdev_stat_t zerovs = { 0 };
 	char *vname;
@@ -5603,9 +5650,18 @@ print_vdev_stats(zpool_handle_t *zhp, const char *name, nvlist_t *oldnv,
 
 	calcvs = safe_malloc(sizeof (*calcvs));
 
+	verify(nvlist_lookup_uint64_array(newnv, ZPOOL_CONFIG_VDEV_STATS,
+	    (uint64_t **)&newvs, &c) == 0);
 	if (oldnv != NULL) {
 		verify(nvlist_lookup_uint64_array(oldnv,
 		    ZPOOL_CONFIG_VDEV_STATS, (uint64_t **)&oldvs, &c) == 0);
+		/* A top-level vdev can inherit its removed parent's GUID. */
+		if (newvs->vs_timestamp < oldvs->vs_timestamp ||
+		    strcmp(fnvlist_lookup_string(oldnv, ZPOOL_CONFIG_TYPE),
+		    fnvlist_lookup_string(newnv, ZPOOL_CONFIG_TYPE)) != 0) {
+			oldnv = newnv;
+			oldvs = newvs;
+		}
 	} else {
 		oldvs = &zerovs;
 	}
@@ -5629,9 +5685,6 @@ print_vdev_stats(zpool_handle_t *zhp, const char *name, nvlist_t *oldnv,
 		goto children;
 	}
 
-
-	verify(nvlist_lookup_uint64_array(newnv, ZPOOL_CONFIG_VDEV_STATS,
-	    (uint64_t **)&newvs, &c) == 0);
 
 	/*
 	 * Print the vdev name unless it's is a histogram.  Histograms
@@ -5704,14 +5757,6 @@ children:
 	    &newchild, &children) != 0)
 		return (ret);
 
-	if (oldnv) {
-		if (nvlist_lookup_nvlist_array(oldnv, ZPOOL_CONFIG_CHILDREN,
-		    &oldchild, &oldchildren) != 0)
-			return (ret);
-
-		children = MIN(oldchildren, children);
-	}
-
 	/*
 	 * print normal top-level devices
 	 */
@@ -5732,8 +5777,10 @@ children:
 
 		vname = zpool_vdev_name(g_zfs, zhp, newchild[c],
 		    cb->cb_vdevs.cb_name_flags | VDEV_NAME_TYPE_ID);
-		ret += print_vdev_stats(zhp, vname, oldnv ? oldchild[c] : NULL,
-		    newchild[c], cb, depth + 2);
+		nvlist_t *prev = previous_vdev(oldnv, ZPOOL_CONFIG_CHILDREN,
+		    c, newchild[c]);
+		ret += print_vdev_stats(zhp, vname, prev, newchild[c], cb,
+		    depth + 2);
 		free(vname);
 	}
 
@@ -5776,8 +5823,10 @@ children:
 
 			vname = zpool_vdev_name(g_zfs, zhp, newchild[c],
 			    cb->cb_vdevs.cb_name_flags | VDEV_NAME_TYPE_ID);
-			ret += print_vdev_stats(zhp, vname, oldnv ?
-			    oldchild[c] : NULL, newchild[c], cb, depth + 2);
+			nvlist_t *prev = previous_vdev(oldnv,
+			    ZPOOL_CONFIG_CHILDREN, c, newchild[c]);
+			ret += print_vdev_stats(zhp, vname, prev, newchild[c],
+			    cb, depth + 2);
 			free(vname);
 		}
 	}
@@ -5789,14 +5838,6 @@ children:
 	    &newchild, &children) != 0)
 		return (ret);
 
-	if (oldnv) {
-		if (nvlist_lookup_nvlist_array(oldnv, ZPOOL_CONFIG_L2CACHE,
-		    &oldchild, &oldchildren) != 0)
-			return (ret);
-
-		children = MIN(oldchildren, children);
-	}
-
 	if (children > 0) {
 		if ((!(cb->cb_flags & IOS_ANYHISTO_M)) && !cb->cb_scripted &&
 		    !cb->cb_vdevs.cb_names) {
@@ -5807,8 +5848,10 @@ children:
 		for (c = 0; c < children; c++) {
 			vname = zpool_vdev_name(g_zfs, zhp, newchild[c],
 			    cb->cb_vdevs.cb_name_flags);
-			ret += print_vdev_stats(zhp, vname, oldnv ? oldchild[c]
-			    : NULL, newchild[c], cb, depth + 2);
+			nvlist_t *prev = previous_vdev(oldnv,
+			    ZPOOL_CONFIG_L2CACHE, c, newchild[c]);
+			ret += print_vdev_stats(zhp, vname, prev, newchild[c],
+			    cb, depth + 2);
 			free(vname);
 		}
 	}
@@ -5837,6 +5880,9 @@ print_iostat(zpool_handle_t *zhp, void *data)
 
 	if (oldconfig == NULL)
 		oldnvroot = NULL;
+	else if (fnvlist_lookup_uint64(oldconfig, ZPOOL_CONFIG_POOL_GUID) !=
+	    fnvlist_lookup_uint64(newconfig, ZPOOL_CONFIG_POOL_GUID))
+		oldnvroot = newnvroot;
 	else
 		verify(nvlist_lookup_nvlist(oldconfig, ZPOOL_CONFIG_VDEV_TREE,
 		    &oldnvroot) == 0);

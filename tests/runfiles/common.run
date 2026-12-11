@@ -550,7 +550,8 @@ tags = ['functional', 'cli_root', 'zpool_import']
 timeout = 1200
 
 [tests/functional/cli_root/zpool_iostat]
-tests = ['zpool_iostat_interval_all', 'zpool_iostat_interval_some']
+tests = ['zpool_iostat_interval_all', 'zpool_iostat_interval_some',
+    'zpool_iostat_detach']
 tags = ['functional', 'cli_root', 'zpool_iostat']
 
 [tests/functional/cli_root/zpool_labelclear]
