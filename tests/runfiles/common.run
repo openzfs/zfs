@@ -1209,7 +1209,8 @@ tests = ['unlinked_fh_accessible']
 tags = ['functional', 'unlink']
 
 [tests/functional/upgrade]
-tests = ['upgrade_userobj_001_pos', 'upgrade_readonly_pool']
+tests = ['upgrade_projectquota_003_neg', 'upgrade_projectquota_004_pos',
+    'upgrade_userobj_001_pos', 'upgrade_readonly_pool']
 tags = ['functional', 'upgrade']
 
 [tests/functional/userquota]
