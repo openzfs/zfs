@@ -71,16 +71,35 @@ function try_pool_import # pool opts message
 
 function mmp_set_hostid
 {
-	typeset hostid=$1
+	typeset hostid=${1#0x}
 
 	zgenhostid $1
 
-	[ $(hostid) = "$hostid" ]
+	# musl libc's gethostid() ignores /etc/hostid; verify the file directly.
+	if [[ $(hostid) != "$hostid" ]]; then
+		[[ -f $HOSTID_FILE ]] || return 1
+		typeset written
+		written=$(od -An -N4 -tx4 $HOSTID_FILE | tr -d ' \n')
+		[[ "$written" = "$hostid" ]]
+	fi
 }
 
 function mmp_clear_hostid
 {
 	rm -f $HOSTID_FILE
+}
+
+# A pool suspended by MMP cannot be destroyed, which would leave it behind
+# and affect subsequent tests.  Such a pool can be resumed, so clear it
+# before the caller destroys it.
+function mmp_clear_suspended # pool
+{
+	typeset pool=${1:-$MMP_POOL}
+
+	if poolexists $pool && \
+	    [[ $(zpool list -H -o health $pool) == "SUSPENDED" ]]; then
+		log_must zpool clear $pool
+	fi
 }
 
 function mmp_pool_create_simple # pool dir enriched
@@ -122,11 +141,12 @@ function mmp_pool_create_simple # pool dir enriched
 	log_must zpool set multihost=on $pool
 }
 
-function mmp_pool_create_zhack # pool dir
+function mmp_pool_create_zhack # pool dir [duration]
 {
 	typeset pool=${1:-$MMP_POOL}
 	typeset dir=${2:-$MMP_DIR}
-	typeset opts="-d $dir action idle -t120 $pool"
+	typeset duration=${3:-120}
+	typeset opts="-d $dir action idle -t$duration $pool"
 
 	mmp_pool_create_simple $pool $dir
 
