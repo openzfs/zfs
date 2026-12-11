@@ -2,12 +2,21 @@
 
 ######################################################################
 # 5) start test machines and load openzfs module
+#
+# $1: Optional OS name (like "fedora45" or "freebsd15").  If passed,
+#     this script will startup the 'zfs-tests.sh -W' webserver to
+#     serve up tests for that specific OS.
 ######################################################################
 
 set -eu
 
 # read our defined variables
 source /var/tmp/env.txt
+
+OS=""
+if [ $# == 1 ] ; then
+  OS="$1"
+fi
 
 # wait for poweroff to succeed
 PID=$(pidof /usr/bin/qemu-system-x86_64)
@@ -39,6 +48,21 @@ sudo zfs snapshot zpool/openzfs@now
 
 # setup the testing vm's
 PUBKEY=$(cat ~/.ssh/id_ed25519.pub)
+
+if [ -n "$OS" ] ; then
+  # Start up our lightweight webserver to serve up ZTS test group names to
+  # the VMs.  At this point we don't have common.sh built from common.sh.in (and
+  # we don't want to run configure on the runner to get it), so just fake what
+  # we need from the source directory to get the webserver to run.
+  echo "Starting ZTS webserver"
+  if [[ "$OS" == *"freebsd"* ]] ; then
+    RUNFILES="common.run,freebsd.run"
+  else
+    RUNFILES="common.run,linux.run"
+  fi
+  SCRIPT_COMMON=./scripts/common.sh.in RUNFILE_DIR=./tests/runfiles \
+    nohup > /var/tmp/nohup.txt ./scripts/zfs-tests.sh -r "$RUNFILES" -W &
+fi
 
 # start testing VMs
 for ((i=1; i<=VMs; i++)); do
