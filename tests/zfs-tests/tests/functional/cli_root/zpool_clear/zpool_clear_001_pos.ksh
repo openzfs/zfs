@@ -28,7 +28,7 @@
 # Verify 'zpool clear' can clear pool errors.
 #
 # STRATEGY:
-# 1. Create various configuration pools
+# 1. Create various configuration pools, and one with a cache device
 # 2. Make errors to pool
 # 3. Use zpool clear to clear errors
 # 4. Verify the errors has been cleared.
@@ -38,6 +38,7 @@ verify_runnable "global"
 
 function cleanup
 {
+	zinject -c all
         poolexists $TESTPOOL1 && \
                 log_must zpool destroy -f $TESTPOOL1
 
@@ -55,96 +56,58 @@ set -A poolconf "mirror $fbase.0 $fbase.1 $fbase.2" \
                 "raidz1 $fbase.0 $fbase.1 $fbase.2" \
                 "raidz2 $fbase.0 $fbase.1 $fbase.2"
 
-function check_err # <pool> [<vdev>]
-{
-	typeset pool=$1
-	typeset	checkvdev=$2
-
-	[ "$(zpool status -x $pool)" = "pool '$pool' is healthy" ] && return
-
-	typeset -i skipstart=1
-	typeset vdev _ c_read c_write c_cksum rest
-	while read -r vdev _ c_read c_write c_cksum rest; do
-		if [ $skipstart -ne 0 ]; then
-			[ "$vdev" = "NAME" ] && skipstart=0
-                        continue
-                fi
-
-		if [ -n "$checkvdev" ]; then
-			[ "$vdev" = "$checkvdev" ] || continue
-		fi
-
-		[ $c_read$c_write$c_cksum = 000 ] || return
-	done < <(zpool status -x $pool | grep -ve "^$" -e "pool:" -e "state:" -e "config:" -e "errors:")
-}
-
-function do_testing #<clear type> <vdevs>
+function do_testing #<clear type> <vdev_number> <vdevs>
 {
 	typeset FS=$TESTPOOL1/fs
 	typeset file=/$FS/f
 	typeset type=$1
 	shift
+	typeset i=$1
+	shift
 	typeset vdev="$@"
-	(( i = $RANDOM % 3 ))
 
-	log_must zpool create -f $TESTPOOL1 $vdev
+	log_must zpool create -f -O compression=off -O secondarycache=all \
+	    $TESTPOOL1 $vdev
 	log_must zfs create $FS
-	#
-	# Partially fill up the zfs filesystem in order to make data block
-	# errors.  It's not necessary to fill the entire filesystem.
-	#
-	avail=$(get_prop available $FS)
-	fill_mb=$(((avail / 1024 / 1024) * 25 / 100))
-	log_must dd if=/dev/urandom of=$file bs=$BLOCKSZ count=$fill_mb
 
-	#
-	# Make errors to the testing pool by overwrite the vdev device with
-	# dd command. We do not want to have a full overwrite. That
-	# may cause the system panic. So, we should skip the vdev label space.
-	#
-	typeset -i wcount=0
-	typeset -i size
-	case $FILESIZE in
-		*g|*G)
-			(( size = ${FILESIZE%%[g|G]} ))
-			(( wcount = size*1024*1024 - 512 ))
-			;;
-		*m|*M)
-			(( size = ${FILESIZE%%[m|M]} ))
-			(( wcount = size*1024 - 512 ))
-			;;
-		*k|*K)
-			(( size = ${FILESIZE%%[k|K]} ))
-			(( wcount = size - 512 ))
-			;;
-		*)
-			(( wcount = FILESIZE/1024 - 512 ))
-			;;
-	esac
-	dd if=/dev/zero of=$fbase.$i seek=512 bs=1024 count=$wcount conv=notrunc 2>/dev/null
-	sync_all_pools
-	log_must sync #ensure the vdev files are written out
-	log_must zpool scrub -w $TESTPOOL1
+	# Write until the injected errors show on the vdev
+	log_must zinject -d $fbase.$i -e io -T write -f 100 $TESTPOOL1
+	typeset -i errors=0
+	typeset -i deadline=$((SECONDS + 60))
+	while (( errors == 0 && SECONDS < deadline )); do
+		dd if=/dev/zero of=$file bs=1M count=1 conv=sync &>/dev/null
+		errors=$(get_vdev_prop write_errors $TESTPOOL1 $fbase.$i)
+	done
+	log_must zinject -c all
+	log_must test $errors -gt 0
+	sync_pool $TESTPOOL1
 
-	log_mustnot check_err $TESTPOOL1
-	typeset dev=
+	typeset dev=""
 	if [ "$type" = "device" ]; then
 		dev=$fbase.$i
 	fi
 
 	log_must zpool clear $TESTPOOL1 $dev
-	log_must check_err $TESTPOOL1 $dev
+
+	errors=$(get_vdev_prop write_errors $TESTPOOL1 $fbase.$i)
+	log_must test $errors -eq 0
 
 	log_must zpool destroy $TESTPOOL1
 }
 
+# Check that we can clear errors on cache devices
+do_testing "device" 1 "$fbase.0 cache $fbase.1"
+do_testing "pool" 1 "$fbase.0 cache $fbase.1"
+
+# Pick a random vdev to corrupt
+rand=$((RANDOM % 3))
 log_note "'zpool clear' clears leaf-device error."
 for devconf in "${poolconf[@]}"; do
-	do_testing "device" $devconf
+	do_testing "device" $rand $devconf
 done
 log_note "'zpool clear' clears top-level pool error."
 for devconf in "${poolconf[@]}"; do
-	do_testing "pool" $devconf
+	do_testing "pool" $rand $devconf
 done
 
 log_pass "'zpool clear' clears pool errors as expected."
