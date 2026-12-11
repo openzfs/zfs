@@ -32,7 +32,9 @@ The pre-requisites for running the ZFS Test Suite are:
       the zfs-tests.sh script will construct three loopback devices to
       be used for testing: DISKS='loop0 loop1 loop2'.
   * A non-root user with a full set of basic privileges and the ability
-    to sudo(8) to root without a password to run the test.
+    to sudo(8) to root to run the test, either without a password or
+    with a password that sudo remembers for as long as the tests run
+    (see timestamp_timeout in sudoers(5)).
   * Specify any pools you wish to preserve as a space delimited list in
     the $KEEP variable. All pools detected at the start of testing are
     added automatically.
@@ -75,6 +77,17 @@ The following zfs-tests.sh options are supported:
                 and loopback devices backed by file-vdevs.  This operation
                 can be DANGEROUS because it is possible that the script
                 will mistakenly remove a resource not related to the testing.
+
+    -p          Skip the pre-flight check and the per-test leak check.
+                By default zfs-tests.sh first runs
+                callbacks/zfs_hygiene.py, which cleans up what an earlier
+                test run left behind and the suite clearly owns (pools on
+                DISKS or test files, ZFS labels on DISKS, changed tunables,
+                zinject handlers, test users, files in the test directory)
+                and refuses to start if something remains that it does not
+                own.  Then test-runner runs it after every test to report
+                (as "Leaked state:" lines and in the "leaks" file of the
+                results) and undo the state each test leaves behind.
 
     -k          Disable cleanup after test failure.  When specified the
                 zfs-tests.sh script will not perform any additional cleanup

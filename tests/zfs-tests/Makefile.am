@@ -36,7 +36,10 @@ dist_scripts_zfs_tests_callbacks_SCRIPTS = \
 	%D%/callbacks/zfs_dbgmsg.ksh \
 	%D%/callbacks/zfs_dmesg.ksh \
 	%D%/callbacks/zfs_failsafe.ksh \
+	%D%/callbacks/zfs_hygiene.py \
 	%D%/callbacks/zfs_mmp.ksh
+
+dist_noinst_DATA += %D%/callbacks/test_zfs_hygiene.py
 
 
 scripts_zfs_tests_includedir = $(datadir)/$(PACKAGE)/zfs-tests/include
