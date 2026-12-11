@@ -184,10 +184,6 @@ elif [ "$1" == "--builtin" ] ; then
   shift
 fi
 
-if [ "$1" == "quick" ] ; then
-  export RUNFILES="sanity.run"
-fi
-
 export PATH="$PATH:/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/sbin:/usr/local/bin"
 case "$OS" in
   freebsd*)
@@ -257,13 +253,33 @@ fi
 
 # run functional testings and save exitcode
 cd /var/tmp
-TAGS=$NUM/$DEN
+
+# The host runner runs 'zts-tests.sh -W' which starts up a little webserver.
+# That webserver returns a new test group name (like 'zpool_list') on each
+# HTTP GET. That way, all the VMs can request "the next test" from a centralized
+# place, which should balance out the total test runtime.
+#
+# We can get away with hardcoding the runner's IP here since libvirt always
+# uses 192.168.122.1 for the virtual bridge to the VM host.
+RUNNER_IP=192.168.122.1
+TAGS="http://$RUNNER_IP:8080"
+
 sudo dmesg -c > dmesg-prerun.txt
 mount > mount.txt
 df -h > df-prerun.txt
 RV=0
 KMEMLEAK=""
 grep -qw kmemleak=on /proc/cmdline && KMEMLEAK="-m"
+
+# The webserver will give us test group names, but we want those test
+# groups to correspond to the right individual tests.  For example,
+# 'zpool_get' in sanity.run is 5 tests, while 'zpool_get' in common.run
+# is 6 tests.  So we still have to specify the particular runfile here
+# if we're not using the defaults.
+if [ "${1:-}" == "quick" ]; then
+  export RUNFILES="sanity.run"
+fi
+
 $TDIR/zfs-tests.sh -vKO $KMEMLEAK -s 3GB -T $TAGS || RV=$?
 
 df -h > df-postrun.txt
