@@ -229,8 +229,17 @@ vdev_trim_zap_update_sync(void *arg, dmu_tx_t *tx)
 
 	if (last_offset > 0 || vd->vdev_trim_last_offset == UINT64_MAX) {
 
-		if (vd->vdev_trim_last_offset == UINT64_MAX)
+		/*
+		 * vdev_trim_offset[] holds physical offsets, which include
+		 * the front labels.  The last offset is compared with
+		 * vdev_xlate() ranges, which start at the allocatable space.
+		 */
+		if (vd->vdev_trim_last_offset == UINT64_MAX) {
 			last_offset = 0;
+		} else {
+			ASSERT3U(last_offset, >=, VDEV_LABEL_START_SIZE);
+			last_offset -= VDEV_LABEL_START_SIZE;
+		}
 
 		vd->vdev_trim_last_offset = last_offset;
 		VERIFY0(zap_update(mos, vd->vdev_leaf_zap,
