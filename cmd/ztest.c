@@ -418,6 +418,7 @@ static ztest_shared_callstate_t *ztest_shared_callstate;
 ztest_func_t ztest_dmu_read_write;
 ztest_func_t ztest_dmu_write_parallel;
 ztest_func_t ztest_dmu_object_alloc_free;
+ztest_func_t ztest_dmu_object_swap_data;
 ztest_func_t ztest_dmu_object_next_chunk;
 ztest_func_t ztest_dmu_commit_callbacks;
 ztest_func_t ztest_zap;
@@ -475,6 +476,7 @@ static ztest_info_t ztest_info[] = {
 	ZTI_INIT(ztest_dmu_write_parallel, 10, &zopt_always),
 	ZTI_INIT(ztest_dmu_object_alloc_free, 1, &zopt_always),
 	ZTI_INIT(ztest_dmu_object_next_chunk, 1, &zopt_sometimes),
+	ZTI_INIT(ztest_dmu_object_swap_data, 1, &zopt_sometimes),
 	ZTI_INIT(ztest_dmu_commit_callbacks, 1, &zopt_always),
 	ZTI_INIT(ztest_zap, 30, &zopt_always),
 	ZTI_INIT(ztest_zap_parallel, 100, &zopt_always),
@@ -5254,6 +5256,190 @@ ztest_dmu_object_next_chunk(ztest_ds_t *zd, uint64_t id)
 
 #undef OD_ARRAY_SIZE
 #define	OD_ARRAY_SIZE	2
+
+static uint64_t
+ztest_swap_word(uint64_t seed, uint64_t blkid, uint64_t word)
+{
+	return (seed ^ (blkid << 32) ^ word ^ 0x5a5a5a5a5a5a5a5aULL);
+}
+
+/*
+ * Check what an object of ztest_dmu_object_swap_data() holds: the pattern
+ * in the blocks of blksz bytes marked in hasdata, zeros elsewhere.
+ */
+static void
+ztest_swap_verify(objset_t *os, uint64_t obj, uint64_t seed,
+    const uint8_t *hasdata, uint64_t nblks, uint64_t blksz, uint64_t *buf)
+{
+	uint64_t words = blksz / sizeof (uint64_t);
+
+	VERIFY0(dmu_read(os, obj, 0, nblks * blksz, buf, DMU_READ_PREFETCH));
+	for (uint64_t b = 0; b < nblks; b++) {
+		for (uint64_t w = 0; w < words; w++) {
+			uint64_t expect = hasdata[b] ?
+			    ztest_swap_word(seed, b, w) : 0;
+			if (buf[b * words + w] != expect) {
+				fatal(B_FALSE, "object %llu block %llu word "
+				    "%llu: %llx, expected %llx",
+				    (u_longlong_t)obj, (u_longlong_t)b,
+				    (u_longlong_t)w,
+				    (u_longlong_t)buf[b * words + w],
+				    (u_longlong_t)expect);
+			}
+		}
+	}
+}
+
+/*
+ * Verify dmu_object_swap_data(): write an object at a small block size,
+ * with holes, copy it into an object of a larger block size as zfs rewrite
+ * -b does, exchange the two, and check what each one holds afterwards.
+ * The objects are named in ZTEST_DIROBJ, as ztest_dmu_object_alloc_free()
+ * names its own, so that a kill at any point leaves none unaccounted for;
+ * the next call for this id replaces whatever a killed one left.
+ */
+void
+ztest_dmu_object_swap_data(ztest_ds_t *zd, uint64_t id)
+{
+	objset_t *os = zd->zd_os;
+	dsl_pool_t *dp = dmu_objset_pool(os);
+	uint64_t blksz1 = 1ULL << (SPA_MINBLOCKSHIFT + ztest_random(5));
+	uint64_t blksz2 = blksz1 << (1 + ztest_random(4));
+	uint64_t ratio = blksz2 / blksz1;
+	uint64_t nblks2 = 1 + ztest_random(16);
+	uint64_t nblks1 = nblks2 * ratio;
+	uint64_t size = nblks1 * blksz1;
+	uint64_t seed = ztest_random(-1ULL) ^ id;
+	uint64_t obj1, obj2, txg, snap_txg = 0;
+	boolean_t guard = ztest_random(2);
+	dmu_object_info_t doi1, doi2, doi;
+	ztest_od_t *od;
+	dmu_tx_t *tx;
+	int error, swap_error;
+
+	od = kmem_alloc(sizeof (ztest_od_t) * OD_ARRAY_SIZE, KM_SLEEP);
+	ztest_od_init(od, id, FTAG, 0, DMU_OT_UINT64_OTHER, blksz1, 0, 0);
+	ztest_od_init(od + 1, id, FTAG, 1, DMU_OT_UINT64_OTHER, blksz2, 0, 0);
+	if (ztest_object_init(zd, od, sizeof (ztest_od_t) * OD_ARRAY_SIZE,
+	    B_TRUE) != 0) {
+		zd->zd_od = NULL;
+		kmem_free(od, sizeof (ztest_od_t) * OD_ARRAY_SIZE);
+		return;
+	}
+	obj1 = od[0].od_object;
+	obj2 = od[1].od_object;
+
+	uint8_t *hasdata1 = kmem_zalloc(nblks1, KM_SLEEP);
+	uint8_t *hasdata2 = kmem_zalloc(nblks2, KM_SLEEP);
+	uint64_t *buf = vmem_alloc(size, KM_SLEEP);
+
+	tx = dmu_tx_create(os);
+	dmu_tx_hold_write(tx, obj1, 0, size);
+	if (ztest_tx_assign(tx, DMU_TX_WAIT, FTAG) == 0)
+		goto out;
+
+	/* Leave about a quarter of the small blocks as holes. */
+	uint64_t words = blksz1 / sizeof (uint64_t);
+	for (uint64_t b = 0; b < nblks1; b++) {
+		if (ztest_random(4) == 0)
+			continue;
+		hasdata1[b] = 1;
+		hasdata2[b / ratio] = 1;
+		for (uint64_t w = 0; w < words; w++)
+			buf[w] = ztest_swap_word(seed, b, w);
+		dmu_write(os, obj1, b * blksz1, blksz1, buf, tx,
+		    DMU_READ_PREFETCH);
+	}
+	dmu_tx_commit(tx);
+	txg_wait_synced(dp, 0);
+
+	/* The copy: each large block that spans some data, whole. */
+	for (uint64_t b = 0; b < nblks2; b++) {
+		if (!hasdata2[b])
+			continue;
+		VERIFY0(dmu_read(os, obj1, b * blksz2, blksz2, buf,
+		    DMU_READ_PREFETCH));
+		tx = dmu_tx_create(os);
+		dmu_tx_hold_write(tx, obj2, b * blksz2, blksz2);
+		txg = ztest_tx_assign(tx, DMU_TX_WAIT, FTAG);
+		if (txg == 0)
+			goto out;
+		/* As zfs rewrite -b does in an encrypted dataset. */
+		if (guard && snap_txg == 0)
+			snap_txg = txg;
+		dmu_write(os, obj2, b * blksz2, blksz2, buf, tx,
+		    DMU_READ_PREFETCH);
+		dmu_tx_commit(tx);
+	}
+	txg_wait_synced(dp, 0);
+
+	VERIFY0(dmu_object_info(os, obj1, &doi1));
+	VERIFY0(dmu_object_info(os, obj2, &doi2));
+
+	tx = dmu_tx_create(os);
+	dmu_tx_hold_bonus(tx, obj1);
+	dmu_tx_hold_bonus(tx, obj2);
+	txg = ztest_tx_assign(tx, DMU_TX_WAIT, FTAG);
+	if (txg == 0)
+		goto out;
+	error = dmu_object_swap_data(os, obj1, obj2, snap_txg, &swap_error,
+	    tx);
+	dmu_tx_commit(tx);
+	if (error == ENOTSUP)	/* A pool too old to count bytes used. */
+		goto out;
+	VERIFY0(error);
+	txg_wait_synced(dp, txg);
+
+	/* A snapshot taken since the copy began: neither object changed. */
+	if (swap_error == EAGAIN) {
+		VERIFY3U(snap_txg, !=, 0);
+		VERIFY0(dmu_object_info(os, obj1, &doi));
+		VERIFY3U(doi.doi_data_block_size, ==, blksz1);
+		ztest_swap_verify(os, obj1, seed, hasdata1, nblks1, blksz1,
+		    buf);
+		goto out;
+	}
+
+	/* Nothing else holds these objects, so nothing should be busy. */
+	VERIFY0(swap_error);
+
+	/* obj1 now has the large blocks, and obj2 the small ones. */
+	VERIFY0(dmu_object_info(os, obj1, &doi));
+	VERIFY3U(doi.doi_data_block_size, ==, blksz2);
+	VERIFY3U(doi.doi_metadata_block_size, ==, doi2.doi_metadata_block_size);
+	VERIFY3U(doi.doi_physical_blocks_512, ==, doi2.doi_physical_blocks_512);
+	VERIFY3U(doi.doi_fill_count, ==, doi2.doi_fill_count);
+	VERIFY3U(doi.doi_max_offset, ==, doi2.doi_max_offset);
+	VERIFY3U(doi.doi_indirection, ==, doi2.doi_indirection);
+	ztest_swap_verify(os, obj1, seed, hasdata1, nblks1, blksz1, buf);
+
+	VERIFY0(dmu_object_info(os, obj2, &doi));
+	VERIFY3U(doi.doi_data_block_size, ==, blksz1);
+	VERIFY3U(doi.doi_metadata_block_size, ==, doi1.doi_metadata_block_size);
+	VERIFY3U(doi.doi_physical_blocks_512, ==, doi1.doi_physical_blocks_512);
+	VERIFY3U(doi.doi_fill_count, ==, doi1.doi_fill_count);
+	VERIFY3U(doi.doi_max_offset, ==, doi1.doi_max_offset);
+	VERIFY3U(doi.doi_indirection, ==, doi1.doi_indirection);
+	ztest_swap_verify(os, obj2, seed, hasdata1, nblks1, blksz1, buf);
+
+	if (ztest_opts.zo_verbose >= 6) {
+		(void) printf("swapped data of objects %llu and %llu, "
+		    "blocks %llu and %llu\n", (u_longlong_t)obj1,
+		    (u_longlong_t)obj2, (u_longlong_t)blksz1,
+		    (u_longlong_t)blksz2);
+	}
+
+out:
+	/* Free both objects; if that fails, the next call does it. */
+	mutex_enter(&zd->zd_dirobj_lock);
+	(void) ztest_remove(zd, od, OD_ARRAY_SIZE);
+	mutex_exit(&zd->zd_dirobj_lock);
+
+	vmem_free(buf, size);
+	kmem_free(hasdata2, nblks2);
+	kmem_free(hasdata1, nblks1);
+	kmem_free(od, sizeof (ztest_od_t) * OD_ARRAY_SIZE);
+}
 
 /*
  * Verify that dmu_{read,write} work as expected.
