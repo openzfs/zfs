@@ -829,7 +829,7 @@ post =
 tags = ['functional', 'fault']
 
 [tests/functional/features/async_destroy]
-tests = ['async_destroy_001_pos']
+tests = ['async_destroy_001_pos', 'async_destroy_disabled_zil']
 tags = ['functional', 'features', 'async_destroy']
 
 [tests/functional/features/large_dnode]
