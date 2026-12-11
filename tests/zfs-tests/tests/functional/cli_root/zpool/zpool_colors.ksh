@@ -30,6 +30,10 @@ verify_runnable "both"
 function cleanup
 {
 	zinject -c all
+	if [[ -n $DISK3 ]]; then
+		zpool clear $TESTPOOL $DISK3 >/dev/null 2>&1
+		zpool online $TESTPOOL $DISK3 >/dev/null 2>&1
+	fi
 }
 
 log_onexit cleanup

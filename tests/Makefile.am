@@ -6,7 +6,8 @@ include $(srcdir)/%D%/zfs-tests/Makefile.am
 scripts_test_runner_bindir = $(datadir)/$(PACKAGE)/test-runner/bin
 scripts_test_runner_bin_SCRIPTS = \
 	%D%/test-runner/bin/test-runner.py \
-	%D%/test-runner/bin/zts-report.py
+	%D%/test-runner/bin/zts-report.py \
+	%D%/test-runner/bin/zts-tag-server.py
 
 SUBSTFILES += $(scripts_test_runner_bin_SCRIPTS)
 

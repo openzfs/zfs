@@ -99,7 +99,12 @@ The following zfs-tests.sh options are supported:
 
     -t PATH     Run single test at PATH relative to test suite
 
-    -T TAGS     Comma separated list of tags (default: 'functional')
+    -Q ADDR     Serve runfile tags longest-first over HTTP at [HOST:]PORT
+                on /tag (with read-only status on /) for -T <URL> clients.
+
+    -T TAGS     Comma separated list of tags (default: 'functional'), a
+                fraction like "1/2" for static splitting, or an HTTP(S)
+                tag queue URL (e.g. "http://host:8585/tag").
 
     -u USER     Run single test as USER (default: root)
 
@@ -114,6 +119,18 @@ the files that zfs-tests.sh uses are available for reference under
     $ /usr/share/zfs/zfs-tests.sh -r my_tests.run
 
 Otherwise user can set needed tags to run only specific tests.
+
+To dynamically balance tests across multiple VMs, start the HTTP tag queue
+server on the host and point each VM at it:
+
+    # On host (e.g. port 8585, or specific bridge IP like 192.168.122.1:8585):
+    $ ./scripts/zfs-tests.sh -Q 8585
+
+    # On each test VM:
+    $ /usr/share/zfs/zfs-tests.sh -T http://<host>:8585/tag
+
+    # Check remaining queue status:
+    $ curl -s http://<host>:8585/
 
 ### 3) Test results
 

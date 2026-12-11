@@ -4,7 +4,7 @@
 # 6) load openzfs module and run the tests
 #
 # called on runner:  qemu-6-tests.sh
-# called on qemu-vm: qemu-6-tests.sh $OS $2 $3 [--lustre|--builtin] [quick|default]
+# called on qemu-vm: qemu-6-tests.sh $OS $2 $3 [--lustre|--builtin] [--tag-url URL] [quick|default]
 #
 # --lustre: Test build lustre in addition to the normal tests
 # --builtin: Test build ZFS as a kernel built-in in addition to the normal tests
@@ -118,6 +118,35 @@ if [ -z ${1:-} ]; then
   TESTS='$HOME/zfs/.github/workflows/scripts/qemu-6-tests.sh'
   date "+%s" > /tmp/tsstart
 
+  TAG_QUEUE_ADDR="192.168.122.1:8585"
+  TAG_QUEUE_URL="http://${TAG_QUEUE_ADDR}/tag"
+  if [ "$CI_TYPE" = "quick" ]; then
+    QUEUE_RUNFILES="sanity.run"
+  elif [[ "$OS" == freebsd* ]]; then
+    QUEUE_RUNFILES="common.run,freebsd.run"
+  else
+    QUEUE_RUNFILES="common.run,linux.run"
+  fi
+  SCRIPT_COMMON=/dev/null \
+    RUNFILE_DIR="$HOME/work/zfs/zfs/tests/runfiles" \
+    "$HOME/work/zfs/zfs/scripts/zfs-tests.sh" \
+      -r "$QUEUE_RUNFILES" -Q "$TAG_QUEUE_ADDR" \
+      > /var/tmp/tag-queue.log 2>&1 &
+  TAG_QUEUE_PID=$!
+  trap 'kill "$TAG_QUEUE_PID" 2>/dev/null || true' EXIT
+  ready=0
+  for _ in $(seq 1 50); do
+    if curl -sf "http://${TAG_QUEUE_ADDR}/"; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  [ "$ready" -eq 1 ] || {
+    cat /var/tmp/tag-queue.log >&2
+    exit 1
+  }
+
   for ((i=1; i<=VMs; i++)); do
     echo 0 > /tmp/ctr-vm${i}
     IP="192.168.122.1$i"
@@ -136,6 +165,7 @@ if [ -z ${1:-} ]; then
     elif [[ "$OS" == fedora* ]] && [[ "$i" == "2" ]] ; then
         extra="--builtin"
     fi
+    extra="${extra:+$extra }--tag-url $TAG_QUEUE_URL"
 
     daemonize -c /var/tmp -p vm${i}.pid -o vm${i}log.txt -- \
       $SSH zfs@$IP $TESTS $OS $i $VMs $extra $CI_TYPE
@@ -176,13 +206,26 @@ shift
 
 BUILD_LUSTRE=0
 BUILD_BUILTIN=0
-if [ "$1" == "--lustre" ] ; then
-  BUILD_LUSTRE=1
-  shift
-elif [ "$1" == "--builtin" ] ; then
-  BUILD_BUILTIN=1
-  shift
-fi
+TAG_URL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lustre)
+      BUILD_LUSTRE=1
+      shift
+      ;;
+    --builtin)
+      BUILD_BUILTIN=1
+      shift
+      ;;
+    --tag-url)
+      TAG_URL="$2"
+      shift 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 if [ "$1" == "quick" ] ; then
   export RUNFILES="sanity.run"
@@ -253,14 +296,14 @@ fi
 
 # run functional testings and save exitcode
 cd /var/tmp
-TAGS=$NUM/$DEN
+TAGS=${TAG_URL:-$NUM/$DEN}
 sudo dmesg -c > dmesg-prerun.txt
 mount > mount.txt
 df -h > df-prerun.txt
 RV=0
 KMEMLEAK=""
 grep -qw kmemleak=on /proc/cmdline && KMEMLEAK="-m"
-$TDIR/zfs-tests.sh -vKO $KMEMLEAK -s 3GB -T $TAGS || RV=$?
+$TDIR/zfs-tests.sh -vKO $KMEMLEAK -s 3GB -T "$TAGS" || RV=$?
 
 df -h > df-postrun.txt
 echo $RV > tests-exitcode.txt
