@@ -275,8 +275,6 @@ find_top_affected_fs(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 	return (0);
 }
 
-
-#ifdef _KERNEL
 /*
  * Copy the bookmark to the end of the user-space buffer which starts at
  * uaddr and has *count unused entries, and decrement *count by 1.
@@ -288,9 +286,13 @@ copyout_entry(const zbookmark_phys_t *zb, void *uaddr, uint64_t *count)
 		return (SET_ERROR(ENOMEM));
 
 	*count -= 1;
-	if (copyout(zb, (char *)uaddr + (*count) * sizeof (zbookmark_phys_t),
-	    sizeof (zbookmark_phys_t)) != 0)
+	void *dst = (char *)uaddr + (*count) * sizeof (zbookmark_phys_t);
+#ifdef _KERNEL
+	if (copyout(zb, dst, sizeof (zbookmark_phys_t)) != 0)
 		return (SET_ERROR(EFAULT));
+#else
+	memcpy(dst, zb, sizeof (zbookmark_phys_t));
+#endif
 	return (0);
 }
 
@@ -546,7 +548,6 @@ process_error_block(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 
 	return (error);
 }
-#endif
 
 /* Return the number of errors in the error log */
 uint64_t
@@ -957,7 +958,6 @@ spa_upgrade_errlog(spa_t *spa, dmu_tx_t *tx)
 	mutex_exit(&spa->spa_errlog_lock);
 }
 
-#ifdef _KERNEL
 /*
  * If an error block is shared by two datasets it will be counted twice.
  */
@@ -1124,7 +1124,6 @@ process_error_list(spa_t *spa, spa_error_entry_t *ents, uint64_t n,
 	}
 	return (0);
 }
-#endif
 
 /*
  * Copy all known errors to userland as an array of bookmarks.  This is
@@ -1142,7 +1141,6 @@ spa_get_errlog(spa_t *spa, void *uaddr, uint64_t *count)
 {
 	int ret = 0;
 
-#ifdef _KERNEL
 	/*
 	 * The pool config lock is needed to hold a dataset_t via (among other
 	 * places) process_error_list() -> process_error_block()->
@@ -1169,9 +1167,6 @@ spa_get_errlog(spa_t *spa, void *uaddr, uint64_t *count)
 
 	mutex_exit(&spa->spa_errlog_lock);
 	dsl_pool_config_exit(spa->spa_dsl_pool, FTAG);
-#else
-	(void) spa, (void) uaddr, (void) count;
-#endif
 
 	return (ret);
 }

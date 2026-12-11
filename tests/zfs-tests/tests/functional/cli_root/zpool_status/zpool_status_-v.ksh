@@ -26,8 +26,9 @@
 # 5. Verify -v prints file names without trailing whitespace, -j reports
 #    the error count but no error list, and an unprivileged user who
 #    cannot read the error log still sees the correct error count
+# 6. Verify zdb --errlog lists the same errors, and resolves them with -v
 
-verify_runnable "both"
+verify_runnable "global"
 
 log_assert "Verify zpool status prints error log ranges"
 
@@ -96,6 +97,8 @@ log_must zpool sync $TESTPOOL
 
 log_must_busy zpool export $TESTPOOL
 log_must zpool import $TESTPOOL
+
+log_must eval "zdb --errlog $TESTPOOL | grep -qx '0 errors'"
 
 # Corrupt the MOS.  We do two scrubs here since the MOS error doesn't always
 # show up after the first scrub for some reason.
@@ -198,6 +201,23 @@ log_note "text error count: $nerr"
 if [[ -z "$nerr" ]] || (( nerr == 0 )); then
 	log_fail "No data errors reported in 'zpool status $TESTPOOL'"
 fi
+
+# zdb reads the same error log directly from the pool.
+log_must zpool sync $TESTPOOL
+log_must eval "zdb --errlog $TESTPOOL | grep -qx '$nerr errors:'"
+
+val=$(cat << END
+<metadata>:<0x1>
+blkid 0 testpool/4k:/4k_file1
+blkid 0 testpool/4k:/4k_file2
+blkid 4 testpool/4k:/4k_file2
+blkid 6 testpool/4k:/4k_file2
+blkid 1 testpool/1m:/1m_file
+blkid 1000 testpool/testvol:<0x1>
+blkid 1100 testpool/testvol:<0x1>
+END
+)
+zdb --errlog -v $TESTPOOL | check_status "$val"
 
 # -j always reports the error count, but only includes the list with -v.
 out=$(zpool status -jp --json-int $TESTPOOL)

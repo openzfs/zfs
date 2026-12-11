@@ -24,7 +24,7 @@
  *     under sponsorship from the FreeBSD Foundation.
  * Copyright (c) 2021 Allan Jude
  * Copyright (c) 2021 Toomas Soome <tsoome@me.com>
- * Copyright (c) 2023, 2024, Klara Inc.
+ * Copyright (c) 2023, 2024, 2026, Klara Inc.
  * Copyright (c) 2023, Rob Norris <robn@despairlabs.com>
  * Copyright (c) 2026, TrueNAS.
  * Copyright 2026 Edgecast Cloud LLC.
@@ -108,6 +108,7 @@ enum {
 	ARG_BLOCK_BIN_MODE,
 	ARG_BLOCK_CLASSES,
 	ARG_ANYRAID_MAP,
+	ARG_ERRLOG,
 };
 
 static const char cmdname[] = "zdb";
@@ -869,10 +870,12 @@ usage(void)
 	    "\t%s -E [-A] word0:word1:...:word15\n"
 	    "\t%s -S [-AP] [-e [-V] [-p <path> ...]] [-U <cache>] "
 	    "<poolname>\n"
-	    "\t%s --anyraid-map <poolname> [<vdev> ...]\n\n",
+	    "\t%s --anyraid-map <poolname> [<vdev> ...]\n"
+	    "\t%s --errlog [-v] [-e [-V] [-p <path> ...]] [-U <cache>] "
+	    "<poolname>\n\n",
 	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname,
 	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname,
-	    cmdname);
+	    cmdname, cmdname);
 
 	(void) fprintf(stderr, "    Dataset name must include at least one "
 	    "separator character '/' or '@'\n");
@@ -917,6 +920,8 @@ usage(void)
 	(void) fprintf(stderr, "        -E --embedded-block-pointer=INTEGER\n"
 	    "                                     decode and display block "
 	    "from an embedded block pointer\n");
+	(void) fprintf(stderr, "        --errlog                     "
+	    "dump the pool's persistent error log\n");
 	(void) fprintf(stderr, "        -h --history                 "
 	    "pool history\n");
 	(void) fprintf(stderr, "        -i --intent-logs             "
@@ -9530,6 +9535,94 @@ dump_log_spacemap_obsolete_stats(spa_t *spa)
 	    (u_longlong_t)lsos.lsos_total_entries);
 }
 
+/*
+ * Print the path of an error log entry in the same format as
+ * "zpool status -v" uses for datasets that are not mounted.
+ */
+static void
+zdb_errlog_print_path(spa_t *spa, const zbookmark_phys_t *zb)
+{
+	dsl_dataset_t *ds;
+	objset_t *os;
+	char dsname[ZFS_MAX_DATASET_NAME_LEN];
+	char path[MAXPATHLEN];
+
+	if (zb->zb_objset == 0) {
+		/* special case for the MOS */
+		(void) printf(" <metadata>:<0x%llx>",
+		    (u_longlong_t)zb->zb_object);
+		return;
+	}
+
+	if (dsl_dataset_hold_obj(spa->spa_dsl_pool, zb->zb_objset, FTAG,
+	    &ds) != 0) {
+		(void) printf(" <0x%llx>:<0x%llx>",
+		    (u_longlong_t)zb->zb_objset, (u_longlong_t)zb->zb_object);
+		return;
+	}
+	dsl_dataset_name(ds, dsname);
+
+	if (dmu_objset_from_ds(ds, &os) == 0 &&
+	    zfs_obj_to_path(os, zb->zb_object, path, sizeof (path)) == 0) {
+		(void) printf(" %s:%s", dsname, path);
+	} else {
+		(void) printf(" %s:<0x%llx>", dsname,
+		    (u_longlong_t)zb->zb_object);
+	}
+	dsl_dataset_rele(ds, FTAG);
+}
+
+/*
+ * Print the pool's persistent error log, as "zpool status -v" would, but
+ * as raw bookmarks.  With -v, also resolve each bookmark to a path.
+ */
+static int
+zdb_dump_errlog(spa_t *spa)
+{
+	zbookmark_phys_t *errlog = NULL;
+	uint64_t size, unused;
+	int error;
+
+	size = spa_approx_errlog_size(spa) + 16;
+	for (;;) {
+		errlog = kmem_alloc(size * sizeof (*errlog), KM_SLEEP);
+		unused = size;
+		error = spa_get_errlog(spa, errlog, &unused);
+		if (error != ENOMEM)
+			break;
+		kmem_free(errlog, size * sizeof (*errlog));
+		size *= 2;
+	}
+	if (error != 0) {
+		(void) fprintf(stderr, "failed to read error log: %s\n",
+		    strerror(error));
+		kmem_free(errlog, size * sizeof (*errlog));
+		return (error);
+	}
+
+	(void) printf("%llu errors%s\n", (u_longlong_t)(size - unused),
+	    size - unused > 0 ? ":" : "");
+
+	if (dump_opt[ARG_ERRLOG] > 1)
+		dsl_pool_config_enter(spa->spa_dsl_pool, FTAG);
+	/* spa_get_errlog() fills the buffer from the end */
+	for (uint64_t i = unused; i < size; i++) {
+		const zbookmark_phys_t *zb = &errlog[i];
+
+		(void) printf("objset %llu object %llu level %lld blkid %llu",
+		    (u_longlong_t)zb->zb_objset, (u_longlong_t)zb->zb_object,
+		    (longlong_t)zb->zb_level, (u_longlong_t)zb->zb_blkid);
+		if (dump_opt[ARG_ERRLOG] > 1)
+			zdb_errlog_print_path(spa, zb);
+		(void) printf("\n");
+	}
+	if (dump_opt[ARG_ERRLOG] > 1)
+		dsl_pool_config_exit(spa->spa_dsl_pool, FTAG);
+
+	kmem_free(errlog, size * sizeof (*errlog));
+	return (0);
+}
+
 static void
 dump_zpool(spa_t *spa)
 {
@@ -9660,6 +9753,9 @@ dump_zpool(spa_t *spa)
 
 	if (rc == 0 && (dump_opt['b'] || dump_opt['c']))
 		rc = dump_block_stats(spa);
+
+	if (rc == 0 && dump_opt[ARG_ERRLOG])
+		rc = zdb_dump_errlog(spa);
 
 	if (rc == 0)
 		rc = verify_spacemap_refcounts(spa);
@@ -10915,6 +11011,8 @@ main(int argc, char **argv)
 		    ARG_BLOCK_CLASSES},
 		{"anyraid-map",		no_argument,		NULL,
 		    ARG_ANYRAID_MAP},
+		{"errlog",		no_argument,		NULL,
+		    ARG_ERRLOG},
 		{0, 0, 0, 0}
 	};
 
@@ -10947,6 +11045,7 @@ main(int argc, char **argv)
 		case 'y':
 		case 'Z':
 		case ARG_ALLOCATED:
+		case ARG_ERRLOG:
 			dump_opt[c]++;
 			dump_all = 0;
 			break;
@@ -11159,6 +11258,8 @@ main(int argc, char **argv)
 		if (dump_opt[c])
 			dump_opt[c] += verbose;
 	}
+	if (dump_opt[ARG_ERRLOG])
+		dump_opt[ARG_ERRLOG] += verbose;
 
 	argc -= optind;
 	argv += optind;
