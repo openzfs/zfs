@@ -176,3 +176,44 @@ function lose_zil_block
 		    conv=notrunc
 	done
 }
+
+#
+# Print how many ZIL replays have run their ARC priming pass since
+# dbgmsg_mark, according to the debug message log.
+#
+function prime_arc_count
+{
+	dbgmsg_since_mark | grep -c "Starting zfs_zil_replay_prime_arc"
+}
+
+#
+# Note how many debug messages are logged, so that dbgmsg_since_mark prints
+# only later ones.  FreeBSD can't clear the log, and a full log drops its
+# oldest messages, so raise DBGMSG_MAXSIZE so that none are dropped while the
+# test runs.  The caller saves and restores DBGMSG_MAXSIZE.
+#
+function dbgmsg_mark
+{
+	log_must set_tunable32 DBGMSG_MAXSIZE $((1 << 28))
+	DBGMSG_MARK=$(dbgmsg_read | wc -l)
+}
+
+#
+# Print the debug messages logged since dbgmsg_mark.
+#
+function dbgmsg_since_mark
+{
+	dbgmsg_read | tail -n +$((DBGMSG_MARK + 1))
+}
+
+#
+# Print the debug message log.
+#
+function dbgmsg_read
+{
+	if is_linux; then
+		cat /proc/spl/kstat/zfs/dbgmsg
+	else
+		sysctl -n kstat.zfs.misc.dbgmsg
+	fi
+}
