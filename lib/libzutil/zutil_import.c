@@ -54,6 +54,8 @@
 #include <sys/vdev_impl.h>
 #include <sys/fs/zfs.h>
 #include <sys/taskq.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 
 #include <libzutil.h>
 #include <libnvpair.h>
@@ -1050,6 +1052,51 @@ label_offset(uint64_t size, int l)
 	    0 : size - VDEV_LABELS * sizeof (vdev_label_t)));
 }
 
+static void
+label_cksum_bswap(zio_cksum_t *zc)
+{
+	for (int i = 0; i < 4; i++)
+		zc->zc_word[i] = BSWAP_64(zc->zc_word[i]);
+}
+
+/*
+ * Verify the embedded checksum of a vdev_phys_t read from the given offset,
+ * as the kernel does (ZIO_CHECKSUM_LABEL, SHA-256, verifier = offset).  The
+ * kernel rejects a label whose bytes sit anywhere but where they were
+ * written, so the scan must not pick a device for such a label either.
+ */
+static boolean_t
+label_cksum_valid(vdev_phys_t *vp, uint64_t offset)
+{
+	zio_eck_t *eck = (zio_eck_t *)((char *)vp + sizeof (*vp)) - 1;
+	zio_cksum_t expected, verifier, actual;
+	uint8_t digest[EVP_MAX_MD_SIZE];
+	boolean_t byteswap = (eck->zec_magic == BSWAP_64(ZEC_MAGIC));
+	boolean_t ok;
+	unsigned int len = 0;
+	int i;
+
+	ZIO_SET_CHECKSUM(&verifier, offset, 0, 0, 0);
+	if (byteswap)
+		label_cksum_bswap(&verifier);
+
+	expected = eck->zec_cksum;
+	eck->zec_cksum = verifier;
+	ok = (EVP_Digest(vp, sizeof (*vp), digest, &len, EVP_sha256(),
+	    NULL) == 1 && len == sizeof (actual));
+	eck->zec_cksum = expected;
+	if (!ok)
+		return (B_FALSE);
+
+	memcpy(&actual, digest, sizeof (actual));
+	for (i = 0; i < 4; i++)
+		actual.zc_word[i] = BE_64(actual.zc_word[i]);
+	if (byteswap)
+		label_cksum_bswap(&expected);
+
+	return (ZIO_CHECKSUM_EQUAL(actual, expected) ? B_TRUE : B_FALSE);
+}
+
 /*
  * The same description applies as to zpool_read_label below,
  * except here we do it without aio, presumably because an aio call
@@ -1102,6 +1149,11 @@ zpool_read_label_slow(int fd, nvlist_t **config, int *num_labels)
 		if (state != POOL_STATE_SPARE && state != POOL_STATE_L2CACHE &&
 		    (nvlist_lookup_uint64(*config, ZPOOL_CONFIG_POOL_TXG,
 		    &txg) != 0 || txg == 0)) {
+			nvlist_free(*config);
+			continue;
+		}
+
+		if (!label_cksum_valid(label, offset)) {
 			nvlist_free(*config);
 			continue;
 		}
@@ -1249,6 +1301,11 @@ zpool_read_label(int fd, nvlist_t **config, int *num_labels)
 		if (state != POOL_STATE_SPARE && state != POOL_STATE_L2CACHE &&
 		    (nvlist_lookup_uint64(*config, ZPOOL_CONFIG_POOL_TXG,
 		    &txg) != 0 || txg == 0)) {
+			nvlist_free(*config);
+			continue;
+		}
+
+		if (!label_cksum_valid(&labels[l], aiocbs[l].aio_offset)) {
 			nvlist_free(*config);
 			continue;
 		}
@@ -1505,6 +1562,18 @@ out:
 }
 
 /*
+ * The scan's threads may still be exiting when the process exits, and
+ * libcrypto's exit handler must not run while they free the per-thread
+ * state that verifying label checksums allocated, so free it here.
+ */
+static void
+zpool_open_task(void *arg)
+{
+	zpool_open_func(arg);
+	OPENSSL_thread_stop();
+}
+
+/*
  * Scan a list of directories for zfs devices.
  */
 static int
@@ -1612,7 +1681,7 @@ zpool_find_import_impl(libpc_handle_t *hdl, importargs_t *iarg,
 	    TASKQ_DYNAMIC);
 	for (slice = avl_first(cache); slice;
 	    (slice = avl_walk(cache, slice, AVL_AFTER)))
-		(void) taskq_dispatch(tq, zpool_open_func, slice, TQ_SLEEP);
+		(void) taskq_dispatch(tq, zpool_open_task, slice, TQ_SLEEP);
 
 	taskq_wait(tq);
 	taskq_destroy(tq);
