@@ -270,6 +270,30 @@ map_jbod() {
 	printf "%d" "${MAPPED_JBOD}"
 }
 
+get_multipath_name() {
+	# If udev didn't tell us the name, check /dev/mapper.
+	if [ -z "$DM_NAME" ] ; then
+		DM_NAME=$(ls -l --full-time /dev/mapper |
+			awk -v dev="$DEV" '$NF ~ ("/" dev "$") {print $9; exit}')
+	fi
+	[ -n "$DM_NAME" ] || return 1
+
+	PART=
+	# The disk name is '3' followed by a 16-character WWN.
+	[ "${#DM_NAME}" -gt 17 ] || return 0
+	suffix=${DM_NAME#?????????????????}
+	DM_NAME=${DM_NAME%"$suffix"}
+
+	# udev appends -part for DEVTYPE=partition itself.
+	[ "$DEVTYPE" != "partition" ] || return 0
+	case $suffix in
+	-part[0-9]*) PART=$suffix ;;
+	p*) PART=$(printf '%s\n' "$suffix" |
+		sed -n 's/.*p\([0-9][0-9]*\)$/-part\1/p') ;;
+	*)  PART="-part$suffix" ;;
+	esac
+}
+
 sas_handler() {
 	if [ -z "$PHYS_PER_PORT" ] ; then
 		PHYS_PER_PORT=$(awk '$1 == "phys_per_port" \
@@ -294,70 +318,33 @@ sas_handler() {
 
 	# Use first running component device if we're handling a dm-mpath device
 	if [ "$MULTIPATH_MODE" = "yes" ] ; then
-		# If udev didn't tell us the UUID via DM_NAME, check /dev/mapper
-		if [ -z "$DM_NAME" ] ; then
-			DM_NAME=$(ls -l --full-time /dev/mapper |
-				grep "$DEV"$ | awk '{print $9}')
+		get_multipath_name || return
+
+		# A partition can point to another dm device.
+		DMDEV=${DEVNAME#/dev/}
+		set -- "/sys/block/$DMDEV/slaves"/dm-*
+		if [ -e "$1" ] ; then
+			DMDEV=${1##*/}
 		fi
 
-		# For raw disks udev exports DEVTYPE=partition when
-		# handling partitions, and the rules can be written to
-		# take advantage of this to append a -part suffix.  For
-		# dm devices we get DEVTYPE=disk even for partitions so
-		# we have to append the -part suffix directly in the
-		# helper.
-		if [ "$DEVTYPE" != "partition" ] ; then
-                        # WWNs end with number -> p<partition>, alphabet -> <partition>
-                        # '3' + (WWN length 16) = 17
-                        PART=${DM_NAME:17}
-                        if [[ $PART = "p"*  ]]; then
-                                # Match p[number], remove the 'p' and prepend "-part"
-                                PART=$(echo "$DM_NAME" |
-                                    awk 'match($0,/p[0-9]+$/) {print "-part"substr($0,RSTART+1,RLENGTH-1)}')
-                        elif [[ $PART != "" ]]; then
-                                PART="-part"${PART}
-                        fi
+		set -- "/sys/block/$DMDEV/slaves"/*
+		if [ ! -e "$1" ] ; then
+			# Look up the mapper link by its WWN prefix.
+			set -- "/dev/mapper/$DM_NAME"*
+			DMDEV=$(readlink "$1") || return
+			DMDEV=${DMDEV##*/}
+			set -- "/sys/block/$DMDEV/slaves"/*
 		fi
 
-		# Strip off partition information.
-                DM_NAME=${DM_NAME:0:17}
-		if [ -z "$DM_NAME" ] ; then
-			return
-		fi
-
-		# Utilize DM device name to gather subordinate block devices
-		# using sysfs to avoid userspace utilities
-
-		# If our DEVNAME is something like /dev/dm-177, then we may be
-		# able to get our DMDEV from it.
-		DMDEV=$(echo $DEVNAME | sed 's;/dev/;;g')
-                if [ -n "$DMDEV"  ]; then
-                        DEV=$(ls /sys/block/$DMDEV/slaves)
-                        for elm in "${DEV[@]}"; do
-                                if [[ $elm == "dm-"* ]]; then
-                                        DMDEV=$elm
-                                        break
-                                fi
-                        done
-                fi
-
-		if [ ! -e /sys/block/$DMDEV/slaves/* ] ; then
-			# It's not there, try looking in /dev/mapper
-			DMDEV=$(ls -l --full-time /dev/mapper | grep $DM_NAME |
-			awk '{gsub("../", " "); print $NF}' | head -n 1)
-		fi
-
-		# Use sysfs pointers in /sys/block/dm-X/slaves because using
-		# userspace tools creates lots of overhead and should be avoided
-		# whenever possible. Use awk to isolate lowest instance of
-		# sd device member in dm device group regardless of string
-		# length.
-		DEV=$(ls "/sys/block/$DMDEV/slaves" | awk '
-			{ len=sprintf ("%20s",length($0)); gsub(/ /,0,str); a[NR]=len "_" $0; }
-			END {
-				asort(a)
-				print substr(a[1],22)
-			}')
+		# Choose the shortest name, keeping glob order for ties.
+		DEV=
+		for slave in "$@" ; do
+			[ -e "$slave" ] || continue
+			name=${slave##*/}
+			if [ -z "$DEV" ] || [ "${#name}" -lt "${#DEV}" ] ; then
+				DEV=$name
+			fi
+		done
 
 		if [ -z "$DEV" ] ; then
 			return
@@ -555,36 +542,7 @@ scsi_handler() {
 
 	# Use first running component device if we're handling a dm-mpath device
 	if [ "$MULTIPATH_MODE" = "yes" ] ; then
-		# If udev didn't tell us the UUID via DM_NAME, check /dev/mapper
-		if [ -z "$DM_NAME" ] ; then
-			DM_NAME=$(ls -l --full-time /dev/mapper |
-				grep "$DEV"$ | awk '{print $9}')
-		fi
-
-		# For raw disks udev exports DEVTYPE=partition when
-		# handling partitions, and the rules can be written to
-		# take advantage of this to append a -part suffix.  For
-		# dm devices we get DEVTYPE=disk even for partitions so
-		# we have to append the -part suffix directly in the
-		# helper.
-		if [ "$DEVTYPE" != "partition" ] ; then
-                        # WWNs end with number -> p<partition>, alphabet -> <partition>
-                        # '3' + (WWN length 16) = 17
-                        PART=${DM_NAME:17}
-                        if [[ $PART = "p"*  ]]; then
-                                # Match p[number], remove the 'p' and prepend "-part"
-                                PART=$(echo "$DM_NAME" |
-                                    awk 'match($0,/p[0-9]+$/) {print "-part"substr($0,RSTART+1,RLENGTH-1)}')
-                        elif [[ $PART != "" ]]; then
-                                PART="-part"${PART}
-                        fi
-		fi
-
-		# Strip off partition information.
-                DM_NAME=${DM_NAME:0:17}
-		if [ -z "$DM_NAME" ] ; then
-			return
-		fi
+		get_multipath_name || return
 
 		# Get the raw scsi device name from multipath -ll. Strip off
 		# leading pipe symbols to make field numbering consistent.

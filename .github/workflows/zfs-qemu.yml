@@ -198,6 +198,13 @@ jobs:
       env:
         CI_TYPE: ${{ needs.test-config.outputs.ci_type }}
 
+    - name: Test vdev_id with multipath
+      if: env.REUSED_JOB == '' && matrix.os == 'debian12'
+      timeout-minutes: 5
+      run: |
+        ssh zfs@vm1 'sudo apt-get install -y --no-install-recommends multipath-tools kpartx &&
+          sudo ./zfs/.github/workflows/scripts/qemu-vdev-id-vm.sh'
+
     - name: Prepare artifacts
       if: always() && env.REUSED_JOB == ''
       timeout-minutes: 10
