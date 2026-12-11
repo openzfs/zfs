@@ -55,9 +55,9 @@ log_must zfs set xattr=dir $QFS
 log_must touch $PRJGUARD
 log_must chattr -p $PRJID1 $PRJGUARD
 log_must touch $PRJFILE
-log_must setfattr -n trusted.ea1 -v val1 $PRJFILE
-log_must setfattr -n trusted.ea2 -v val2 $PRJFILE
-log_must setfattr -n trusted.ea3 -v val3 $PRJFILE
+log_must xattrutil set $PRJFILE trusted.ea1=val1
+log_must xattrutil set $PRJFILE trusted.ea2=val2
+log_must xattrutil set $PRJFILE trusted.ea3=val3
 
 sync_pool
 typeset prj_bef=$(project_obj_count $QFS $PRJID1)

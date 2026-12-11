@@ -2172,6 +2172,8 @@ enum zio_encrypt {
 #define	ZFS_XA_NS_LINUX_TRUSTED_PREFIX_LEN	strlen("trusted.")
 #define	ZFS_XA_NS_LINUX_USER_PREFIX		"user."
 #define	ZFS_XA_NS_LINUX_USER_PREFIX_LEN		strlen("user.")
+#define	ZFS_XA_NS_LINUX_OPENZFS_PREFIX		"openzfs."
+#define	ZFS_XA_NS_LINUX_OPENZFS_PREFIX_LEN	strlen("openzfs.")
 
 #define	ZFS_XA_NS_PREFIX_MATCH(ns, name) \
 	(strncmp(name, ZFS_XA_NS_##ns##_PREFIX, \
@@ -2182,7 +2184,8 @@ enum zio_encrypt {
 	    ZFS_XA_NS_PREFIX_MATCH(LINUX_SECURITY, name) || \
 	    ZFS_XA_NS_PREFIX_MATCH(LINUX_SYSTEM, name) || \
 	    ZFS_XA_NS_PREFIX_MATCH(LINUX_TRUSTED, name) || \
-	    ZFS_XA_NS_PREFIX_MATCH(LINUX_USER, name))
+	    ZFS_XA_NS_PREFIX_MATCH(LINUX_USER, name) || \
+	    ZFS_XA_NS_PREFIX_MATCH(LINUX_OPENZFS, name))
 
 #ifdef	__cplusplus
 }

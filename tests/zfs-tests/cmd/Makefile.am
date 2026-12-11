@@ -162,6 +162,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/zed_fd_spill-zedlet
 scripts_zfs_tests_bin_PROGRAMS += %D%/idmap_util
 scripts_zfs_tests_bin_PROGRAMS += %D%/setlease
 scripts_zfs_tests_bin_PROGRAMS += %D%/dio_append_fallocate
+scripts_zfs_tests_bin_PROGRAMS += %D%/xattrutil
 
 %C%_idmap_util_LDADD = libspl.la
 

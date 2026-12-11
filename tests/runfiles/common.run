@@ -835,8 +835,9 @@ tests = ['async_destroy_001_pos']
 tags = ['functional', 'features', 'async_destroy']
 
 [tests/functional/features/large_dnode]
-tests = ['large_dnode_001_pos', 'large_dnode_003_pos', 'large_dnode_004_neg',
-    'large_dnode_005_pos', 'large_dnode_007_neg', 'large_dnode_009_pos']
+tests = ['large_dnode_001_pos', 'large_dnode_002_pos', 'large_dnode_003_pos',
+    'large_dnode_004_neg', 'large_dnode_005_pos', 'large_dnode_007_neg',
+    'large_dnode_009_pos']
 tags = ['functional', 'features', 'large_dnode']
 
 [tests/functional/gang_blocks]

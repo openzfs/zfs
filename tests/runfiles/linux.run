@@ -172,7 +172,7 @@ tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
 tags = ['functional', 'fault']
 
 [tests/functional/features/large_dnode:Linux]
-tests = ['large_dnode_002_pos', 'large_dnode_006_pos', 'large_dnode_008_pos']
+tests = ['large_dnode_006_pos', 'large_dnode_008_pos']
 tags = ['functional', 'features', 'large_dnode']
 
 [tests/functional/getfsuuid:Linux]
@@ -307,3 +307,7 @@ tags = ['functional', 'zvol', 'zvol_misc']
 tests = ['idmap_mount_001', 'idmap_mount_002', 'idmap_mount_003',
     'idmap_mount_004', 'idmap_mount_005']
 tags = ['functional', 'idmap_mount']
+
+[tests/functional/xattr:Linux]
+tests = ['xattr_reserved']
+tags = ['functional', 'xattr']

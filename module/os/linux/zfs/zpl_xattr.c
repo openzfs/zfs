@@ -11,7 +11,10 @@
  */
 /*
  * Copyright (c) 2011, Lawrence Livermore National Security, LLC.
- *
+ * Copyright (c) 2026, TrueNAS.
+ */
+
+/*
  * Extended attributes (xattr) on Solaris are implemented as files
  * which exist in a hidden xattr directory.  These extended attributes
  * can be accessed using the attropen() system call which opens
@@ -858,6 +861,11 @@ __zpl_xattr_trusted_get(struct inode *ip, const char *name,
 	if (!capable(CAP_SYS_ADMIN))
 		return (-EACCES);
 
+	/* reserve attrs under trusted.openzfs.* */
+	if (strncmp(name, ZFS_XA_NS_LINUX_OPENZFS_PREFIX,
+	    ZFS_XA_NS_LINUX_OPENZFS_PREFIX_LEN) == 0)
+		return (-ENODATA);
+
 	zpl_xattr_join_name(xattr_name, sizeof (xattr_name),
 	    XATTR_TRUSTED_PREFIX, XATTR_TRUSTED_PREFIX_LEN,
 	    name, strlen(name));
@@ -876,6 +884,11 @@ __zpl_xattr_trusted_set(const zidmap_t *idmap,
 
 	if (!capable(CAP_SYS_ADMIN))
 		return (-EACCES);
+
+	/* reject modification under trusted.openzfs.* */
+	if (strncmp(name, ZFS_XA_NS_LINUX_OPENZFS_PREFIX,
+	    ZFS_XA_NS_LINUX_OPENZFS_PREFIX_LEN) == 0)
+		return (-EINVAL);
 
 	zpl_xattr_join_name(xattr_name, sizeof (xattr_name),
 	    XATTR_TRUSTED_PREFIX, XATTR_TRUSTED_PREFIX_LEN,
@@ -1359,10 +1372,44 @@ static xattr_handler_t zpl_xattr_acl_default_handler = {
 
 #endif /* CONFIG_FS_POSIX_ACL */
 
+static int
+__zpl_xattr_openzfs_list(struct inode *ip, char *list, size_t list_size,
+    const char *name, size_t name_len)
+{
+	return (1);
+}
+ZPL_XATTR_LIST_WRAPPER(zpl_xattr_openzfs_list);
+
+static int
+__zpl_xattr_openzfs_get(struct inode *ip, const char *name,
+    void *value, size_t size)
+{
+	return (-ENODATA);
+}
+ZPL_XATTR_GET_WRAPPER(zpl_xattr_openzfs_get);
+
+static int
+__zpl_xattr_openzfs_set(const zidmap_t *idmap,
+    struct inode *ip, const char *name,
+    const void *value, size_t size, int flags)
+{
+	return (-EINVAL);
+}
+ZPL_XATTR_SET_WRAPPER(zpl_xattr_openzfs_set);
+
+static xattr_handler_t zpl_xattr_openzfs_handler =
+{
+	.prefix	= ZFS_XA_NS_LINUX_OPENZFS_PREFIX,
+	.list	= zpl_xattr_openzfs_list,
+	.get	= zpl_xattr_openzfs_get,
+	.set	= zpl_xattr_openzfs_set,
+};
+
 xattr_handler_t *zpl_xattr_handlers[] = {
 	&zpl_xattr_security_handler,
 	&zpl_xattr_trusted_handler,
 	&zpl_xattr_user_handler,
+	&zpl_xattr_openzfs_handler,
 #ifdef CONFIG_FS_POSIX_ACL
 	&zpl_xattr_acl_access_handler,
 	&zpl_xattr_acl_default_handler,
@@ -1384,6 +1431,10 @@ zpl_xattr_handler(const char *name)
 	if (strncmp(name, XATTR_SECURITY_PREFIX,
 	    XATTR_SECURITY_PREFIX_LEN) == 0)
 		return (&zpl_xattr_security_handler);
+
+	if (strncmp(name, ZFS_XA_NS_LINUX_OPENZFS_PREFIX,
+	    ZFS_XA_NS_LINUX_OPENZFS_PREFIX_LEN) == 0)
+		return (&zpl_xattr_openzfs_handler);
 
 #ifdef CONFIG_FS_POSIX_ACL
 	if (strncmp(name, XATTR_NAME_POSIX_ACL_ACCESS,
