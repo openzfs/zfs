@@ -50,6 +50,9 @@ ENTRY(setjmp)
 	mov	x8, sp
 	str	x8, [x0], #8
 
+	/* Store the shadow call stack pointer */
+	str	x18, [x0], #8
+
 	/* Store the general purpose registers and lr */
 	stp	x19, x20, [x0], #16
 	stp	x21, x22, [x0], #16
@@ -67,6 +70,9 @@ ENTRY(longjmp)
 	/* Restore the stack pointer */
 	ldr	x8, [x0], #8
 	mov	sp, x8
+
+	/* Restore the shadow call stack pointer */
+	ldr	x18, [x0], #8
 
 	/* Restore the general purpose registers and lr */
 	ldp	x19, x20, [x0], #16
