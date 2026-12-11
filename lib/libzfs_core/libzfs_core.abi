@@ -97,7 +97,11 @@
     <elf-symbol name='lzc_hold' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_initialize' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_ioctl_fd' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_keyslot_add' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_keyslot_remove' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_keyslot_rewrap' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_load_key' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_load_key_slot' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_pool_checkpoint' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_pool_checkpoint_discard' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_pool_prefetch' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -4033,6 +4037,14 @@
       <parameter type-id='3502e3ff' name='wkeylen'/>
       <return type-id='95e97e5e'/>
     </function-decl>
+    <function-decl name='lzc_load_key_slot' mangled-name='lzc_load_key_slot' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_load_key_slot'>
+      <parameter type-id='80f4b756' name='fsname'/>
+      <parameter type-id='c19b74c3' name='noop'/>
+      <parameter type-id='ae3e8ca6' name='wkeydata'/>
+      <parameter type-id='3502e3ff' name='wkeylen'/>
+      <parameter type-id='9c313c2d' name='slot'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
     <function-decl name='lzc_unload_key' mangled-name='lzc_unload_key' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_unload_key'>
       <parameter type-id='80f4b756' name='fsname'/>
       <return type-id='95e97e5e'/>
@@ -4040,6 +4052,28 @@
     <function-decl name='lzc_change_key' mangled-name='lzc_change_key' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_change_key'>
       <parameter type-id='80f4b756' name='fsname'/>
       <parameter type-id='9c313c2d' name='crypt_cmd'/>
+      <parameter type-id='5ce45b60' name='props'/>
+      <parameter type-id='ae3e8ca6' name='wkeydata'/>
+      <parameter type-id='3502e3ff' name='wkeylen'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='lzc_keyslot_add' mangled-name='lzc_keyslot_add' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_keyslot_add'>
+      <parameter type-id='80f4b756' name='fsname'/>
+      <parameter type-id='9c313c2d' name='slot'/>
+      <parameter type-id='5ce45b60' name='props'/>
+      <parameter type-id='ae3e8ca6' name='wkeydata'/>
+      <parameter type-id='3502e3ff' name='wkeylen'/>
+      <parameter type-id='5d6479ae' name='slot_out'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='lzc_keyslot_remove' mangled-name='lzc_keyslot_remove' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_keyslot_remove'>
+      <parameter type-id='80f4b756' name='fsname'/>
+      <parameter type-id='9c313c2d' name='slot'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='lzc_keyslot_rewrap' mangled-name='lzc_keyslot_rewrap' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_keyslot_rewrap'>
+      <parameter type-id='80f4b756' name='fsname'/>
+      <parameter type-id='9c313c2d' name='slot'/>
       <parameter type-id='5ce45b60' name='props'/>
       <parameter type-id='ae3e8ca6' name='wkeydata'/>
       <parameter type-id='3502e3ff' name='wkeylen'/>

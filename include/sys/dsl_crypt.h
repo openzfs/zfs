@@ -39,6 +39,65 @@
 #define	DSL_CRYPTO_KEY_VERSION		"DSL_CRYPTO_VERSION"
 
 /*
+ * Key slot numbers. Slot 1 is the primary slot and uses the legacy on-disk
+ * names above. Slots 2 and up are added by feature@keyslots.
+ */
+#define	DSL_CRYPTO_KEY_SLOT_PRIMARY	1
+
+/*
+ * Base name of the entry that seals an alternate slot's wrapping key. The
+ * full entry name is this prefix followed by "_<n>".
+ */
+#define	DSL_CRYPTO_KEY_SLOT_WRAP_PREFIX	"DSL_CRYPTO_WRAP"
+
+/*
+ * A key-slot ZAP entry name is "DSL_CRYPTO_<FIELD>_<n>"; the longest is
+ * "DSL_CRYPTO_PBKDF2ITERS_" plus a 64-bit number and the NUL.
+ */
+#define	DSL_CRYPTO_KEY_SLOT_NAME_MAX	64
+
+/*
+ * Fields of a key slot whose ZAP entry name depends on the slot number, as
+ * resolved by dsl_crypto_key_slot_name(). The master and HMAC entries are
+ * specific to slot 1; slots 2 and up seal the root's wrapping key in a WRAP
+ * entry instead.
+ */
+typedef enum dsl_crypto_key_slot_field {
+	DSL_CRYPTO_KEY_SLOT_MASTER,	/* wrapped master key (slot 1 only) */
+	DSL_CRYPTO_KEY_SLOT_HMAC,	/* wrapped HMAC key (slot 1 only) */
+	DSL_CRYPTO_KEY_SLOT_WRAP,	/* sealed root wkey (slots >= 2 only) */
+	DSL_CRYPTO_KEY_SLOT_IV,
+	DSL_CRYPTO_KEY_SLOT_MAC,
+	DSL_CRYPTO_KEY_SLOT_KEYFORMAT,
+	DSL_CRYPTO_KEY_SLOT_PBKDF2SALT,
+	DSL_CRYPTO_KEY_SLOT_PBKDF2ITERS,
+	DSL_CRYPTO_KEY_SLOT_FIELDS	/* number of fields */
+} dsl_crypto_key_slot_field_t;
+
+/*
+ * Arguments for adding a key slot to an encryption root's key object. The
+ * caller fills in the slot's key material and parameters; the check pass fills
+ * in the root's key object, its guid and cipher suite, the chosen slot number
+ * and the root's wrapping key for the sync pass to use.
+ */
+typedef struct dsl_crypto_key_slot_args {
+	/* caller input */
+	uint64_t dcks_slot;
+	boolean_t dcks_auto;			/* caller asked for any slot */
+	zfs_keyformat_t dcks_keyformat;
+	uint64_t dcks_salt;
+	uint64_t dcks_iters;
+	const char *dcks_keylocation;		/* optional */
+	uint8_t dcks_wkey_n[WRAPPING_KEY_LEN];
+
+	/* filled in by the check pass */
+	uint64_t dcks_dckobj;			/* root's key object */
+	uint64_t dcks_guid;			/* key object's guid */
+	uint64_t dcks_crypt;			/* key object's cipher suite */
+	uint8_t dcks_wkey_1[WRAPPING_KEY_LEN];	/* root's wrapping key */
+} dsl_crypto_key_slot_args_t;
+
+/*
  * In-memory representation of a wrapping key. One of these structs will exist
  * for each encryption root with its key loaded.
  */
@@ -97,6 +156,9 @@ typedef struct dsl_crypto_params {
 
 	/* the wrapping key */
 	dsl_wrapping_key_t *cp_wkey;
+
+	/* slot the wrapping key is loaded from; 1 is the primary slot */
+	uint64_t cp_slot;
 } dsl_crypto_params_t;
 
 /*
@@ -169,6 +231,29 @@ int dsl_crypto_can_set_keylocation(const char *dsname, const char *keylocation);
 uint64_t dsl_dataset_max_blksz(struct dsl_dataset *ds);
 int dsl_crypto_check_blksz(const char *dsname, uint64_t blksz);
 boolean_t dsl_dir_incompatible_encryption_version(dsl_dir_t *dd);
+const char *dsl_crypto_key_slot_name(char *buf, size_t buflen, uint64_t slot,
+    dsl_crypto_key_slot_field_t field);
+uint64_t dsl_crypto_key_slot_wrap_parse(const char *name);
+boolean_t dsl_crypto_key_slot_params_valid(zfs_keyformat_t keyformat,
+    uint64_t salt, uint64_t iters);
+int dsl_crypto_key_slot_add_check(struct dsl_dataset *ds,
+    dsl_crypto_key_slot_args_t *args);
+void dsl_crypto_key_slot_add_sync(struct dsl_dataset *ds,
+    dsl_crypto_key_slot_args_t *args, dmu_tx_t *tx);
+int dsl_crypto_key_slot_rewrap_check(struct dsl_dataset *ds,
+    dsl_crypto_key_slot_args_t *args);
+int spa_keystore_keyslot_add(const char *dsname,
+    dsl_crypto_key_slot_args_t *args);
+int spa_keystore_keyslot_rewrap(const char *dsname,
+    dsl_crypto_key_slot_args_t *args);
+int spa_keystore_keyslot_remove(const char *dsname,
+    dsl_crypto_key_slot_args_t *args);
+int dsl_crypto_key_slot_remove_check(struct dsl_dataset *ds,
+    dsl_crypto_key_slot_args_t *args);
+void dsl_crypto_key_slot_remove_sync(struct dsl_dataset *ds,
+    dsl_crypto_key_slot_args_t *args, dmu_tx_t *tx);
+int dsl_crypto_key_slot_unwrap(objset_t *mos, uint64_t dckobj, uint64_t slot,
+    crypto_key_t *wkey_n, uint8_t *wkey1_out);
 
 void spa_keystore_init(spa_keystore_t *sk);
 void spa_keystore_fini(spa_keystore_t *sk);

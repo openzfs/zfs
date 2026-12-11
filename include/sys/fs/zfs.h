@@ -520,6 +520,7 @@ _SYS_FS_ZFS_H zfs_prop_t zfs_name_to_prop(const char *);
 _SYS_FS_ZFS_H boolean_t zfs_prop_user(const char *);
 _SYS_FS_ZFS_H boolean_t zfs_prop_userquota(const char *);
 _SYS_FS_ZFS_H boolean_t zfs_prop_written(const char *);
+_SYS_FS_ZFS_H boolean_t zfs_prop_keyslot_location(const char *, uint64_t *);
 _SYS_FS_ZFS_H int zfs_prop_index_to_string(zfs_prop_t, uint64_t, const char **);
 _SYS_FS_ZFS_H int zfs_prop_string_to_index(zfs_prop_t, const char *,
     uint64_t *);
@@ -1716,6 +1717,9 @@ typedef enum zfs_ioc {
 	ZFS_IOC_POOL_PREFETCH,			/* 0x5a58 */
 	ZFS_IOC_DDT_PRUNE,			/* 0x5a59 */
 	ZFS_IOC_POOL_CONDENSE,			/* 0x5a5a */
+	ZFS_IOC_KEYSLOT_ADD,			/* 0x5a5b */
+	ZFS_IOC_KEYSLOT_REMOVE,			/* 0x5a5c */
+	ZFS_IOC_KEYSLOT_REWRAP,			/* 0x5a5d */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
