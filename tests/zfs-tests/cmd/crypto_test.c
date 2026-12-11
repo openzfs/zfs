@@ -529,8 +529,8 @@ static const char *aes_gcm_impl[][2] = {
 	{ "aesni",   "pclmulqdq" },
 	{ "x86_64",  "avx" },
 	{ "aesni",   "avx" },
-	{ "x86_64",  "avx2" },
-	{ "aesni",   "avx2" },
+	{ "x86_64",  "avx2-vaes" },
+	{ "aesni",   "avx2-vaes" },
 };
 
 /* signature of function to call after setting implementation params */
@@ -760,6 +760,150 @@ decrypt_one(crypto_mechanism_t *mech,
 	return (rv);
 }
 
+/*
+ * Spread len bytes at buf over iovecs. Layout 0 is the one ZFS uses: one
+ * iovec for the data and, when split is non-zero, a separate one for the
+ * last len - split bytes (the tag). Other layouts cut the buffer into
+ * pieces of 1 to 33 bytes from a sequence seeded by layout, so blocks
+ * straddle iovec boundaries at every offset.
+ */
+static int
+split_iovecs(uint8_t *buf, size_t len, size_t split, uint32_t layout,
+    iovec_t *iov)
+{
+	uint32_t state = layout * 2654435761U + 1;
+	int n = 0;
+
+	if (layout == 0) {
+		if (split > 0) {
+			iov[n].iov_base = buf;
+			iov[n++].iov_len = split;
+		}
+		if (len > split) {
+			iov[n].iov_base = buf + split;
+			iov[n++].iov_len = len - split;
+		}
+		return (n);
+	}
+	for (size_t off = 0; off < len; ) {
+		state = state * 1103515245U + 12345U;
+		size_t piece = MIN(1 + (state >> 16) % 33, len - off);
+		iov[n].iov_base = buf + off;
+		iov[n++].iov_len = piece;
+		off += piece;
+	}
+	return (n);
+}
+
+/*
+ * call crypto_decrypt() with the ciphertext, tag and output spread over
+ * iovecs (layout as for split_iovecs(); output uses a different layout).
+ */
+static int
+decrypt_uio(crypto_mechanism_t *mech,
+    const uint8_t *key, size_t keylen,
+    const uint8_t *ct, size_t ctlen,
+    const uint8_t *tag, size_t taglen,
+    uint8_t *out, size_t outlen, uint32_t layout)
+{
+	uint8_t inbuf[1024];
+	iovec_t iniov[1024], outiov[1024];
+	zfs_uio_t inuio = {0}, outuio = {0};
+
+	crypto_key_t k = {
+		.ck_data = (uint8_t *)key,
+		.ck_length = keylen << 3,
+	};
+
+	memcpy(inbuf, ct, ctlen);
+	memcpy(inbuf + ctlen, tag, taglen);
+
+	zfs_uio_iov(&inuio) = iniov;
+	zfs_uio_iovcnt(&inuio) = split_iovecs(inbuf, ctlen + taglen, ctlen,
+	    layout, iniov);
+	zfs_uio_segflg(&inuio) = UIO_SYSSPACE;
+	zfs_uio_iov(&outuio) = outiov;
+	zfs_uio_iovcnt(&outuio) = split_iovecs(out, outlen, outlen,
+	    layout == 0 ? 0 : layout + 1000, outiov);
+	zfs_uio_segflg(&outuio) = UIO_SYSSPACE;
+
+	crypto_data_t i = {
+		.cd_format = CRYPTO_DATA_UIO,
+		.cd_offset = 0,
+		.cd_length = ctlen + taglen,
+		.cd_uio = &inuio,
+	};
+	crypto_data_t o = {
+		.cd_format = CRYPTO_DATA_UIO,
+		.cd_offset = 0,
+		.cd_length = outlen,
+		.cd_uio = &outuio,
+	};
+
+	return (crypto_decrypt(mech, &i, &k, NULL, &o));
+}
+
+#define	UIO_LAYOUTS	8
+
+/*
+ * After a rejected decrypt the output must hold no plaintext: it is either
+ * untouched (still the 0xa5 fill) or wiped to zero.
+ */
+static boolean_t
+no_plaintext_left(const uint8_t *out, size_t len)
+{
+	boolean_t untouched = B_TRUE, wiped = B_TRUE;
+
+	for (size_t b = 0; b < len; b++) {
+		untouched &= (out[b] == 0xa5);
+		wiped &= (out[b] == 0);
+	}
+	return (untouched || wiped);
+}
+
+/*
+ * Decrypt the test's ciphertext through uios in every layout. Each result
+ * must equal the contiguous decrypt (decrypt_rv, decrypt_buf), and a
+ * rejected decrypt must not leave plaintext in the output.
+ */
+static boolean_t
+test_uio_layouts(crypto_mechanism_t *mech, const crypto_test_t *test,
+    int decrypt_rv, const uint8_t *decrypt_buf)
+{
+	boolean_t pass = B_TRUE;
+
+	for (uint32_t layout = 0; layout < UIO_LAYOUTS; layout++) {
+		uint8_t out[1024];
+
+		memset(out, 0xa5, sizeof (out));
+		init_mech(mech, test->alg, test->iv.val, test->iv.len,
+		    test->aad.val, test->aad.len, test->msg.len, test->tag.len,
+		    B_TRUE);
+		int rv = decrypt_uio(mech, test->key.val, test->key.len,
+		    test->ct.val, test->ct.len, test->tag.val, test->tag.len,
+		    out, test->ct.len, layout);
+
+		if (rv != decrypt_rv) {
+			printf("%s[%ju]: uio layout %u: rv 0x%02x, "
+			    "contiguous rv 0x%02x\n", test->fileloc,
+			    (uintmax_t)test->id, layout, rv, decrypt_rv);
+			pass = B_FALSE;
+		} else if (rv == CRYPTO_SUCCESS &&
+		    memcmp(out, decrypt_buf, test->ct.len) != 0) {
+			printf("%s[%ju]: uio layout %u: plaintext differs\n",
+			    test->fileloc, (uintmax_t)test->id, layout);
+			pass = B_FALSE;
+		} else if (rv != CRYPTO_SUCCESS &&
+		    !no_plaintext_left(out, test->ct.len)) {
+			printf("%s[%ju]: uio layout %u: plaintext left after "
+			    "a rejected decrypt\n", test->fileloc,
+			    (uintmax_t)test->id, layout);
+			pass = B_FALSE;
+		}
+	}
+	return (pass);
+}
+
 /* ========== */
 
 /* correctness tests */
@@ -972,6 +1116,7 @@ run_tests(const char *alginfo, const crypto_test_t *tests,
 		init_mech(&mech, test->alg, test->iv.val, test->iv.len,
 		    test->aad.val, test->aad.len, test->msg.len, test->tag.len,
 		    B_TRUE);
+		memset(decrypt_buf, 0xa5, sizeof (decrypt_buf));
 		int decrypt_rv = decrypt_one(&mech,
 		    test->key.val, test->key.len,
 		    test->ct.val, test->ct.len,
@@ -979,8 +1124,20 @@ run_tests(const char *alginfo, const crypto_test_t *tests,
 		    decrypt_buf, test->ct.len, NULL);
 
 		/* consider results and if it passed, count it */
-		if (test_result(test, encrypt_rv, encrypt_buf,
-		    decrypt_rv, decrypt_buf, outmode))
+		boolean_t pass = test_result(test, encrypt_rv, encrypt_buf,
+		    decrypt_rv, decrypt_buf, outmode);
+
+		if (decrypt_rv != CRYPTO_SUCCESS &&
+		    !no_plaintext_left(decrypt_buf, test->ct.len)) {
+			printf("%s[%ju]: plaintext left after a rejected "
+			    "decrypt\n", test->fileloc, (uintmax_t)test->id);
+			pass = B_FALSE;
+		}
+
+		if (!test_uio_layouts(&mech, test, decrypt_rv, decrypt_buf))
+			pass = B_FALSE;
+
+		if (pass)
 			npass++;
 	}
 

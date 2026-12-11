@@ -286,6 +286,10 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 		length_needed = aes_ctx.ac_data_len;
 		break;
 	case AES_GCM_MECH_INFO_TYPE:
+		if (ciphertext->cd_length < aes_ctx.ac_tag_len) {
+			ret = CRYPTO_ENCRYPTED_DATA_LEN_RANGE;
+			goto out;
+		}
 		length_needed = ciphertext->cd_length - aes_ctx.ac_tag_len;
 		break;
 	default:
@@ -301,6 +305,21 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 
 	saved_offset = plaintext->cd_offset;
 	saved_length = plaintext->cd_length;
+
+	if (mechanism->cm_type == AES_GCM_MECH_INFO_TYPE) {
+		/* GCM decrypts the whole message in one pass. */
+		ret = gcm_decrypt_atomic((gcm_ctx_t *)&aes_ctx, ciphertext,
+		    plaintext, AES_BLOCK_LEN, aes_encrypt_block,
+		    aes_xor_block);
+		if ((ret == CRYPTO_SUCCESS) && (ciphertext != plaintext)) {
+			plaintext->cd_length =
+			    plaintext->cd_offset - saved_offset;
+		} else {
+			plaintext->cd_length = saved_length;
+		}
+		plaintext->cd_offset = saved_offset;
+		goto out;
+	}
 
 	/*
 	 * Do an update on the specified input data.
@@ -319,36 +338,21 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 	}
 
 	if (ret == CRYPTO_SUCCESS) {
-		if (mechanism->cm_type == AES_CCM_MECH_INFO_TYPE) {
-			ASSERT(aes_ctx.ac_processed_data_len
-			    == aes_ctx.ac_data_len);
-			ASSERT(aes_ctx.ac_processed_mac_len
-			    == aes_ctx.ac_mac_len);
-			ret = ccm_decrypt_final((ccm_ctx_t *)&aes_ctx,
-			    plaintext, AES_BLOCK_LEN, aes_encrypt_block,
-			    aes_copy_block, aes_xor_block);
-			ASSERT0(aes_ctx.ac_remainder_len);
-			if ((ret == CRYPTO_SUCCESS) &&
-			    (ciphertext != plaintext)) {
-				plaintext->cd_length =
-				    plaintext->cd_offset - saved_offset;
-			} else {
-				plaintext->cd_length = saved_length;
-			}
-		} else if (mechanism->cm_type == AES_GCM_MECH_INFO_TYPE) {
-			ret = gcm_decrypt_final((gcm_ctx_t *)&aes_ctx,
-			    plaintext, AES_BLOCK_LEN, aes_encrypt_block,
-			    aes_xor_block);
-			ASSERT0(aes_ctx.ac_remainder_len);
-			if ((ret == CRYPTO_SUCCESS) &&
-			    (ciphertext != plaintext)) {
-				plaintext->cd_length =
-				    plaintext->cd_offset - saved_offset;
-			} else {
-				plaintext->cd_length = saved_length;
-			}
-		} else
-			__builtin_unreachable();
+		ASSERT(aes_ctx.ac_processed_data_len
+		    == aes_ctx.ac_data_len);
+		ASSERT(aes_ctx.ac_processed_mac_len
+		    == aes_ctx.ac_mac_len);
+		ret = ccm_decrypt_final((ccm_ctx_t *)&aes_ctx,
+		    plaintext, AES_BLOCK_LEN, aes_encrypt_block,
+		    aes_copy_block, aes_xor_block);
+		ASSERT0(aes_ctx.ac_remainder_len);
+		if ((ret == CRYPTO_SUCCESS) &&
+		    (ciphertext != plaintext)) {
+			plaintext->cd_length =
+			    plaintext->cd_offset - saved_offset;
+		} else {
+			plaintext->cd_length = saved_length;
+		}
 	} else {
 		plaintext->cd_length = saved_length;
 	}
