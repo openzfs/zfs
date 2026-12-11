@@ -18,7 +18,7 @@
 .\" Copyright (c) 2017 Open-E, Inc. All Rights Reserved.
 .\" Copyright (c) 2026 Seagate Technology, LLC.
 .\"
-.Dd September 21, 2026
+.Dd December 10, 2026
 .Dt ZPOOLCONCEPTS 7
 .Os
 .
@@ -52,7 +52,11 @@ A regular file.
 The use of files as a backing store is strongly discouraged.
 It is designed primarily for experimental purposes, as the fault tolerance of a
 file is only as good as the file system on which it resides.
-A file must be specified by a full path.
+When creating a pool, specify a file by its full path or a relative path
+beginning with
+.Pa ./
+or
+.Pa ../ .
 .It Sy mirror
 A mirror of two or more devices.
 Data is replicated in an identical fashion across all components of a mirror.
