@@ -266,6 +266,7 @@ if sys.platform.startswith('freebsd'):
         'block_cloning/block_cloning_disabled_copyfilerange_clone':
             ['SKIP', cfr_reason],
         'renameat2/renameat2_exchange': ['SKIP', renameat2_exchange_reason],
+        'slog/slog_replay_fs_removed_object': ['SKIP', na_reason],
         'stat/statx_dioalign': ['SKIP', na_reason],
         'stat/statx_dioreadalign': ['SKIP', na_reason],
     })
