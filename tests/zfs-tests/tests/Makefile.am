@@ -478,6 +478,11 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/acl/posix/posix_003_pos.ksh \
 	functional/acl/posix/posix_004_pos.ksh \
 	functional/acl/posix/posix_005_pos.ksh \
+	functional/acl/posix/posix_006_pos.ksh \
+	functional/acl/posix/posix_007_pos.ksh \
+	functional/acl/posix/posix_008_pos.ksh \
+	functional/acl/posix/posix_009_pos.ksh \
+	functional/acl/posix/posix_010_pos.ksh \
 	functional/acl/posix-sa/cleanup.ksh \
 	functional/acl/posix-sa/posix_001_pos.ksh \
 	functional/acl/posix-sa/posix_002_pos.ksh \
@@ -2459,6 +2464,8 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/slog/slog_indirect_shared_error.ksh \
 	functional/slog/slog_replay_fs_001.ksh \
 	functional/slog/slog_replay_fs_002.ksh \
+	functional/slog/slog_replay_fs_posixacl.ksh \
+	functional/slog/slog_replay_fs_posixacl_order.ksh \
 	functional/slog/slog_replay_fs_split_truncate.ksh \
 	functional/slog/slog_replay_fs_split_write.ksh \
 	functional/slog/slog_replay_fs_xattr_dir.ksh \

@@ -24,7 +24,8 @@ tags = ['functional']
 
 [tests/functional/acl/posix:Linux]
 tests = ['posix_001_pos', 'posix_002_pos', 'posix_003_pos',
-    'posix_004_pos', 'posix_005_pos']
+    'posix_004_pos', 'posix_005_pos', 'posix_006_pos',
+    'posix_007_pos', 'posix_008_pos', 'posix_009_pos', 'posix_010_pos']
 tags = ['functional', 'acl', 'posix']
 
 [tests/functional/acl/posix-sa:Linux]
@@ -260,6 +261,10 @@ pre =
 post =
 tests = ['simd_supported']
 tags = ['functional', 'simd']
+
+[tests/functional/slog:Linux]
+tests = ['slog_replay_fs_posixacl', 'slog_replay_fs_posixacl_order']
+tags = ['functional', 'slog']
 
 [tests/functional/snapdir:Linux]
 tests = ['snapdir_admin_create_destroy', 'snapdir_admin_rename_destroy',
