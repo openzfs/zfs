@@ -4041,7 +4041,7 @@ vdev_raidz_io_done_unrecoverable(zio_t *zio)
 			raidz_col_t *rc = &rr->rr_col[c];
 			vdev_t *cvd = zio->io_vd->vdev_child[rc->rc_devidx];
 
-			if (rc->rc_error != 0)
+			if (rc->rc_error != 0 || rc->rc_size == 0)
 				continue;
 
 			zio_bad_cksum_t zbc;
