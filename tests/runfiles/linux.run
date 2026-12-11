@@ -72,6 +72,10 @@ tests = ['zfs_mount_006_pos', 'zfs_mount_008_pos', 'zfs_mount_013_pos',
     'zfs_mount_014_neg', 'zfs_multi_mount']
 tags = ['functional', 'cli_root', 'zfs_mount']
 
+[tests/functional/cli_root/zfs_receive:Linux]
+tests = ['zfs_receive_signal']
+tags = ['functional', 'cli_root', 'zfs_receive']
+
 [tests/functional/cli_root/zfs_rollback:Linux]
 tests = ['zfs_rollback_held_unlinked']
 tags = ['functional', 'cli_root', 'zfs_rollback']
