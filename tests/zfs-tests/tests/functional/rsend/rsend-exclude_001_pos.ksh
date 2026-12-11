@@ -57,12 +57,12 @@ log_must zfs create $recvfs
 
 log_must zfs snapshot -r $sendfs@A
 
-# Now we'll send $sendfs@A, but exclude ds1/sub1
-log_must zfs send -R --exclude ds1/sub1 $sendfs@A > $BACKDIR/stream1
+# Now we'll send $sendfs@A, but exclude $sendfs/ds1/sub1
+log_must zfs send -R --exclude $sendfs/ds1/sub1 $sendfs@A > $BACKDIR/stream1
 log_must zfs recv -dFu $recvfs < $BACKDIR/stream1
 log_must zfs list -r $recvfs > $BACKDIR/list
-lost_mustnot grep -q ds1/sub1/sub2 $BACKDIR/list
-lost_mustnot grep -q ds1/sub1 $BACKDIR/list
+log_mustnot grep -q ds1/sub1/sub2 $BACKDIR/list
+log_mustnot grep -q ds1/sub1 $BACKDIR/list
 log_must grep -q ds2/sub1 $BACKDIR/list
 
 log_pass "Verify recursive incremental excluding datasets behave properly."

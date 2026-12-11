@@ -66,8 +66,8 @@ log_must zfs snapshot -r $sendfs@A
 log_must zfs send -R --exclude $sendfs/enc  $sendfs@A > $BACKDIR/stream1
 log_must zfs recv -dFu $recvfs < $BACKDIR/stream1
 log_must zfs list -r $recvfs > $BACKDIR/list
-lost_mustnot grep -q enc/enc2 $BACKDIR/list
-lost_mustnot grep -q enc $BACKDIR/list
+log_mustnot grep -q enc/enc2 $BACKDIR/list
+log_mustnot grep -q enc $BACKDIR/list
 log_must grep -q ds2/sub1 $BACKDIR/list
 
 log_pass "Verify recursive incremental excluding encrypted datasets behave properly."
