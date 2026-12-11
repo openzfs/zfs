@@ -28,6 +28,7 @@ CLEANUP="yes"
 CLEANUPALL="no"
 KMSG=""
 TIMEOUT_DEBUG=""
+WEBSERVER=""
 LOOPBACK="yes"
 STACK_TRACER="no"
 FILESIZE="4G"
@@ -266,10 +267,22 @@ declare -A testdb=(["mmp"]=1226 ["fault"]=908 ["events"]=774 ["raidz"]=712
 #
 # "acl,alloc_class,append,async_destroy,atime,block_cloning,bootfs, ..."
 #
+# USAGE:
+# 	split_tags [option]
+#
+# option:
+# 	"runtime": Return runtime ordered list instead of alphabetically sorted.
+#
 split_tags() {
 	# Get numerator and denominator
 	NUM=$(echo "$TAGS" | cut -d/ -f1)
 	DEN=$(echo "$TAGS" | cut -d/ -f2)
+
+	option=""
+	if [ $# == 1 ] ; then
+		option="$1"
+	fi
+
 	# At the point this is called, RUNFILES will contain a comma separated
 	# list of full paths to the runfiles, like:
 	#
@@ -375,8 +388,16 @@ split_tags() {
 	#
 	# Sort the list alphabetically and make it comma separated.  Remove
 	# the trailing comma.
-	echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
-		sort | xargs printf "%s," | sed -E 's/,$//'
+	#
+	# The user can pass $option="descending" to get the list in descending
+	# order.
+	if [ "$option" == "descending" ] ; then
+		echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
+			xargs printf "%s," | sed -E 's/,$//'
+	else
+		echo "${tests[$NUM]}" | sed 's/ /\n/g' | \
+			sort | xargs printf "%s," | sed -E 's/,$//'
+	fi
 }
 
 #
@@ -474,13 +495,63 @@ constrain_path() {
 	fi
 }
 
+# Startup a lightweight webserver and serve up the test group names.
+# Each HTTP GET will return a single plaintext string with the next test group
+# name (like "zpool_list").  This function returns once all the
+# test group names have been served up.
+do_webserver() {
+	if [ -n "$TAGS" ] ; then
+		TAGS="1/1"
+	fi
+	csvtags=$(split_tags "descending")
+	# csvtags looks like:
+	#
+	# mmp,fault,events,raidz,l2arc,slog,zpool_scrub,zpool_import ...
+	#
+	# First, replace commas with spaces
+	groups=${csvtags//,/ }
+
+	# It seems wrong to call python from a bash script, yet it's also the
+	# easiest and lest error-prone way to get a cross-platform webserver
+	# going.  Serve the test group names and shutdown the server once the
+	# last test group is passed.
+	echo "$groups" | python3 -c '
+#!/usr/bin/env python3
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+groups = sys.stdin.read().split()
+class SimpleHandler(BaseHTTPRequestHandler):
+
+  def do_GET(self):
+    self.send_response(200)
+    self.send_header("Content-type", "text/plain; charset=utf-8")
+    self.end_headers()
+    self.wfile.write(groups.pop(0).encode())
+
+    # If we do not have any more test groups then shutdown the server
+    if not groups:
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+if __name__ == "__main__":
+  server = HTTPServer(("0.0.0.0", 8080), SimpleHandler)
+try:
+    server.serve_forever()
+except KeyboardInterrupt:
+    server.server_close()
+finally:
+    server.server_close()
+'
+
+}
+
 #
 # Output a useful usage message.
 #
 usage() {
 cat << EOF
 USAGE:
-$0 [-hvqxkfS] [-s SIZE] [-r RUNFILES] [-t PATH] [-u USER]
+$0 [-hvqxkfSW] [-s SIZE] [-r RUNFILES] [-t PATH] [-u USER]
 
 DESCRIPTION:
 	ZFS Test Suite launch script
@@ -496,6 +567,7 @@ OPTIONS:
 	-K          Log test names to /dev/kmsg
 	-f          Use files only, disables block device tests
 	-O          Dump debugging info to /dev/kmsg on test timeout
+	-W	    Serve up test group names as a webserver at port 8080
 	-S          Enable stack tracer (negative performance impact)
 	-c          Only create and populate constrained path
 	-R          Automatically rerun failing tests
@@ -534,7 +606,7 @@ $0 -x
 EOF
 }
 
-while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:p' OPTION; do
+while getopts 'hPvqxkKfScRmOWn:d:Ds:r:?t:T:u:I:p' OPTION; do
 	case $OPTION in
 	h)
 		usage
@@ -582,6 +654,9 @@ while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:p' OPTION; do
 		;;
 	O)
 		TIMEOUT_DEBUG="yes"
+		;;
+	W)
+		WEBSERVER="yes"
 		;;
 	d)
 		FILEDIR="$OPTARG"
@@ -705,6 +780,11 @@ for RUNFILE in $RUNFILES; do
 done
 unset IFS
 RUNFILES=${R#,}
+
+if [ "$WEBSERVER" == "yes" ] ; then
+	do_webserver
+	exit
+fi
 
 # The tag can be a fraction to indicate which portion of ZTS to run, Like
 #
