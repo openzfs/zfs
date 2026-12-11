@@ -24,20 +24,28 @@
 
 #
 # DESCRIPTION:
-# Executing 'zpool list' command with bad options fails.
+# Executing 'zpool list' command with bad options fails. So does naming
+# a pool that does not exist, alone or beside one that does.
 #
 # STRATEGY:
 # 1. Create an array of badly formed 'zpool list' options.
 # 2. Execute each element of the array.
 # 3. Verify an error code is returned.
+# 4. Verify the pool that does exist is still listed.
 #
 
 verify_runnable "both"
 
-set -A args "" "-?" "-f" "-o" \
-	"-o fakeproperty" "-o name,size,fakeproperty"
+if ! is_global_zone; then
+	TESTPOOL=${TESTPOOL%%/*}
+fi
 
-log_assert "Executing 'zpool list' with bad options fails"
+set -A args "" "-?" "-f" "-o" \
+	"-o fakeproperty" "-o name,size,fakeproperty" \
+	"nonexistpool" "$TESTPOOL nonexistpool" "nonexistpool $TESTPOOL" \
+	"-j $TESTPOOL nonexistpool" "$TESTPOOL nonexistpool 1 2"
+
+log_assert "Executing 'zpool list' with bad options or a missing pool fails"
 
 typeset -i i=1
 while [[ $i -lt ${#args[*]} ]]; do
@@ -45,4 +53,9 @@ while [[ $i -lt ${#args[*]} ]]; do
 	((i = i + 1))
 done
 
-log_pass "Executing 'zpool list' with bad options fails"
+log_must eval "zpool list -H -o name $TESTPOOL nonexistpool 2>/dev/null | \
+    grep -Fqx '$TESTPOOL'"
+log_must eval "zpool list -j $TESTPOOL nonexistpool 2>/dev/null | \
+    grep -Fq '\"$TESTPOOL\"'"
+
+log_pass "Executing 'zpool list' with bad options or a missing pool fails"
