@@ -4948,9 +4948,12 @@ dbuf_sync_lightweight(dbuf_dirty_record_t *dr, dmu_tx_t *tx)
 	 */
 	if (dr->dr_dnode->dn_phys->dn_nlevels != 1) {
 		parent_db = dr->dr_parent->dr_dbuf;
-		assert_db_data_addr_locked(parent_db);
-		rw_enter(&parent_db->db_rwlock, RW_READER);
+	} else {
+		parent_db = dn->dn_dbuf;
 	}
+	assert_db_data_addr_locked(parent_db);
+	rw_enter(&parent_db->db_rwlock, RW_READER);
+
 	dr->dr_bp_copy = *dbuf_lightweight_bp(dr);
 
 	dr->dr_zio = zio_write(pio, dmu_objset_spa(dn->dn_objset),
@@ -4960,8 +4963,7 @@ dbuf_sync_lightweight(dbuf_dirty_record_t *dr, dmu_tx_t *tx)
 	    dbuf_lightweight_done, dr, ZIO_PRIORITY_ASYNC_WRITE,
 	    ZIO_FLAG_MUSTSUCCEED | dr->dt.dll.dr_flags, &zb);
 
-	if (parent_db)
-		rw_exit(&parent_db->db_rwlock);
+	rw_exit(&parent_db->db_rwlock);
 
 	zio_nowait(dr->dr_zio);
 }

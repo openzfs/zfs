@@ -302,8 +302,8 @@ free_children(dmu_buf_impl_t *db, uint64_t blkid, uint64_t nblks,
 	 * last L1 indirect blocks are always dirtied by dnode_free_range().
 	 */
 	if (!free_indirects) {
-		db_lock_type_t dblt = dmu_buf_lock_parent(db, RW_READER, FTAG);
 		mutex_enter(&db->db_mtx);
+		db_lock_type_t dblt = dmu_buf_lock_parent(db, RW_READER, FTAG);
 		VERIFY_IMPLY(BP_GET_FILL(db->db_blkptr) > 0,
 		    db->db_dirtycnt > 0);
 		mutex_exit(&db->db_mtx);
