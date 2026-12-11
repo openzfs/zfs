@@ -2688,11 +2688,8 @@ dmu_send_impl(struct dmu_send_params *dspp)
 		if (dump_record(&dsc, NULL, 0) != 0)
 			err = SET_ERROR(EINTR);
 
-	if (err != 0) {
-		if (err == EINTR && dsc.dsc_err != 0)
-			err = dsc.dsc_err;
+	if (err != 0)
 		goto out;
-	}
 
 	/*
 	 * Send the DRR_END record if this is not a saved stream.
@@ -2709,6 +2706,13 @@ dmu_send_impl(struct dmu_send_params *dspp)
 			err = dsc.dsc_err;
 	}
 out:
+	/*
+	 * The record dumpers return EINTR when the output function fails;
+	 * report what it failed with.
+	 */
+	if (err == EINTR && dsc.dsc_err != 0)
+		err = dsc.dsc_err;
+
 	mutex_enter(&to_ds->ds_sendstream_lock);
 	list_remove(&to_ds->ds_sendstreams, dssp);
 	mutex_exit(&to_ds->ds_sendstream_lock);
