@@ -1053,14 +1053,14 @@ zfsvfs_create_hold(const char *osname, zfsvfs_t **zfvp)
 
 	zfsvfs = kmem_zalloc(sizeof (zfsvfs_t), KM_SLEEP);
 
-	error = dmu_objset_hold_flags(osname, B_TRUE, zfsvfs, &os);
+	error = dmu_objset_hold_decrypt(osname, zfsvfs, &os);
 	if (error != 0) {
 		kmem_free(zfsvfs, sizeof (zfsvfs_t));
 		return (error);
 	}
 
 	if (dmu_objset_type(os) != DMU_OST_ZFS) {
-		dmu_objset_rele_flags(os, B_TRUE, zfsvfs);
+		dmu_objset_rele_decrypt(os, zfsvfs);
 		kmem_free(zfsvfs, sizeof (zfsvfs_t));
 		return (EINVAL);
 	}
@@ -1094,7 +1094,7 @@ zfsvfs_create_impl(zfsvfs_t **zfvp, zfsvfs_t *zfsvfs, objset_t *os)
 	error = zfsvfs_init(zfsvfs, os);
 	if (error != 0) {
 		if (zfsvfs->z_use_hold)
-			dmu_objset_rele_flags(os, B_TRUE, zfsvfs);
+			dmu_objset_rele_decrypt(os, zfsvfs);
 		else
 			dmu_objset_disown(os, B_TRUE, zfsvfs);
 		*zfvp = NULL;
@@ -2086,6 +2086,16 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 	dsl_pool_config_enter(dp, FTAG);
 	VERIFY0(dmu_objset_from_ds(ds, &os));
 	dsl_pool_config_exit(dp, FTAG);
+	/* Unmounting after a failed resume uses z_os. */
+	zfsvfs->z_os = os;
+
+	/*
+	 * After a rollback or receive, the objset may have been read from
+	 * disk again, so check its MACs before anything dirties it.
+	 */
+	err = dmu_objset_authenticate(os);
+	if (err != 0)
+		goto bail;
 
 	err = zfsvfs_init(zfsvfs, os);
 	if (err != 0)

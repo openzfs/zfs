@@ -800,16 +800,14 @@ dmu_objset_authenticate(objset_t *os)
  * Holds the pool while the objset is held.  Therefore only one objset
  * can be held at a time.
  */
-int
-dmu_objset_hold_flags(const char *name, boolean_t decrypt, const void *tag,
-    objset_t **osp)
+static int
+dmu_objset_hold_flags(const char *name, ds_hold_flags_t flags,
+    const void *tag, objset_t **osp)
 {
 	dsl_pool_t *dp;
 	dsl_dataset_t *ds;
 	int err;
-	ds_hold_flags_t flags;
 
-	flags = (decrypt) ? DS_HOLD_FLAG_DECRYPT : DS_HOLD_FLAG_NONE;
 	err = dsl_pool_hold(name, tag, &dp);
 	if (err != 0)
 		return (err);
@@ -831,7 +829,47 @@ dmu_objset_hold_flags(const char *name, boolean_t decrypt, const void *tag,
 int
 dmu_objset_hold(const char *name, const void *tag, objset_t **osp)
 {
-	return (dmu_objset_hold_flags(name, B_FALSE, tag, osp));
+	return (dmu_objset_hold_flags(name, DS_HOLD_FLAG_NONE, tag, osp));
+}
+
+/*
+ * Hold an objset for decryption without checking its MACs. Use this only to
+ * read the objset, e.g. to inspect one whose MACs may be bad; a holder that
+ * may dirty the objset must use dmu_objset_hold_decrypt().
+ */
+int
+dmu_objset_hold_decrypt_unauthenticated(const char *name, const void *tag,
+    objset_t **osp)
+{
+	return (dmu_objset_hold_flags(name, DS_HOLD_FLAG_DECRYPT, tag, osp));
+}
+
+/*
+ * Hold an objset for decryption and check its MACs. Holders that may dirty
+ * the objset must use this, so that they don't "launder" a bad MAC: the next
+ * write would compute new, valid MACs over metadata that may have been
+ * tampered with.
+ */
+int
+dmu_objset_hold_decrypt(const char *name, const void *tag, objset_t **osp)
+{
+	int err = dmu_objset_hold_decrypt_unauthenticated(name, tag, osp);
+	if (err != 0)
+		return (err);
+
+	/*
+	 * A receive that owns an encrypted dataset may be writing its objset
+	 * raw, so its MACs can't be checked yet. It's busy, as
+	 * dmu_objset_own() would report.
+	 */
+	if ((*osp)->os_encrypted && dmu_objset_is_receiving(*osp))
+		err = SET_ERROR(EBUSY);
+	else
+		err = dmu_objset_authenticate(*osp);
+	if (err != 0)
+		dmu_objset_rele_decrypt(*osp, tag);
+
+	return (err);
 }
 
 static int
@@ -931,13 +969,11 @@ dmu_objset_own_obj(dsl_pool_t *dp, uint64_t obj, dmu_objset_type_t type,
 	return (0);
 }
 
-void
-dmu_objset_rele_flags(objset_t *os, boolean_t decrypt, const void *tag)
+static void
+dmu_objset_rele_flags(objset_t *os, ds_hold_flags_t flags, const void *tag)
 {
-	ds_hold_flags_t flags;
 	dsl_pool_t *dp = dmu_objset_pool(os);
 
-	flags = (decrypt) ? DS_HOLD_FLAG_DECRYPT : DS_HOLD_FLAG_NONE;
 	dsl_dataset_rele_flags(os->os_dsl_dataset, flags, tag);
 	dsl_pool_rele(dp, tag);
 }
@@ -945,7 +981,13 @@ dmu_objset_rele_flags(objset_t *os, boolean_t decrypt, const void *tag)
 void
 dmu_objset_rele(objset_t *os, const void *tag)
 {
-	dmu_objset_rele_flags(os, B_FALSE, tag);
+	dmu_objset_rele_flags(os, DS_HOLD_FLAG_NONE, tag);
+}
+
+void
+dmu_objset_rele_decrypt(objset_t *os, const void *tag)
+{
+	dmu_objset_rele_flags(os, DS_HOLD_FLAG_DECRYPT, tag);
 }
 
 /*
@@ -1747,6 +1789,14 @@ dmu_objset_sync(objset_t *os, zio_t *pio, dmu_tx_t *tx)
 	    ZB_ROOT_OBJECT, ZB_ROOT_LEVEL, ZB_ROOT_BLKID);
 	if (os->os_encrypted)
 		dmu_objset_phys_write_begin(os);
+
+	/*
+	 * A non-raw write computes new MACs, so the old MACs must have been
+	 * checked.
+	 */
+	ASSERT(!os->os_encrypted || os->os_raw_receive ||
+	    os->os_next_write_raw[tx->tx_txg & TXG_MASK] ||
+	    os->os_authenticated);
 	arc_release(os->os_phys_buf, &os->os_phys_buf);
 
 	dmu_write_policy(os, NULL, 0, 0, &zp);
@@ -3127,10 +3177,11 @@ EXPORT_SYMBOL(dmu_objset_ds);
 EXPORT_SYMBOL(dmu_objset_type);
 EXPORT_SYMBOL(dmu_objset_name);
 EXPORT_SYMBOL(dmu_objset_hold);
-EXPORT_SYMBOL(dmu_objset_hold_flags);
+EXPORT_SYMBOL(dmu_objset_hold_decrypt);
+EXPORT_SYMBOL(dmu_objset_hold_decrypt_unauthenticated);
 EXPORT_SYMBOL(dmu_objset_own);
 EXPORT_SYMBOL(dmu_objset_rele);
-EXPORT_SYMBOL(dmu_objset_rele_flags);
+EXPORT_SYMBOL(dmu_objset_rele_decrypt);
 EXPORT_SYMBOL(dmu_objset_disown);
 EXPORT_SYMBOL(dmu_objset_from_ds);
 EXPORT_SYMBOL(dmu_objset_create);
