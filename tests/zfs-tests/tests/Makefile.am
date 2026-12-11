@@ -392,6 +392,10 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/rsend/embedded-uncompressed-64.zsend.bz2 \
 	functional/rsend/embspill.dat.bz2 \
 	functional/rsend/fs.tar.gz \
+	functional/rsend/object-checksum-sha512.zsend.bz2 \
+	functional/rsend/object-checksum-zilog2.zsend.bz2 \
+	functional/rsend/object-compress-lz4.zsend.bz2 \
+	functional/rsend/object-compress-zstd.zsend.bz2 \
 	functional/rsend/rsend.cfg \
 	functional/rsend/rsend.kshlib \
 	functional/rsend/testpool_recv_blksz.gz \
@@ -2374,6 +2378,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/rsend/recv_embedded_blksz_neg.ksh \
 	functional/rsend/recv_embedded_compress_neg.ksh \
 	functional/rsend/recv_embedded_uncompressed_neg.ksh \
+	functional/rsend/recv_object_legacy_neg.ksh \
 	functional/rsend/send_doall.ksh \
 	functional/rsend/send_embedded_large_block.ksh \
 	functional/rsend/send_embedded_large_block_incremental.ksh \
