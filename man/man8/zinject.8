@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd April 1, 2026
+.Dd December 5, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -24,7 +24,8 @@
 .Sh DESCRIPTION
 .Nm
 creates artificial problems in a ZFS pool by simulating data corruption
-or device failures.
+or device failures, or by acting at a named injection point in the code
+.Pq Fl n .
 This program is dangerous.
 .
 .Sh SYNOPSIS
@@ -36,18 +37,55 @@ List injection records.
 .
 .It Xo
 .Nm zinject
-.Fl b Ar objset : Ns Ar object : Ns Ar level : Ns Ar start : Ns Ar end
-.Op Fl f Ar frequency
-.Fl amu
-.Op pool
-.Xc
-Force an error into the pool at a bookmark.
-.
-.It Xo
-.Nm zinject
 .Fl c Ar id Ns | Ns Sy all
 .Xc
 Cancel injection records.
+.
+.It Xo
+.Nm zinject
+.Fl a
+.Xc
+Flush the ARC.
+.
+.It Xo
+.Nm zinject
+.Fl u Ar pool
+.Xc
+Unload the SPA for
+.Ar pool .
+.Fl a
+and
+.Fl u
+may also be combined with other forms.
+.
+.It Xo
+.Nm zinject
+.Fl p Ar function
+.Ar pool
+.Op Ar id
+.Xc
+Panic inside the specified function when it calls
+.Sy spa_vdev_config_exit
+or
+.Sy spa_vdev_exit .
+Optional numeric
+.Ar id
+is stored as the handler type.
+.
+.It Xo
+.Nm zinject
+.Fl w Ar state Ns | Ns Sy 0
+.Op Fl W Ar delay
+.Xc
+Wait until an injection event occurs.
+The
+.Ar state
+parameter synchronizes with kernel state and
+should be set to 0 for first call which gets the current state value,
+then the value printed to stdout after each wait.
+.Fl W Ar delay
+sets an optional timeout in milliseconds.
+If omitted, waits forever.
 .
 .It Xo
 .Nm zinject
@@ -61,7 +99,8 @@ Force a vdev into the DEGRADED or FAULTED state.
 .Nm zinject
 .Fl d Ar vdev
 .Fl D Ar latency : Ns Ar lanes
-.Op Fl T Ar read|write
+.Op Fl T Ar read|write|all
+.Op Fl f Ar frequency
 .Ar pool
 .Xc
 Add an artificial delay to I/O requests on a particular
@@ -120,11 +159,24 @@ Force a vdev error.
 .
 .It Xo
 .Nm zinject
-.Fl i Ar seconds
+.Fl P Sy import Ns | Ns Sy export
+.Fl s Ar seconds
 .Ar pool
 .Xc
-Add an artificial delay during the future import of a pool.
-This injector is automatically cleared after the import is finished.
+Add an artificial delay of at least
+.Ar seconds
+to a future pool import or export.
+This injector is automatically cleared after the operation finishes.
+.
+.It Xo
+.Nm zinject
+.Fl I
+.Op Fl s Ar seconds Ns | Ns Fl g Ar txgs
+.Ar pool
+.Xc
+Simulate a hardware failure that fails to honor a cache flush.
+Default duration is 30 seconds.
+The machine is panicked at the end of the duration.
 .
 .It Xo
 .Nm zinject
@@ -142,18 +194,86 @@ The delay is specified in milliseconds.
 .
 .It Xo
 .Nm zinject
-.Fl I
-.Op Fl s Ar seconds Ns | Ns Fl g Ar txgs
+.Fl b Ar objset : Ns Ar object : Ns Ar level : Ns Ar blkid
 .Ar pool
 .Xc
-Simulate a hardware failure that fails to honor a cache flush.
+Force an error into the pool at a raw bookmark
+.Pq single block; each field is hexadecimal .
 .
 .It Xo
 .Nm zinject
-.Fl p Ar function
+.Fl n Ar point
+.Oo Fl e Ar errno Ns | Ns Fl D Ar msecs Ns | Ns Fl A Sy pause Oo Fl D Ar msecs Oc Oc
+.Op Fl f Ar frequency
 .Ar pool
 .Xc
-Panic inside the specified function.
+Act at the injection point named
+.Ar point
+in
+.Ar pool .
+An injection point is a call to
+.Fn zio_handle_func_injection
+in the module.
+.Bl -tag -width "-A pause"
+.It Fl e Ar errno
+Return
+.Ar errno
+.Pq default Sy io
+once, then clear the handler, so that the next attempt succeeds.
+.It Fl D Ar msecs
+Delay each thread that reaches the point by
+.Ar msecs
+milliseconds, until the handler is cleared with
+.Fl c .
+.It Fl A Sy pause
+Block each thread that reaches the point until the handler is cleared with
+.Fl c .
+Use
+.Fl w
+to wait until a thread has reached it.
+Choose the point with care: a thread may be paused with locks held, and
+other operations on the pool may wait for it.
+An import paused at
+.Sy spa_load:trusted-config ,
+.Sy spa_load:checkpoint
+or
+.Sy spa_load:uberblock
+holds the pool namespace lock, so commands that look up any pool, such as
+.Xr zpool-list 8 ,
+wait until the handler is cleared;
+.Nm
+can still list, wait on and clear its handlers.
+Later in the import, only commands that look up the pool being imported wait.
+At points in threads that can be told to stop, the pause also ends when the
+thread is told to stop, and the handler stays in place: at
+.Sy raidz_expand:reflow ,
+the pause ends when the pool is exported, and the reflow is paused at the
+same place again once the pool is imported.
+.It Fl A Sy pause Fl D Ar msecs
+Pause as above, but let each thread go on after at most
+.Ar msecs
+milliseconds.
+The handler stays in place, and a pause that ends this way counts as a
+further injection: without
+.Fl f ,
+.Sy INJECT
+less
+.Sy MATCH
+is the number of pauses that ran out.
+.El
+.Pp
+Listing the handlers shows how many times each point was reached
+.Pq Sy MATCH
+and how many times the action was taken
+.Pq Sy INJECT .
+.Pp
+Injection point handlers are matched by pool name, and hold no reference on
+the pool.
+They can be added before the pool is imported or created, and they stay in
+place while it is exported, imported or destroyed, acting on any pool of
+that name until they are cleared with
+.Fl c .
+Tests should clear them in their cleanup.
 .
 .It Xo
 .Nm zinject
@@ -198,8 +318,8 @@ Force an error into the MOS of a pool.
 .Bl -tag -width "-C dvas"
 .It Fl a
 Flush the ARC before injection.
-.It Fl b Ar objset : Ns Ar object : Ns Ar level : Ns Ar start : Ns Ar end
-Force an error into the pool at this bookmark tuple.
+.It Fl b Ar objset : Ns Ar object : Ns Ar level : Ns Ar blkid
+Force an error into the pool at this raw bookmark.
 Each number is in hexadecimal, and only one block can be specified.
 .It Fl C Ar dvas
 Inject the given error only into specific DVAs.
@@ -227,11 +347,14 @@ for an ECHILD error,
 .It Sy io
 for an EIO error where reopening the device will succeed,
 .It Sy nxio
-for an ENXIO error where reopening the device will fail, or
+for an ENXIO error where reopening the device will fail,
 .It Sy io-prefail
-to drop the IO without executing it and return failure, or
+to drop the IO without executing it and return failure,
 .It Sy noop
-to drop the IO without executing it and return success.
+to drop the IO without executing it and return success, or
+.It Sy unsupported
+for an ENOTSUP error
+.Pq typically with Fl n .
 .El
 .Pp
 For EIO and ENXIO, the "failed" reads or writes still occur.
@@ -245,10 +368,19 @@ Expressed as a real number percentage between
 and
 .Sy 100 .
 .It Fl F
-Fail faster.
-Do fewer checks.
-.It Fl f Ar txgs
-Run for this many transaction groups before reporting failure.
+Failfast for device faults: deliver the error as a first-attempt failure
+so ZFS can retry, and do not inject again on already-retried or
+.Dv TRYHARD
+I/Os.
+Without
+.Fl F ,
+the error is treated as already retried so fault management stats and
+ereports are generated immediately.
+.It Fl g Ar txgs
+Run for this many transaction groups before reporting failure
+.Pq with Fl I ;
+mutually exclusive with
+.Fl s .
 .It Fl h
 Print the usage message.
 .It Fl l Ar level
@@ -264,6 +396,25 @@ or
 .Sy uber .
 .It Fl m
 Automatically remount the underlying filesystem.
+.It Fl n Ar point
+Act at the injection point named
+.Ar point :
+return an error once
+.Pq Fl e , default Sy io ,
+or delay
+.Pq Fl D
+or pause
+.Pq Fl A Sy pause
+each thread that reaches it.
+Injection points are built only into debug builds, and into builds
+configured with
+.Fl -enable-inject-points ;
+elsewhere they are not in the module, and
+.Fl n
+fails.
+.It Fl P Sy import Ns | Ns Sy export
+Delay a future import or export
+.Pq requires Fl s .
 .It Fl q
 Quiet mode.
 Only print the handler number added.

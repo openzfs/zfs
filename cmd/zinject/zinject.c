@@ -43,7 +43,8 @@
  *
  * This form of the command looks like:
  *
- * 	zinject -d device [-e errno] [-L <uber | nvlist | pad1 | pad2>] pool
+ * 	zinject -d device [-e errno]
+ * 		[-L <uber | nvlist | pad1 | pad2>] [-F] pool
  *
  *
  * DATA FAULTS
@@ -91,51 +92,124 @@
  * object.  Note that 'type' is not strictly necessary for fault injection, but
  * is used when translating existing faults into a human-readable string.
  *
+ * INJECTION POINTS
  *
- * The command itself takes one of the forms:
+ * With the -n option, zinject acts at a named injection point in the code:
+ * a call to zio_handle_func_injection(), behind a test of
+ * zio_injection_enabled.  It can force an error return there, for error paths
+ * that would otherwise be difficult to test, or delay or pause the thread
+ * that reaches it, to open a race window deterministically.
+ *
+ *      zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
+ *          [-f freq] <pool>
+ *
+ * -e	Fail once with errno (default 'io'), then clear the handler, so a
+ *	test sees a failure followed by a success.
+ * -D	Sleep msecs milliseconds at each hit.
+ * -A pause
+ *	Block each thread that reaches the point until the handler is
+ *	cleared with -c.  Use -w to wait until a thread has reached it.
+ *	With -D, a pause also ends after msecs milliseconds; the handler
+ *	stays, and counts that as a further injection.
+ *
+ * Point handlers are matched by pool name and hold no reference on the
+ * pool, so they stay in place while it is exported, imported or destroyed.
+ */
+
+/*
+ * COMMAND FORMS
  *
  * 	zinject
- * 	zinject <-a | -u pool>
  * 	zinject -c <id|all>
+ * 	zinject -a
+ * 	zinject -u <pool>
+ * 	zinject -p <function> <pool> [<id>]
+ * 	zinject -P <import|export> -s <seconds> <pool>
+ * 	zinject -I [-s <seconds> | -g <txgs>] <pool>
+ * 	zinject -w <state|0> [-W <delay>]
+ * 	zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
+ *	    [-f freq] <pool>
  * 	zinject -E <delay> [-a] [-m] [-f freq] [-l level] [-r range]
  *	    [-T iotype] [-t type object | -b bookmark pool]
- * 	zinject [-q] <-t type> [-f freq] [-u] [-a] [-m] [-e errno] [-l level]
- *	    [-r range] <object>
- * 	zinject [-f freq] [-a] [-m] [-u] -b objset:object:level:start:end pool
+ * 	zinject -b <objset:object:level:blkid> <pool>
+ * 	zinject -d <device> [-e <errno>] [-L <nvlist|uber|pad1|pad2>] [-F]
+ *	    [-T <read|write|free|claim|flush|all>] [-f <freq>] <pool>
+ * 	zinject -d <device> -A <degrade|fault> <pool>
+ * 	zinject -d <device> -D <latency_ms:lanes>
+ *	    [-T <read|write|all>] [-f <freq>] <pool>
+ * 	zinject [-q] -t <type> [-C <dvas>] [-e <errno>] [-l <level>]
+ *	    [-r <range>] [-a] [-m] [-u] [-f <freq>] <object>
  *
- * With no arguments, the command prints all currently registered injection
- * handlers, with their numeric identifiers.
+ * With no arguments, list all registered injection handlers and their IDs.
  *
- * The '-c' option will clear the given handler, or all handlers if 'all' is
- * specified.
+ * -c	Clear handler <id>, or all handlers if 'all'.
  *
- * The '-e' option takes a string describing the errno to simulate.  This must
- * be one of 'io', 'checksum', 'decompress', or 'decrypt'.  In most cases this
- * will result in the same behavior, but RAID-Z will produce a different set of
- * ereports for this situation.
+ * -a	Flush the ARC (alone or with another injection).
+ * -u	Unload the SPA for <pool> (alone or with another injection).
+ * -m	Unmount/remount the dataset after registering a data-fault handler
+ *	(helps flush cached data).
  *
- * The '-a', '-u', and '-m' flags toggle internal flush behavior.  If '-a' is
- * specified, then the ARC cache is flushed appropriately.  If '-u' is
- * specified, then the underlying SPA is unloaded.  Either of these flags can be
- * specified independently of any other handlers.  The '-m' flag automatically
- * does an unmount and remount of the underlying dataset to aid in flushing the
- * cache.
+ * The '-w' flag waits until an injection event occurs. Wait calls accept a
+ * state value to ensure no events are lost. Use '-w 0' initially and then pass
+ * the state value printed on stdout to subsequent wait calls. The optional
+ * '-W' flag sets a timeout in milliseconds; without it, the wait lasts
+ * until an event occurs.
  *
- * The '-f' flag controls the frequency of errors injected, expressed as a
- * real number percentage between 0.0001 and 100.  The default is 100.
+ * -p	Panic injection: trigger a panic in <function> when it calls
+ *	spa_vdev_config_exit() or spa_vdev_exit(). Optional numeric <id>
+ *	is stored as zi_type.
  *
- * The <object> form is responsible for actually injecting the handler into the
- * framework.  It takes the arguments described above, translates them to the
- * internal tuple using libzpool, and then issues an ioctl() to register the
- * handler.
+ * -P / -s
+ *	Delay a future pool import or export by at least <seconds>.
  *
- * The '-b' option can target a specific bookmark, regardless of whether a
- * human-readable interface has been designed.  It allows developers to specify
- * a particular block by number.
+ * -I / -s / -g
+ *	Ignored-writes injection: stop honoring cache flushes for a
+ *	duration (default 30 seconds), then panic. Duration is either
+ *	-s <seconds> or -g <txgs> (not both).
  *
- * The '-E' option injects pipeline ready stage delays for the given object or
- * bookmark. The delay is specified in milliseconds, and it supports I/O type
- * and range filters.
+ * -E	Inject pipeline ready stage delays for the given object or
+ *	bookmark. The delay is specified in milliseconds, and it
+ *	supports I/O type (-T) and range (-r) filters.
+ *
+ * -b	Raw data fault by hexadecimal bookmark
+ *	objset:object:level:blkid (single block).
+ *
+ * -d	Device (or label) fault / delay / vdev action on <device>
+ *	(path or vdev GUID) in <pool>.
+ *
+ *	-e	Device errno name (default nxio). From errstrtable:
+ *		io, checksum, decompress, decrypt, nxio, dtl,
+ *		corrupt, noop. Device path effectively uses io, nxio,
+ *		dtl, corrupt, or noop; corrupt also requires
+ *		-T read and -f.
+ *	-L	Label region: nvlist, uber, pad1, or pad2.
+ *	-F	Failfast: do not mark the injected I/O as a retry;
+ *		skip injection on already-retried / TRYHARD I/Os.
+ *	-T	I/O type to match (default all). Also: null, trim, probe
+ *		are recognized by the parser; usage documents the common set.
+ *	-f	Frequency as a percentage in [0.0001, 100] (default 100).
+ *	-A	Set vdev state to degrade or fault (immediate action,
+ *		not a lasting injection record).
+ *	-D	Artificial I/O delay as latency_ms:lanes (minimum service
+ *		time and concurrency lanes). Multiple -D invocations add
+ *		lanes. For delays, -T must be read, write, or all.
+ *
+ * -t	Data / MOS fault. <object> is a file/dir path for data|dnode, or
+ *	the pool name for MOS types: mos, mosdir, config, bpobj,
+ *	spacemap, metaslab, errlog.
+ *
+ *	-e	Error name (default io). Typical data errors: io,
+ *		checksum, decompress, decrypt.
+ *	-C	Comma-separated 0-based DVA indexes (e.g. 0,2). Not valid
+ *		with decompress/decrypt.
+ *	-l	Block level (default 0).
+ *	-r	Logical byte range start[,end] (translated to blkid range).
+ *	-q	Quiet: print only the new handler ID.
+ *	-f	Same frequency semantics as device injection.
+ *
+ * Errno names (-e) are those in errstrtable: io, checksum, decompress,
+ * decrypt, nxio, dtl, corrupt, noop. Which names are legal depends on
+ * the injection mode (device vs data vs raw bookmark).
  */
 
 #include <errno.h>
@@ -206,11 +280,10 @@ type_to_name(uint64_t type)
 	}
 }
 
-struct errstr {
+static const struct errstr {
 	int		err;
 	const char	*str;
-};
-static const struct errstr errstrtable[] = {
+} errstrtable[] = {
 	{ EIO,		"io" },
 	{ ECKSUM,	"checksum" },
 	{ EINVAL,	"decompress" },
@@ -220,6 +293,7 @@ static const struct errstr errstrtable[] = {
 	{ EILSEQ,	"corrupt" },
 	{ ENOSYS,	"noop" },
 	{ EFAULT,	"io-prefail" },
+	{ ENOTSUP,	"unsupported" },
 	{ 0, NULL },
 };
 
@@ -288,26 +362,48 @@ usage(void)
 	    "\t\tClear the particular record (if given a numeric ID), or\n"
 	    "\t\tall records if 'all' is specified.\n"
 	    "\n"
-	    "\tzinject -p <function name> pool\n"
-	    "\t\tInject a panic fault at the specified function. Only \n"
-	    "\t\tfunctions which call spa_vdev_config_exit(), or \n"
+	    "\tzinject -w <state|0> [-W delay]\n"
+	    "\n"
+	    "\t\tWait for an injection event to occur.  The 'state' parameter\n"
+	    "\t\tshould be set to zero initially then the value printed to\n"
+	    "\t\tstdout after each call to synchronize with kernel state.\n"
+	    "\t\tThe optional timeout is specified in milliseconds.\n"
+	    "\t\tWaits forever if timeout is omitted.\n"
+	    "\n"
+	    "\tzinject -a\n"
+	    "\tzinject -u pool\n"
+	    "\n"
+	    "\t\tFlush the ARC (-a) and/or unload the SPA for the given\n"
+	    "\t\tpool (-u).  These may also be combined with other forms.\n"
+	    "\n"
+	    "\tzinject -p <function name> pool [id]\n"
+	    "\t\tInject a panic fault at the specified function. Only\n"
+	    "\t\tfunctions which call spa_vdev_config_exit(), or\n"
 	    "\t\tspa_vdev_exit() will trigger a panic.\n"
 	    "\n"
 	    "\tzinject -d device [-e errno] [-L <nvlist|uber|pad1|pad2>] [-F]\n"
-	    "\t\t[-T <read|write|free|claim|flush|all>] [-f frequency] pool\n\n"
+	    "\t\t[-T <read|write|free|claim|flush|all>] [-f frequency] pool\n"
+	    "\n"
 	    "\t\tInject a fault into a particular device or the device's\n"
-	    "\t\tlabel.  Label injection can either be 'nvlist', 'uber',\n "
+	    "\t\tlabel.  Label injection can either be 'nvlist', 'uber',\n"
 	    "\t\t'pad1', or 'pad2'.\n"
 	    "\t\t'errno' can be 'nxio' (the default), 'io', 'dtl',\n"
 	    "\t\t'corrupt' (bit flip), 'io-prefail' (unsuccessfully do\n"
-	    "\t\tnothing) or 'noop' (successfully do nothing).\n"
+	    "\t\tnothing), or 'noop' (successfully do nothing).\n"
+	    "\t\t'corrupt' requires '-T read' and a frequency (-f).\n"
 	    "\t\t'frequency' is a value between 0.0001 and 100.0 that limits\n"
 	    "\t\tdevice error injection to a percentage of the IOs.\n"
+	    "\t\t'-F' enables failfast: the error is delivered as a first\n"
+	    "\t\tattempt failure so ZFS can retry; the injector does not\n"
+	    "\t\tforce the same error on IO_RETRY/TRYHARD I/Os.  Without\n"
+	    "\t\t'-F', the error is treated as already retried so fault\n"
+	    "\t\tmanagement stats and ereports are generated immediately.\n"
 	    "\n"
-	    "\tzinject -d device -A <degrade|fault> -D <delay secs> pool\n"
-	    "\t\tPerform a specific action on a particular device.\n"
+	    "\tzinject -d device -A <degrade|fault> pool\n"
+	    "\t\tSet the device to the degraded or faulted state.\n"
 	    "\n"
-	    "\tzinject -d device -D latency:lanes pool\n"
+	    "\tzinject -d device -D latency:lanes [-T <read|write|all>]\n"
+	    "\t\t[-f frequency] pool\n"
 	    "\n"
 	    "\t\tAdd an artificial delay to IO requests on a particular\n"
 	    "\t\tdevice, such that the requests take a minimum of 'latency'\n"
@@ -344,13 +440,6 @@ usage(void)
 	    "\t\tsuch that the operation takes a minimum of supplied seconds\n"
 	    "\t\tto complete.\n"
 	    "\n"
-	    "\tzinject -E <delay> [-a] [-m] [-f freq] [-l level] [-r range]\n"
-	    "\t\t[-T iotype] [-t type object | -b bookmark pool]\n"
-	    "\n"
-	    "\t\tInject pipeline ready stage delays for the given object path\n"
-	    "\t\t(data or dnode) or raw bookmark. The delay is specified in\n"
-	    "\t\tmilliseconds.\n"
-	    "\n"
 	    "\tzinject -I [-s <seconds> | -g <txgs>] pool\n"
 	    "\t\tCause the pool to stop writing blocks yet not\n"
 	    "\t\treport errors for a duration.  Simulates buggy hardware\n"
@@ -358,11 +447,30 @@ usage(void)
 	    "\t\tDefault duration is 30 seconds.  The machine is panicked\n"
 	    "\t\tat the end of the duration.\n"
 	    "\n"
+	    "\tzinject -E <delay> [-a] [-m] [-f freq] [-l level] [-r range]\n"
+	    "\t\t[-T iotype] [-t type object | -b bookmark pool]\n"
+	    "\n"
+	    "\t\tInject pipeline ready stage delays for the given object path\n"
+	    "\t\t(data or dnode) or raw bookmark. The delay is specified in\n"
+	    "\t\tmilliseconds.\n"
+	    "\n"
 	    "\tzinject -b objset:object:level:blkid pool\n"
 	    "\n"
 	    "\t\tInject an error into pool 'pool' with the numeric bookmark\n"
 	    "\t\tspecified by the remaining tuple.  Each number is in\n"
 	    "\t\thexadecimal, and only one block can be specified.\n"
+	    "\n"
+	    "\tzinject -n <point> [-e errno | -D msecs |\n"
+	    "\t\t-A pause [-D msecs]] [-f freq] pool\n"
+	    "\n"
+	    "\t\tAct at a named injection point in the code.\n"
+	    "\t\t-e\tReturn an error once (default 'io'), then clear\n"
+	    "\t\t\tthe handler.\n"
+	    "\t\t-D\tDelay each thread that reaches the point.\n"
+	    "\t\t-A pause\tBlock each thread that reaches the point\n"
+	    "\t\t\tuntil the handler is cleared (-c).  Use -w to wait\n"
+	    "\t\t\tuntil a thread has reached it.  With -D, a pause\n"
+	    "\t\t\talso ends after that many milliseconds.\n"
 	    "\n"
 	    "\tzinject [-q] <-t type> [-C dvas] [-e errno] [-l level]\n"
 	    "\t\t[-r range] [-a] [-m] [-u] [-f freq] <object>\n"
@@ -544,13 +652,66 @@ print_delay_handler(int id, const char *pool, zinject_record_t *record,
 	return (0);
 }
 
+static const char *
+point_action_str(const zinject_record_t *record, boolean_t verbose)
+{
+	static char buf[64];
+
+	switch (record->zi_type) {
+	case ZINJECT_POINT_DELAY:
+		(void) snprintf(buf, sizeof (buf), "delay%s%llums",
+		    verbose ? " " : "=",
+		    (u_longlong_t)NSEC2MSEC(record->zi_timer));
+		return (buf);
+	case ZINJECT_POINT_PAUSE:
+		if (record->zi_timer == 0)
+			return (verbose ? "pause until cleared" : "pause");
+		(void) snprintf(buf, sizeof (buf), "%s%llums",
+		    verbose ? "pause until cleared or for " : "pause<=",
+		    (u_longlong_t)NSEC2MSEC(record->zi_timer));
+		return (buf);
+	default:
+		(void) snprintf(buf, sizeof (buf), "error%s%s%s",
+		    verbose ? " " : "=", err_to_str(record->zi_error),
+		    verbose ? " (once)" : "");
+		return (buf);
+	}
+}
+
+static int
+print_point_handler(int id, const char *pool, zinject_record_t *record,
+    void *data)
+{
+	int *count = data;
+
+	if (record->zi_cmd != ZINJECT_FUNC_FAULT)
+		return (0);
+
+	if (*count == 0) {
+		(void) printf("%3s  %-15s  %-24s  %-12s  %6s  %s\n",
+		    "ID", "POOL", "POINT", "ACTION", "MATCH", "INJECT");
+		(void) printf("---  ---------------  ------------------------"
+		    "  ------------  ------  ------\n");
+	}
+
+	*count += 1;
+
+	(void) printf("%3d  %-15s  %-24s  %-12s  %6llu  %llu\n", id, pool,
+	    record->zi_func, point_action_str(record, B_FALSE),
+	    (u_longlong_t)record->zi_match_count,
+	    (u_longlong_t)record->zi_inject_count);
+
+	return (0);
+}
+
 static int
 print_panic_handler(int id, const char *pool, zinject_record_t *record,
     void *data)
 {
 	int *count = data;
 
-	if (record->zi_func[0] == '\0')
+	if (record->zi_func[0] == '\0' ||
+	    record->zi_cmd == ZINJECT_FUNC_FAULT)
 		return (0);
 
 	if (*count == 0) {
@@ -623,6 +784,13 @@ print_all_handlers(void)
 	}
 
 	(void) iter_handlers(print_pool_delay_handler, &count);
+	if (count > 0) {
+		total += count;
+		(void) printf("\n");
+		count = 0;
+	}
+
+	(void) iter_handlers(print_point_handler, &count);
 	if (count > 0) {
 		total += count;
 		(void) printf("\n");
@@ -718,6 +886,12 @@ register_handler(const char *pool, int flags, zinject_record_t *record,
 			if (record->zi_cmd == ZINJECT_DELAY_IMPORT)
 				errmsg = "import delay injector not supported";
 			break;
+		case ENOTSUP:
+			if (record->zi_cmd == ZINJECT_FUNC_FAULT)
+				errmsg = "injection points are not built into "
+				    "this ZFS module (it needs --enable-debug "
+				    "or --enable-inject-points)";
+			break;
 		default:
 			break;
 		}
@@ -740,6 +914,11 @@ register_handler(const char *pool, int flags, zinject_record_t *record,
 			(void) printf("  vdev: %llx\n",
 			    (u_longlong_t)record->zi_guid);
 			show_iotype = B_TRUE;
+		} else if (record->zi_cmd == ZINJECT_FUNC_FAULT) {
+			(void) printf("  injection point: %s\n",
+			    record->zi_func);
+			(void) printf("  action: %s\n",
+			    point_action_str(record, B_TRUE));
 		} else if (record->zi_func[0] != '\0') {
 			(void) printf("  panic function: %s\n",
 			    record->zi_func);
@@ -932,6 +1111,11 @@ main(int argc, char **argv)
 	int flags = 0;
 	uint32_t dvas = 0;
 	hrtime_t ready_delay = -1;
+	char *wait = NULL;
+	hrtime_t wait_timeout = -1;
+	char *delay_arg = NULL;
+	int point_pause = 0;
+	int error_given = 0;
 
 	if ((g_zfs = libzfs_init()) == NULL) {
 		(void) fprintf(stderr, "%s\n", libzfs_error_init(errno));
@@ -962,7 +1146,7 @@ main(int argc, char **argv)
 	}
 
 	while ((c = getopt(argc, argv,
-	    ":aA:b:C:d:D:E:f:Fg:qhIc:t:T:l:mr:s:e:uL:p:P:")) != -1) {
+	    ":aA:b:C:d:D:E:f:Fg:qhIc:t:T:l:mn:r:s:e:uL:p:P:w:W:")) != -1) {
 		switch (c) {
 		case 'a':
 			flags |= ZINJECT_FLUSH_ARC;
@@ -972,9 +1156,12 @@ main(int argc, char **argv)
 				action = VDEV_STATE_DEGRADED;
 			} else if (strcasecmp(optarg, "fault") == 0) {
 				action = VDEV_STATE_FAULTED;
+			} else if (strcasecmp(optarg, "pause") == 0) {
+				point_pause = 1;
 			} else {
 				(void) fprintf(stderr, "invalid action '%s': "
-				    "must be 'degrade' or 'fault'\n", optarg);
+				    "must be 'degrade', 'fault' or 'pause'\n",
+				    optarg);
 				usage();
 				libzfs_fini(g_zfs);
 				return (1);
@@ -1001,19 +1188,11 @@ main(int argc, char **argv)
 			device = optarg;
 			break;
 		case 'D':
-			errno = 0;
-			ret = parse_delay(optarg, &record.zi_timer,
-			    &record.zi_nlanes);
-			if (ret != 0) {
-
-				(void) fprintf(stderr, "invalid i/o delay "
-				    "value: '%s'\n", optarg);
-				usage();
-				libzfs_fini(g_zfs);
-				return (1);
-			}
+			/* parsed below, once we know if this is for -n */
+			delay_arg = optarg;
 			break;
 		case 'e':
+			error_given = 1;
 			error = str_to_err(optarg);
 			if (error < 0) {
 				(void) fprintf(stderr, "invalid error type "
@@ -1076,6 +1255,13 @@ main(int argc, char **argv)
 		case 'm':
 			domount = 1;
 			break;
+		case 'n':
+			(void) strlcpy(record.zi_func, optarg,
+			    sizeof (record.zi_func));
+			record.zi_cmd = ZINJECT_FUNC_FAULT;
+			if (error == 0)
+				error = EIO;
+			break;
 		case 'p':
 			(void) strlcpy(record.zi_func, optarg,
 			    sizeof (record.zi_func));
@@ -1136,6 +1322,9 @@ main(int argc, char **argv)
 		case 'u':
 			flags |= ZINJECT_UNLOAD_SPA;
 			break;
+		case 'w':
+			wait = optarg;
+			break;
 		case 'E':
 			ready_delay = MSEC2NSEC(strtol(optarg, &end, 10));
 			if (ready_delay <= 0 || *end != '\0') {
@@ -1153,6 +1342,16 @@ main(int argc, char **argv)
 			    !LABEL_TYPE(type)) {
 				(void) fprintf(stderr, "invalid label type "
 				    "'%s'\n", optarg);
+				usage();
+				libzfs_fini(g_zfs);
+				return (1);
+			}
+			break;
+		case 'W':
+			wait_timeout = MSEC2NSEC(strtol(optarg, &end, 10));
+			if (wait_timeout < 0 || *end != '\0') {
+				(void) fprintf(stderr, "invalid timeout '%s': "
+				    "must be a non-negative integer\n", optarg);
 				usage();
 				libzfs_fini(g_zfs);
 				return (1);
@@ -1176,18 +1375,67 @@ main(int argc, char **argv)
 	argc -= optind;
 	argv += optind;
 
+	if (delay_arg != NULL && record.zi_cmd == ZINJECT_FUNC_FAULT) {
+		unsigned long ms;
+
+		if (sscanf(delay_arg, "%lu%n", &ms, &ret) != 1 ||
+		    delay_arg[ret] != '\0' || ms == 0) {
+			(void) fprintf(stderr, "invalid injection point "
+			    "delay '%s': must be a number of milliseconds\n",
+			    delay_arg);
+			usage();
+			libzfs_fini(g_zfs);
+			return (1);
+		}
+		record.zi_timer = MSEC2NSEC(ms);
+	} else if (delay_arg != NULL) {
+		if (parse_delay(delay_arg, &record.zi_timer,
+		    &record.zi_nlanes) != 0) {
+			(void) fprintf(stderr, "invalid i/o delay "
+			    "value: '%s'\n", delay_arg);
+			usage();
+			libzfs_fini(g_zfs);
+			return (1);
+		}
+	}
+
+	if (point_pause && record.zi_cmd != ZINJECT_FUNC_FAULT) {
+		(void) fprintf(stderr, "action 'pause' (-A) requires an "
+		    "injection point (-n)\n");
+		usage();
+		libzfs_fini(g_zfs);
+		return (2);
+	}
+
 	if (record.zi_duration != 0 && record.zi_cmd == 0)
 		record.zi_cmd = ZINJECT_IGNORED_WRITES;
 
-	if (cancel != NULL) {
-		/*
-		 * '-c' is invalid with any other options.
-		 */
-		if (raw != NULL || range != NULL || type != TYPE_INVAL ||
-		    level != 0 || record.zi_cmd != ZINJECT_UNINITIALIZED ||
-		    record.zi_freq > 0 || dvas != 0 || ready_delay >= 0) {
+	/*
+	 * '-c' and '-w' are invalid with any other options.
+	 */
+	if (raw != NULL || range != NULL || type != TYPE_INVAL ||
+	    level != 0 || record.zi_cmd != ZINJECT_UNINITIALIZED ||
+	    record.zi_freq > 0 || dvas != 0 || ready_delay >= 0) {
+		if (cancel != NULL) {
 			(void) fprintf(stderr, "cancel (-c) incompatible with "
 			    "any other options\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
+		if (wait != NULL) {
+			(void) fprintf(stderr, "wait (-w) incompatible with "
+			    "any other options\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
+	}
+
+	if (cancel != NULL) {
+		if (wait != NULL) {
+			(void) fprintf(stderr, "cancel (-c) incompatible with "
+			    "wait (-w) option\n");
 			usage();
 			libzfs_fini(g_zfs);
 			return (2);
@@ -1212,6 +1460,32 @@ main(int argc, char **argv)
 			}
 			return (cancel_handler(id));
 		}
+	}
+
+	if (wait != NULL) {
+		uint64_t state;
+		if (argc != 0) {
+			(void) fprintf(stderr, "extraneous argument to '-w'\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
+		state = (uint64_t)strtoull(wait, &end, 10);
+		if (*end != 0) {
+			(void) fprintf(stderr, "invalid state '%s': "
+			    "must be an unsigned integer\n", wait);
+			usage();
+			libzfs_fini(g_zfs);
+			return (1);
+		}
+		error = lzc_wait_inject(&state, wait_timeout);
+		if (error == ETIMEDOUT)
+			(void) printf("wait timeout\n");
+		else if (error != 0)
+			(void) printf("wait failed: %s\n", strerror(error));
+		else
+			(void) printf("%"PRIu64"\n", state);
+		return (error == 0 ? 0 : 1);
 	}
 
 	if (device != NULL) {
@@ -1404,6 +1678,35 @@ main(int argc, char **argv)
 			return (2);
 		}
 
+		(void) strlcpy(pool, argv[0], sizeof (pool));
+		dataset[0] = '\0';
+	} else if (record.zi_cmd == ZINJECT_FUNC_FAULT) {
+		if (range != NULL || type != TYPE_INVAL || level != 0 ||
+		    dvas != 0 || ready_delay >= 0 || flags != 0 ||
+		    ((point_pause || delay_arg != NULL) + error_given) > 1) {
+			(void) fprintf(stderr, "injection point (-n) takes "
+			    "one of '-e', '-D' or '-A pause' (with an optional "
+			    "'-D' bound), and '-f'\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
+		if (argc != 1) {
+			(void) fprintf(stderr, "injection point (-n) "
+			    "requires a single pool name\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
+		if (point_pause) {
+			record.zi_type = ZINJECT_POINT_PAUSE;
+			error = 0;
+		} else if (delay_arg != NULL) {
+			record.zi_type = ZINJECT_POINT_DELAY;
+			error = 0;
+		} else {
+			record.zi_type = ZINJECT_POINT_ERROR;
+		}
 		(void) strlcpy(pool, argv[0], sizeof (pool));
 		dataset[0] = '\0';
 	} else if (type == TYPE_INVAL) {

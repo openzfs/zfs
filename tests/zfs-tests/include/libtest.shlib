@@ -3187,6 +3187,64 @@ function write_compressible
 	fi
 }
 
+#
+# Skip the test unless the ZFS module has injection points ('zinject -n'),
+# which only debug builds and builds configured with --enable-inject-points
+# have.  The probe handler is for a pool that doesn't exist, which a point
+# handler may name, and is removed at once.
+#
+function verify_inject_points
+{
+	typeset id
+
+	id=$(zinject -q -n zts:probe -e io zts_inject_probe 2>/dev/null)
+	[[ $id == +([0-9]) ]] || \
+	    log_unsupported "this ZFS module has no injection points"
+	log_must zinject -c $id
+}
+
+#
+# Print field $2 (POINT, ACTION, MATCH or INJECT) of injection point handler
+# $1 (the ID printed by 'zinject -q -n'), from the listing 'zinject' prints,
+# or nothing if there is no such handler.
+#
+function inject_point_field # id field
+{
+	zinject | awk -v id="$1" -v f="$2" '
+	    $1 == "ID" && $3 == "POINT" {
+		for (i = 1; i <= NF; i++)
+			col[$i] = i
+		t = 1
+		next
+	    }
+	    /^$/ { t = 0 }
+	    t && $1 == id { print $col[f] }'
+}
+
+#
+# Wait up to $3 seconds (default 30) until injection point handler $1 has
+# acted at least $2 times (default 1).  For '-A pause', that many threads
+# have then reached the point and are held there.  'zinject -w' sleeps
+# until the next injection event, so this doesn't poll.
+#
+function wait_inject_point # id [count] [timeout]
+{
+	typeset id=$1
+	typeset -i want=${2:-1}
+	typeset -i deadline=$((SECONDS + ${3:-30}))
+	typeset state next n
+
+	state=$(zinject -w 0) || return 1
+	while ((SECONDS < deadline)); do
+		n=$(inject_point_field $id INJECT)
+		[[ -n $n ]] && ((n >= want)) && return 0
+		next=$(zinject -w $state -W 1000)
+		[[ $next == +([0-9]) ]] && state=$next
+	done
+	n=$(inject_point_field $id INJECT)
+	[[ -n $n ]] && ((n >= want))
+}
+
 function get_objnum
 {
 	typeset pathname=$1
