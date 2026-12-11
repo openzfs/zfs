@@ -656,19 +656,19 @@ dbuf_is_l2cacheable(dmu_buf_impl_t *db, blkptr_t *bp)
 	return (B_FALSE);
 }
 
-static inline boolean_t
-dnode_level_is_l2cacheable(blkptr_t *bp, dnode_t *dn, int64_t level)
+static boolean_t
+level_is_l2cacheable(spa_t *spa, zfs_cache_type_t cache,
+    dmu_object_type_t type, const blkptr_t *bp, int64_t level)
 {
-	if (dn->dn_objset->os_secondary_cache == ZFS_CACHE_ALL ||
-	    (dn->dn_objset->os_secondary_cache == ZFS_CACHE_METADATA &&
-	    (level > 0 || DMU_OT_IS_METADATA(dn->dn_type)))) {
+	if (cache == ZFS_CACHE_ALL || (cache == ZFS_CACHE_METADATA &&
+	    (level > 0 || DMU_OT_IS_METADATA(type)))) {
 		if (l2arc_exclude_special == 0)
 			return (B_TRUE);
 
 		if (bp == NULL || BP_IS_HOLE(bp))
 			return (B_FALSE);
 		uint64_t vdev = DVA_GET_VDEV(bp->blk_dva);
-		vdev_t *rvd = dn->dn_objset->os_spa->spa_root_vdev;
+		vdev_t *rvd = spa->spa_root_vdev;
 		vdev_t *vd = NULL;
 
 		if (vdev < rvd->vdev_children)
@@ -682,6 +682,13 @@ dnode_level_is_l2cacheable(blkptr_t *bp, dnode_t *dn, int64_t level)
 			return (B_TRUE);
 	}
 	return (B_FALSE);
+}
+
+static inline boolean_t
+dnode_level_is_l2cacheable(blkptr_t *bp, dnode_t *dn, int64_t level)
+{
+	return (level_is_l2cacheable(dn->dn_objset->os_spa,
+	    dn->dn_objset->os_secondary_cache, dn->dn_type, bp, level));
 }
 
 
@@ -3740,13 +3747,17 @@ typedef struct dbuf_prefetch_arg {
 	zio_priority_t dpa_prio; /* The priority I/Os should be issued at. */
 	arc_flags_t dpa_aflags; /* Flags to pass to the final prefetch. */
 	dbuf_prefetch_fn dpa_cb; /* prefetch completion callback */
+	dbuf_prefetch_data_fn dpa_data_cb; /* or callback with the data */
 	void *dpa_arg; /* prefetch completion arg */
 } dbuf_prefetch_arg_t;
 
 static void
 dbuf_prefetch_fini(dbuf_prefetch_arg_t *dpa, boolean_t io_done)
 {
-	if (dpa->dpa_cb != NULL) {
+	if (dpa->dpa_data_cb != NULL) {
+		dpa->dpa_data_cb(dpa->dpa_arg, dpa->dpa_zb.zb_level,
+		    dpa->dpa_zb.zb_blkid, NULL);
+	} else if (dpa->dpa_cb != NULL) {
 		dpa->dpa_cb(dpa->dpa_arg, dpa->dpa_zb.zb_level,
 		    dpa->dpa_zb.zb_blkid, io_done);
 	}
@@ -3760,6 +3771,11 @@ dbuf_issue_final_prefetch_done(zio_t *zio, const zbookmark_phys_t *zb,
 	(void) zio, (void) zb, (void) iobp;
 	dbuf_prefetch_arg_t *dpa = private;
 
+	if (dpa->dpa_data_cb != NULL) {
+		dpa->dpa_data_cb(dpa->dpa_arg, dpa->dpa_zb.zb_level,
+		    dpa->dpa_zb.zb_blkid, abuf);
+		dpa->dpa_data_cb = NULL;
+	}
 	if (abuf != NULL)
 		arc_buf_destroy(abuf, private);
 
@@ -3779,8 +3795,9 @@ dbuf_issue_final_prefetch(dbuf_prefetch_arg_t *dpa, blkptr_t *bp)
 
 	int zio_flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE;
 	arc_flags_t aflags =
-	    dpa->dpa_aflags | ARC_FLAG_NOWAIT | ARC_FLAG_PREFETCH |
-	    ARC_FLAG_NO_BUF;
+	    dpa->dpa_aflags | ARC_FLAG_NOWAIT | ARC_FLAG_PREFETCH;
+	if (dpa->dpa_data_cb == NULL)
+		aflags |= ARC_FLAG_NO_BUF;
 
 	/* dnodes are always read as raw and then converted later */
 	if (BP_GET_TYPE(bp) == DMU_OT_DNODE && BP_IS_PROTECTED(bp) &&
@@ -3906,10 +3923,10 @@ dbuf_prefetch_indirect_done(zio_t *zio, const zbookmark_phys_t *zb,
  * complete. Note that the prefetch might fail if the dataset is encrypted and
  * the encryption key is unmapped before the IO completes.
  */
-int
-dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
+static int
+dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
     zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
-    void *arg)
+    dbuf_prefetch_data_fn data_cb, void *arg)
 {
 	blkptr_t bp;
 	int epbs, nlevels, curlevel;
@@ -3939,12 +3956,24 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
 	dmu_buf_impl_t *db = dbuf_find(dn->dn_objset, dn->dn_object,
 	    level, blkid, NULL);
 	if (db != NULL) {
+		/*
+		 * A dbuf being read or not yet read is no newer than the
+		 * block on disk, so data_cb can still get it from the ARC,
+		 * joining a read in progress.  Any other may be newer, or
+		 * not on disk at all.
+		 */
+		boolean_t newer = (db->db_state != DB_UNCACHED &&
+		    db->db_state != DB_READ) ||
+		    !list_is_empty(&db->db_dirty_records);
 		mutex_exit(&db->db_mtx);
+		if (data_cb != NULL && newer)
+			return (-1);
 		/*
 		 * This dbuf already exists.  It is either CACHED, or
 		 * (we assume) about to be read or filled.
 		 */
-		goto no_issue;
+		if (data_cb == NULL)
+			goto no_issue;
 	}
 
 	/*
@@ -3984,6 +4013,17 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
 
 	ASSERT3U(curlevel, ==, BP_GET_LEVEL(&bp));
 
+	/*
+	 * Reading a block already in the ARC through the dbuf layer won't
+	 * wait, and leaves its dbuf cached for the next time, while data_cb
+	 * would get a copy of it each time.
+	 */
+	if (data_cb != NULL && curlevel == level) {
+		if (arc_cached(dn->dn_objset->os_spa, &bp) &
+		    (ARC_CACHED_EMBEDDED | ARC_CACHED_IN_L1))
+			return (-1);
+	}
+
 	dbuf_prefetch_arg_t *dpa = kmem_zalloc(sizeof (*dpa), KM_SLEEP);
 	dsl_dataset_t *ds = dn->dn_objset->os_dsl_dataset;
 	SET_BOOKMARK(&dpa->dpa_zb, ds != NULL ? ds->ds_object : DMU_META_OBJSET,
@@ -3995,6 +4035,7 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
 	dpa->dpa_dnode = dn;
 	dpa->dpa_epbs = epbs;
 	dpa->dpa_cb = cb;
+	dpa->dpa_data_cb = data_cb;
 	dpa->dpa_arg = arg;
 
 	if (!DNODE_LEVEL_IS_CACHEABLE(dn, level))
@@ -4030,9 +4071,20 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
 	}
 	return (1);
 no_issue:
-	if (cb != NULL)
+	if (data_cb != NULL)
+		data_cb(arg, level, blkid, NULL);
+	else if (cb != NULL)
 		cb(arg, level, blkid, B_FALSE);
 	return (0);
+}
+
+int
+dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
+    zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
+    void *arg)
+{
+	return (dbuf_prefetch_common(dn, level, blkid, prio, aflags, cb,
+	    NULL, arg));
 }
 
 int
@@ -4041,6 +4093,100 @@ dbuf_prefetch(dnode_t *dn, int64_t level, uint64_t blkid, zio_priority_t prio,
 {
 
 	return (dbuf_prefetch_impl(dn, level, blkid, prio, aflags, NULL, NULL));
+}
+
+/*
+ * Like dbuf_prefetch(), but pass the block to cb once it is read, as for a
+ * chain of prefetches that continues from its contents.  The block is read
+ * from the ARC, so if its dbuf may be newer than that (it is cached, being
+ * filled or dirty), or if it can be read through the dbuf layer without
+ * waiting (it is in the ARC and not being read), return -1 without calling
+ * cb, and the caller should use the dbuf instead.  Otherwise cb is called
+ * exactly once, possibly before this returns, and with a NULL buffer if the
+ * block was not read.
+ */
+int
+dbuf_prefetch_data(dnode_t *dn, int64_t level, uint64_t blkid,
+    zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg)
+{
+	return (dbuf_prefetch_common(dn, level, blkid, prio, 0, NULL, cb,
+	    arg));
+}
+
+void
+dbuf_prefetch_os_init(objset_t *os, dbuf_prefetch_os_t *dpo)
+{
+	dsl_dataset_t *ds = os->os_dsl_dataset;
+
+	dpo->dpo_spa = os->os_spa;
+	dpo->dpo_objset = ds != NULL ? ds->ds_object : DMU_META_OBJSET;
+	dpo->dpo_primary_cache = os->os_primary_cache;
+	dpo->dpo_secondary_cache = os->os_secondary_cache;
+}
+
+/*
+ * Prefetch a block of an object that has no dnode_t, descending from its
+ * on-disk dnode dnp, which may be in a buffer that goes away on return.
+ * Without a dnode_t, none of the object's dbufs exist and none can be
+ * dirty, so the on-disk tree is current and there's no cached indirect
+ * block to start from.  Like dn_phys, dnp is trusted.
+ */
+int
+dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const dnode_phys_t *dnp, int64_t level, uint64_t blkid,
+    zio_priority_t prio)
+{
+	int nlevels = dnp->dn_nlevels;
+	int epbs = dnp->dn_indblkshift - SPA_BLKPTRSHIFT;
+	dmu_object_type_t type = dnp->dn_type;
+
+	if (level >= nlevels || dnp->dn_nblkptr == 0)
+		return (0);
+	if (dnp->dn_maxblkid < blkid << (epbs * level))
+		return (0);
+
+	int curlevel = nlevels - 1;
+	uint64_t curblkid = blkid >> (epbs * (curlevel - level));
+	ASSERT3U(curblkid, <, dnp->dn_nblkptr);
+	blkptr_t bp = dnp->dn_blkptr[curblkid];
+	if (BP_IS_HOLE(&bp) || BP_IS_REDACTED(&bp))
+		return (0);
+	ASSERT3U(curlevel, ==, BP_GET_LEVEL(&bp));
+
+	dbuf_prefetch_arg_t *dpa = kmem_zalloc(sizeof (*dpa), KM_SLEEP);
+	SET_BOOKMARK(&dpa->dpa_zb, dpo->dpo_objset, object, level, blkid);
+	dpa->dpa_curlevel = curlevel;
+	dpa->dpa_prio = prio;
+	dpa->dpa_spa = dpo->dpo_spa;
+	dpa->dpa_epbs = epbs;
+
+	/* As DNODE_LEVEL_IS_CACHEABLE() and dnode_level_is_l2cacheable(). */
+	if (dpo->dpo_primary_cache != ZFS_CACHE_ALL &&
+	    (dpo->dpo_primary_cache != ZFS_CACHE_METADATA ||
+	    (level == 0 && !DMU_OT_IS_METADATA(type))))
+		dpa->dpa_aflags |= ARC_FLAG_UNCACHED;
+	else if (level_is_l2cacheable(dpo->dpo_spa, dpo->dpo_secondary_cache,
+	    type, &bp, level))
+		dpa->dpa_aflags |= ARC_FLAG_L2CACHE;
+
+	if (curlevel == level) {
+		dbuf_issue_final_prefetch(dpa, &bp);
+	} else {
+		arc_flags_t iter_aflags = ARC_FLAG_NOWAIT;
+		zbookmark_phys_t zb;
+
+		if (level_is_l2cacheable(dpo->dpo_spa,
+		    dpo->dpo_secondary_cache, type, &bp, curlevel))
+			iter_aflags |= ARC_FLAG_L2CACHE;
+
+		SET_BOOKMARK(&zb, dpo->dpo_objset, object, curlevel, curblkid);
+		(void) arc_read(NULL, dpa->dpa_spa,
+		    &bp, dbuf_prefetch_indirect_done, dpa,
+		    ZIO_PRIORITY_SYNC_READ,
+		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
+		    &iter_aflags, &zb);
+	}
+	return (1);
 }
 
 /*
