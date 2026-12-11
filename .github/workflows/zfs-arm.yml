@@ -98,13 +98,13 @@ jobs:
         # to match up with whatever GCC version was used for the kernel.  Always
         # specify KERNEL_CC to get around this.  This works when using the
         # default GCC and with a custom GCC.
-        KERNEL_CC=/usr/bin/gcc .github/workflows/scripts/qemu-4-build-vm.sh --enable-debug ubuntu24
+        KERNEL_CC=/usr/bin/gcc .github/workflows/scripts/qemu-4-build-vm.sh ubuntu24
 
-        # Quick sanity test since we're not running the full ZTS
+    - name: Test RAID-Z expansion on a non-debug build
+      if: steps.reuse.outputs.url == ''
+      run: |
         sudo modprobe zfs
-        sudo dmesg | grep -i zfs
-        truncate -s 100M file
-        sudo zpool create tank ./file
-        zpool status
-
-        echo "Built ZFS successfully on ARM"
+        grep -F "$(git rev-parse --short HEAD)" /proc/sys/kernel/spl/gitrev
+        # A debug module prints " (DEBUG mode)" before the comma.
+        sudo dmesg | grep -F "ZFS: Loaded module v$(cat /sys/module/zfs/version),"
+        /usr/share/zfs/zfs-tests.sh -vf -t raidz_expand_scratch_uberblocks
