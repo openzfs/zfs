@@ -3169,6 +3169,26 @@ dmu_object_dnsize_from_db(dmu_buf_t *db_fake, int *dnsize)
 	DB_DNODE_EXIT(db);
 }
 
+/*
+ * Like dmu_object_info_from_db(), but only the object type, bonus type and
+ * bonus size, and without walking the block pointers the dnode claims to
+ * have.  The caller holds db.
+ */
+void
+dmu_object_type_from_db(dmu_buf_t *db_fake, dmu_object_type_t *type,
+    dmu_object_type_t *bonus_type, uint16_t *bonus_size)
+{
+	dmu_buf_impl_t *db = (dmu_buf_impl_t *)db_fake;
+	dnode_t *dn;
+
+	DB_DNODE_ENTER(db);
+	dn = DB_DNODE(db);
+	*type = dn->dn_type;
+	*bonus_type = dn->dn_bonustype;
+	*bonus_size = dn->dn_bonuslen;
+	DB_DNODE_EXIT(db);
+}
+
 void
 byteswap_uint64_array(void *vbuf, size_t size)
 {

@@ -57,9 +57,10 @@ static boolean_t g_readonly;
 static boolean_t g_dump_dbgmsg;
 
 /*
- * In readonly imports, metaslab space maps are not opened unless this is set.
- * We temporarily enable it for leak scan/dry-run so referenced space maps are
- * accounted for accurately.
+ * In readonly imports, metaslab space maps are opened only to read the
+ * allocated space in their headers, and one that can't be opened is skipped,
+ * unless this is set. We temporarily enable it for leak scan/dry-run so
+ * referenced space maps are accounted for accurately.
  */
 extern boolean_t spa_mode_readable_spacemaps;
 
