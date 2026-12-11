@@ -25,7 +25,6 @@
 #include <sys/dsl_bookmark.h>
 #include <sys/dsl_dataset.h>
 #include <sys/spa.h>
-#include <sys/objlist.h>
 #include <sys/zfs_ioctl.h>
 
 extern const char *const recv_clone_name;
@@ -71,8 +70,6 @@ typedef struct dmu_recv_cookie {
 	struct receive_record_arg *drc_next_rrd;
 	zio_cksum_t drc_cksum;
 	zio_cksum_t drc_prev_cksum;
-	/* Sorted list of objects not to issue prefetches for. */
-	objlist_t *drc_ignore_objlist;
 } dmu_recv_cookie_t;
 
 int dmu_recv_begin(const char *, const char *, dmu_replay_record_t *,
