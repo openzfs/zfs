@@ -330,6 +330,8 @@ elif sys.platform.startswith('linux'):
         'stat/statx_dioalign': ['SKIP', statx_reason],
         'stat/statx_dioreadalign': ['SKIP', statx_reason],
         'zoned_uid/setup': ['SKIP', user_ns_reason],
+        'zvol/zvol_misc/zvol_misc_open_contended':
+            ['SKIP', 'Linux 5.10 or older needed'],
     })
 
 
