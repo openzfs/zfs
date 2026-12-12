@@ -5835,7 +5835,8 @@ arc_read_done(zio_t *zio)
 
 /*
  * Lookup the block at the specified DVA (in bp), and return the manner in
- * which the block is cached. A zero return indicates not cached.
+ * which the block is cached. A zero return indicates not cached.  As for
+ * ARC_FLAG_CACHED_ONLY, a block still being read is not cached in L1.
  */
 int
 arc_cached(spa_t *spa, const blkptr_t *bp)
@@ -5852,7 +5853,7 @@ arc_cached(spa_t *spa, const blkptr_t *bp)
 	if (hdr == NULL)
 		return (0);
 
-	if (HDR_HAS_L1HDR(hdr)) {
+	if (HDR_HAS_L1HDR(hdr) && !HDR_IO_IN_PROGRESS(hdr)) {
 		arc_state_t *state = hdr->b_l1hdr.b_state;
 		/*
 		 * We switch to ensure that any future arc_state_type_t

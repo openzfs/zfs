@@ -337,6 +337,23 @@ typedef struct dbuf_hash_table {
 
 typedef void (*dbuf_prefetch_fn)(void *, uint64_t, uint64_t, boolean_t);
 
+/*
+ * Called once with the prefetched block, or with a NULL buffer if it was
+ * not read.  The buffer is released after the callback returns.
+ */
+typedef void (*dbuf_prefetch_data_fn)(void *, uint64_t, uint64_t, arc_buf_t *);
+
+/*
+ * What prefetching an object without its dnode_t needs to know about its
+ * objset, captured while the objset is held.
+ */
+typedef struct dbuf_prefetch_os {
+	spa_t			*dpo_spa;
+	uint64_t		dpo_objset;	/* objset ID for bookmarks */
+	zfs_cache_type_t	dpo_primary_cache;
+	zfs_cache_type_t	dpo_secondary_cache;
+} dbuf_prefetch_os_t;
+
 extern kmem_cache_t *dbuf_dirty_kmem_cache;
 
 uint64_t dbuf_whichblock(const struct dnode *di, const int64_t level,
@@ -360,6 +377,12 @@ int dbuf_prefetch_impl(struct dnode *dn, int64_t level, uint64_t blkid,
     void *arg);
 int dbuf_prefetch(struct dnode *dn, int64_t level, uint64_t blkid,
     zio_priority_t prio, arc_flags_t aflags);
+int dbuf_prefetch_data(struct dnode *dn, int64_t level, uint64_t blkid,
+    zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg);
+void dbuf_prefetch_os_init(struct objset *os, dbuf_prefetch_os_t *dpo);
+int dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
+    const struct dnode_phys *dnp, int64_t level, uint64_t blkid,
+    zio_priority_t prio);
 
 void dbuf_add_ref(dmu_buf_impl_t *db, const void *tag);
 boolean_t dbuf_try_add_ref(dmu_buf_t *db, objset_t *os, uint64_t obj,

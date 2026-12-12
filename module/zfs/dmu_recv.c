@@ -54,7 +54,6 @@
 #include <sys/dsl_bookmark.h>
 #include <sys/zfeature.h>
 #include <sys/bqueue.h>
-#include <sys/objlist.h>
 #ifdef _KERNEL
 #include <sys/zfs_vfsops.h>
 #endif
@@ -4623,34 +4622,11 @@ receive_read_payload_and_next_header(dmu_recv_cookie_t *drc, int len, void *buf)
 }
 
 /*
- * Issue the prefetch reads for any necessary indirect blocks.
- *
- * We use the object ignore list to tell us whether or not to issue prefetches
- * for a given object.  We do this for both correctness (in case the blocksize
- * of an object has changed) and performance (if the object doesn't exist, don't
- * needlessly try to issue prefetches).  We also trim the list as we go through
- * the stream to prevent it from growing to an unbounded size.
- *
- * The object numbers within will always be in sorted order, and any write
- * records we see will also be in sorted order, but they're not sorted with
- * respect to each other (i.e. we can get several object records before
- * receiving each object's write records).  As a result, once we've reached a
- * given object number, we can safely remove any reference to lower object
- * numbers in the ignore list. In practice, we receive up to 32 object records
- * before receiving write records, so the list can have up to 32 nodes in it.
- */
-static void
-receive_read_prefetch(dmu_recv_cookie_t *drc, uint64_t object, uint64_t offset,
-    uint64_t length)
-{
-	if (!objlist_exists(drc->drc_ignore_objlist, object)) {
-		dmu_prefetch(drc->drc_os, object, 1, offset, length,
-		    ZIO_PRIORITY_SYNC_READ);
-	}
-}
-
-/*
  * Read records off the stream, issuing any necessary prefetches.
+ *
+ * dmu_prefetch() does not wait for the dnode to be read, so the reader can
+ * run ahead of the writer by the whole queue.  The writer needs the indirect
+ * blocks even if it frees the object first: freeing reads them too.
  */
 static int
 receive_read_record(dmu_recv_cookie_t *drc)
@@ -4664,7 +4640,6 @@ receive_read_record(dmu_recv_cookie_t *drc)
 		    &drc->drc_rrd->header.drr_u.drr_object;
 		uint32_t size;
 		void *buf = NULL;
-		dmu_object_info_t doi;
 
 		/* Reject malformed DRR_OBJECT before reading bonus payload. */
 		int err = recv_check_drr_object(drro, drc->drc_os->os_spa,
@@ -4696,18 +4671,9 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			vmem_free(buf, size);
 			return (err);
 		}
-		err = dmu_object_info(drc->drc_os, drro->drr_object, &doi);
-		/*
-		 * See receive_read_prefetch for an explanation why we're
-		 * storing this object in the ignore_obj_list.
-		 */
-		if (err == ENOENT || err == EEXIST ||
-		    (err == 0 && doi.doi_data_block_size != drro->drr_blksz)) {
-			objlist_insert(drc->drc_ignore_objlist,
-			    drro->drr_object);
-			err = 0;
-		}
-		return (err);
+		dmu_prefetch_dnode(drc->drc_os, drro->drr_object,
+		    ZIO_PRIORITY_SYNC_READ);
+		return (0);
 	}
 	case DRR_FREEOBJECTS:
 	{
@@ -4750,8 +4716,9 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			return (err);
 		}
 		drc->drc_rrd->abd = abd;
-		receive_read_prefetch(drc, drrw->drr_object, drrw->drr_offset,
-		    drrw->drr_logical_size);
+		dmu_prefetch(drc->drc_os, drrw->drr_object, 1,
+		    drrw->drr_offset, drrw->drr_logical_size,
+		    ZIO_PRIORITY_SYNC_READ);
 		return (err);
 	}
 	case DRR_WRITE_EMBEDDED:
@@ -4779,8 +4746,9 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			return (err);
 		}
 
-		receive_read_prefetch(drc, drrwe->drr_object, drrwe->drr_offset,
-		    drrwe->drr_length);
+		dmu_prefetch(drc->drc_os, drrwe->drr_object, 1,
+		    drrwe->drr_offset, drrwe->drr_length,
+		    ZIO_PRIORITY_SYNC_READ);
 		return (err);
 	}
 	case DRR_FREE:
@@ -4796,12 +4764,13 @@ receive_read_record(dmu_recv_cookie_t *drc)
 			return (err);
 		}
 
-		/*
-		 * It might be beneficial to prefetch indirect blocks here, but
-		 * we don't really have the data to decide for sure.
-		 */
 		err = receive_read_payload_and_next_header(drc, 0, NULL);
-		return (err);
+		if (err != 0)
+			return (err);
+		dmu_prefetch(drc->drc_os, drrf->drr_object, 1,
+		    drrf->drr_offset, drrf->drr_length,
+		    ZIO_PRIORITY_SYNC_READ);
+		return (0);
 	}
 	case DRR_END:
 	{
@@ -5381,8 +5350,6 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 		drc->drc_bytes_read += bytes;
 	}
 
-	drc->drc_ignore_objlist = objlist_create();
-
 	/* these were verified in dmu_recv_begin */
 	ASSERT3U(DMU_GET_STREAM_HDRTYPE(drc->drc_drrb->drr_versioninfo), ==,
 	    DMU_SUBSTREAM);
@@ -5615,8 +5582,6 @@ out:
 		drc->drc_cred = NULL;
 	}
 
-	objlist_destroy(drc->drc_ignore_objlist);
-	drc->drc_ignore_objlist = NULL;
 	*voffp = drc->drc_voff;
 	return (err);
 }
