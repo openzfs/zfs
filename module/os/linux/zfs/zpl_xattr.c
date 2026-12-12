@@ -454,9 +454,9 @@ out:
  * xattrs kept as system attributes are logged, and only for a trivial
  * native ACL.  Whatever else puts an ACL change into the log ahead of
  * that mode, or together with it, follows the same answer.  Where the
- * answer is no, a commit writes what it always has.  (An ACL's xattr file
- * is written with copied records either way, see zpl_xattr_set_dir():
- * that settles what a record holds, not which commit writes it.)
+ * answer is no, a commit writes what it always has.  (Every xattr file is
+ * written with copied records either way, see zpl_xattr_set_dir(): that
+ * settles what a record holds, not which commit writes it.)
  */
 static boolean_t
 zpl_acl_mode_logged(struct inode *ip)
@@ -466,12 +466,11 @@ zpl_acl_mode_logged(struct inode *ip)
 }
 
 /*
- * Write the contents of an xattr file, as zfs_write_simple() does.  With
- * copied, the log records hold the data from the start.
+ * Write the contents of an xattr file, as zfs_write_simple() does, with
+ * log records that hold the data from the start.
  */
 static int
-zpl_xattr_write(znode_t *xzp, const void *value, size_t size,
-    boolean_t copied)
+zpl_xattr_write(znode_t *xzp, const void *value, size_t size)
 {
 	fstrans_cookie_t cookie;
 	struct iovec iov;
@@ -481,8 +480,7 @@ zpl_xattr_write(znode_t *xzp, const void *value, size_t size,
 	iov.iov_base = (void *)value;
 	iov.iov_len = size;
 	zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE, size, 0);
-	if (copied)
-		uio.uio_extflg |= UIO_LOG_COPIED;
+	uio.uio_extflg |= UIO_LOG_COPIED;
 
 	cookie = spl_fstrans_mark();
 	error = zfs_write(xzp, &uio, 0, kcred);
@@ -577,31 +575,26 @@ zpl_xattr_set_dir(struct inode *ip, const char *name, const void *value,
 		zil_async_to_sync(ITOZSB(ip)->z_log, ITOZ(ip)->z_id);
 
 	/*
-	 * Only the owner is fsync()ed, which commits only its own async
-	 * itxs.  Log the truncate and the write as sync, as zfs_open()
-	 * does for an O_SYNC open.
-	 */
-	if (atomic_inc_32_nv(&xzp->z_sync_cnt) == 1)
-		zil_async_to_sync(ZTOZSB(xzp)->z_log, xzp->z_id);
-
-	/*
 	 * A write's log record takes its data when a commit writes it, with
-	 * the length the write had.  A record of a POSIX ACL that still
-	 * waits for one would take the bytes of the ACL that replaces it,
-	 * and replay it cut short, or whole and ahead of a chown(2) made in
-	 * between.  So an ACL's records hold their data from the start.
-	 * The file is still emptied and then written, a long ACL in several
-	 * records: a crash in between leaves a length that no ACL has, which
-	 * cannot be read, and not parts of two ACLs.
+	 * the length the write had.  A record that still waits for one
+	 * would take the bytes of the value that replaces it, and replay it
+	 * cut short, or an ACL whole and ahead of a chown(2) made in
+	 * between.  So the records hold their data from the start.  The
+	 * file is still emptied and then written, a long value in several
+	 * records: a crash in between leaves a length that no value has,
+	 * which for an ACL cannot be read, and not parts of two values.
 	 */
 	error = -zfs_freesp(xzp, 0, 0, xattr_mode, TRUE);
-	if (error == 0) {
-		error = zpl_xattr_write(xzp, value, size,
-		    strcmp(name, XATTR_NAME_POSIX_ACL_ACCESS) == 0 ||
-		    strcmp(name, XATTR_NAME_POSIX_ACL_DEFAULT) == 0);
-	}
+	if (error == 0)
+		error = zpl_xattr_write(xzp, value, size);
 
-	atomic_dec_32(&xzp->z_sync_cnt);
+	/*
+	 * Only the owner is fsync()ed, which commits only its own async
+	 * itxs.  Move the truncate and the write to the sync list once both
+	 * are logged: as sync itxs, a commit for another file could write
+	 * the truncate before the write is logged.
+	 */
+	zil_async_to_sync(ZTOZSB(xzp)->z_log, xzp->z_id);
 out:
 	if (error == 0) {
 		zpl_inode_set_ctime_to_ts(ip, current_time(ip));

@@ -61,9 +61,9 @@
  * are made (WR_COPIED), whatever the size of the write and the dataset's
  * logbias.  A record otherwise takes its data when a commit writes it, and
  * takes what the file holds by then.  For a caller that replaces a whole
- * file from kernel memory, with other writers kept out, while a record of
- * its earlier contents may still wait for a commit.  If the data cannot be
- * copied, zfs_write() commits before it returns.
+ * file, with other writers kept out, while a record of its earlier
+ * contents may still wait for a commit.  If the data cannot be copied,
+ * zfs_write() commits before it returns.
  */
 #define	UIO_LOG_COPIED		0x0020
 
