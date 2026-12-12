@@ -77,7 +77,7 @@ OFF_T_MAX="$(echo '2 ^ 40 * 8 - 1' | bc)"
 
 for i in {1..60}; do
 	offset=$(echo "2 ^ $i" | bc)
-	[[ is_32bit ]] && [[ $offset -ge $OFF_T_MAX ]] && continue;
+	is_32bit && [[ $offset -ge $OFF_T_MAX ]] && continue
 	write_compare_files $SENDFS $RECVFS $offset
 done
 
