@@ -62,11 +62,42 @@ regen:
 	$(find_common)               ! -name '*.in' ! -name '*.c'  | grep  -Fe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 	echo 'endif' >> Makefile.am
 	echo >> Makefile.am
-	echo 'nobase_dist_datadir_zfs_tests_tests_DATA += \' >> Makefile.am
+	echo 'zfs_tests_data = \' >> Makefile.am
 	$(find_common) ! -executable ! -name '*.in' ! -name '*.c'  | grep -vFe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 	echo >> Makefile.am
-	echo 'nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \' >> Makefile.am
+	echo 'zfs_tests_scripts = \' >> Makefile.am
 	$(find_common)   -executable ! -name '*.in' ! -name '*.c'  | grep -vFe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
+
+# automake would pass each whole list in one shell command, which can
+# exceed the kernel's argument size limit, so these hooks use a file.
+dist-hook:
+	$(file >$@.list,$(zfs_tests_data) $(zfs_tests_scripts))
+	read -r files < $@.list && for f in $$files; do \
+		$(MKDIR_P) $(distdir)/$${f%/*} && \
+		cp -p $(srcdir)/$$f $(distdir)/$$f || exit 1; \
+	done
+	$(RM) $@.list
+
+install-data-local:
+	$(file >$@.list,$(zfs_tests_data))
+	$(file >>$@.list,$(zfs_tests_scripts))
+	{ read -r data && read -r scripts; } < $@.list && \
+	dir="$(DESTDIR)$(datadir_zfs_tests_testsdir)" && \
+	for f in $$data; do \
+		$(MKDIR_P) "$$dir/$${f%/*}" && \
+		$(INSTALL_DATA) $(srcdir)/$$f "$$dir/$$f" || exit 1; \
+	done && \
+	for f in $$scripts; do \
+		$(MKDIR_P) "$$dir/$${f%/*}" && \
+		$(INSTALL_SCRIPT) $(srcdir)/$$f "$$dir/$$f" || exit 1; \
+	done
+	$(RM) $@.list
+
+uninstall-local:
+	$(file >$@.list,$(zfs_tests_data) $(zfs_tests_scripts))
+	dir="$(DESTDIR)$(datadir_zfs_tests_testsdir)" && \
+	{ test ! -d "$$dir" || (cd "$$dir" && xargs rm -f) < $@.list; }
+	$(RM) $@.list
 
 # -- >8 --
 
@@ -85,7 +116,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/luks/luks_sanity.ksh
 endif
 
-nobase_dist_datadir_zfs_tests_tests_DATA += \
+zfs_tests_data = \
 	functional/acl/acl.cfg \
 	functional/acl/acl_common.kshlib \
 	functional/alloc_class/alloc_class.cfg \
@@ -467,7 +498,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/idmap_mount/idmap_mount.cfg \
 	functional/idmap_mount/idmap_mount_common.kshlib
 
-nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
+zfs_tests_scripts = \
 	functional/acl/off/cleanup.ksh \
 	functional/acl/off/dosmode.ksh \
 	functional/acl/off/posixmode.ksh \
