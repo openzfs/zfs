@@ -1113,8 +1113,8 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	 * Also commit if a record that the caller needed to hold its data
 	 * does not (see UIO_LOG_COPIED).  The caller keeps other writers of
 	 * the file out until we return, so the record can only take the data
-	 * that was just written.  Such a caller writes from kernel memory,
-	 * so the return above was not for EFAULT.
+	 * that was just written.  A caller whose data faulted got EFAULT
+	 * above, and the value it was setting is incomplete anyway.
 	 */
 	if (commit || late) {
 		error = zil_commit(zilog, zp->z_id);

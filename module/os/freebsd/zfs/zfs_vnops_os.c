@@ -6398,6 +6398,8 @@ zfs_setextattr_dir(struct vop_setextattr_args *ap, const char *attrname)
 	struct nameidata nd;
 	struct vattr va;
 	vnode_t *xvp = NULL, *vp;
+	znode_t *xzp;
+	zfs_uio_t uio;
 	int error, flags;
 
 	error = zfs_lookup(ap->a_vp, NULL, &xvp, NULL, 0, ap->a_cred,
@@ -6405,12 +6407,7 @@ zfs_setextattr_dir(struct vop_setextattr_args *ap, const char *attrname)
 	if (error != 0)
 		return (error);
 
-	/*
-	 * Only the owner is fsync()ed, which commits only its own async
-	 * itxs.  Open O_SYNC so that the truncate and the write are logged
-	 * as sync.
-	 */
-	flags = FFLAGS(O_WRONLY | O_CREAT | O_SYNC);
+	flags = FFLAGS(O_WRONLY | O_CREAT);
 #if __FreeBSD_version < 1400043
 	NDINIT_ATVP(&nd, LOOKUP, NOFOLLOW, UIO_SYSSPACE, attrname, xvp, td);
 #else
@@ -6422,12 +6419,29 @@ zfs_setextattr_dir(struct vop_setextattr_args *ap, const char *attrname)
 		return (SET_ERROR(error));
 	vp = nd.ni_vp;
 	NDFREE_PNBUF(&nd);
+	xzp = VTOZ(vp);
 
+	/*
+	 * As in zpl_xattr_set_dir() on Linux, the write's log records hold
+	 * its data from the start (see UIO_LOG_COPIED): a record that waits
+	 * for a commit would take the bytes of the value that replaces it.
+	 */
 	VATTR_NULL(&va);
 	va.va_size = 0;
 	error = VOP_SETATTR(vp, &va, ap->a_cred);
-	if (error == 0)
-		VOP_WRITE(vp, ap->a_uio, IO_UNIT, ap->a_cred);
+	if (error == 0) {
+		zfs_uio_init(&uio, ap->a_uio);
+		uio.uio_extflg |= UIO_LOG_COPIED;
+		error = zfs_write(xzp, &uio, 0, ap->a_cred);
+	}
+
+	/*
+	 * Only the owner is fsync()ed, which commits only its own async
+	 * itxs.  Move the truncate and the write to the sync list once both
+	 * are logged: as sync itxs, a commit for another file could write
+	 * the truncate before the write is logged.
+	 */
+	zil_async_to_sync(ZTOZSB(xzp)->z_log, xzp->z_id);
 
 	VOP_UNLOCK(vp);
 	vn_close(vp, flags, ap->a_cred, td);
