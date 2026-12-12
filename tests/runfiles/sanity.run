@@ -644,3 +644,9 @@ tags = ['functional', 'zvol', 'zvol_swap']
 [tests/functional/zpool_influxdb]
 tests = ['zpool_influxdb']
 tags = ['functional', 'zpool_influxdb']
+
+[tests/unit/libtest]
+tests = ['destroy_pool_root', 'logapi']
+pre =
+post =
+tags = ['unit', 'libtest']
