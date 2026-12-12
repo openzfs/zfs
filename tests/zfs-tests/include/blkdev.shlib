@@ -496,6 +496,9 @@ function get_debug_device
 		[[ -b $DEV_RDSKDIR/$val ]] && break
 		sleep 1
 	done
+	# If the disk never became a block device, don't return lsscsi's
+	# placeholder ("-" or "unexpected") as its name.
+	[[ -n $val && -b $DEV_RDSKDIR/$val ]] || val=""
 	echo "$val"
 }
 
