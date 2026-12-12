@@ -1,0 +1,5861 @@
+// SPDX-License-Identifier: CDDL-1.0
+/*
+ * This file and its contents are supplied under the terms of the
+ * Common Development and Distribution License ("CDDL"), version 1.0.
+ * You may only use this file in accordance with the terms of version
+ * 1.0 of the CDDL.
+ *
+ * A full copy of the text of the CDDL should have accompanied this
+ * source.  A copy of the CDDL is also available via the Internet at
+ * https://opensource.org/license/CDDL-1.0.
+ */
+/*
+ * Copyright (c) 2026, Patrick Domack. All rights reserved.
+ */
+
+/*
+ * Offline deduplication through block cloning ("zpool clonedup").
+ *
+ * A run has three phases.  The first two are dsl_scan walks in
+ * syncing context: phase one indexes the L0 data blocks born since
+ * the last completed run, phase two walks the rest of the pool and
+ * looks each older block up in that index.  Neither phase reads
+ * data.  Phase three runs in an open-context zthr and, for every
+ * group of blocks with equal checksum and properties, byte-verifies
+ * and redirects the duplicates onto one surviving block with
+ * dmu_brt_clone().  Nothing but the progress struct survives a run;
+ * the BRT already tracks the sharing.
+ *
+ * The index is an AVL tree of dsl_clonedup_entry_t, about a hundred
+ * bytes per new block.  It is capped by zfs_clonedup_scan_mem_max, or
+ * by the same limit a scrub gives its own queues.  The cap also
+ * covers the sources the apply adds later.  When an insert or a match
+ * would take the index past it, the run splits the checksum space in
+ * two, drops the entries outside the half it is working, and handles
+ * the other halves in later passes.
+ */
+
+#include <sys/dsl_clonedup.h>
+#include <sys/dsl_pool.h>
+#include <sys/dsl_scan.h>
+#include <sys/dsl_dataset.h>
+#include <sys/dmu_tx.h>
+#include <sys/dnode.h>
+#include <sys/zap.h>
+#include <sys/spa.h>
+#include <sys/spa_impl.h>
+#include <sys/vdev_impl.h>
+#include <sys/zio_checksum.h>
+#include <sys/blkptr.h>
+#include <sys/brt.h>
+#include <sys/brt_impl.h>
+#include <sys/arc.h>
+#include <sys/zio.h>
+#include <sys/txg.h>
+#include <sys/vdev.h>
+#include <sys/dsl_prop.h>
+#include <sys/dsl_dir.h>
+#include <sys/dmu_objset.h>
+#include <sys/dmu_traverse.h>
+#include <cityhash.h>
+
+/*
+ * Bytes the index may use.  0 derives the cap the way a scrub
+ * sizes its queues, with a 64 MiB floor; an explicit value is used
+ * as given.
+ */
+static uint64_t zfs_clonedup_scan_mem_max = 0;
+
+#define	DCL_MIN_MEM		(64ULL << 20)
+#define	DCL_MAX_PARTITION_SHIFT	32
+
+static kmem_cache_t *dsl_clonedup_entry_cache;
+
+/* The pause of dsl_clonedup_yield_idle(), which names its pool. */
+typedef struct dsl_clonedup_idle {
+	list_node_t	dci_node;
+	char		dci_pool[ZFS_MAX_DATASET_NAME_LEN];
+} dsl_clonedup_idle_t;
+
+static kmutex_t dsl_clonedup_idle_lock;
+static list_t dsl_clonedup_idle_list;
+
+void
+dsl_clonedup_global_init(void)
+{
+	dsl_clonedup_entry_cache = kmem_cache_create(
+	    "dsl_clonedup_entry", sizeof (dsl_clonedup_entry_t), 0,
+	    NULL, NULL, NULL, NULL, NULL, 0);
+	mutex_init(&dsl_clonedup_idle_lock, NULL, MUTEX_DEFAULT,
+	    NULL);
+	list_create(&dsl_clonedup_idle_list,
+	    sizeof (dsl_clonedup_idle_t),
+	    offsetof(dsl_clonedup_idle_t, dci_node));
+}
+
+void
+dsl_clonedup_global_fini(void)
+{
+	kmem_cache_destroy(dsl_clonedup_entry_cache);
+	list_destroy(&dsl_clonedup_idle_list);
+	mutex_destroy(&dsl_clonedup_idle_lock);
+}
+
+static int
+dsl_clonedup_entry_compare(const void *a, const void *b)
+{
+	const dsl_clonedup_entry_t *x = a;
+	const dsl_clonedup_entry_t *y = b;
+	int c;
+
+	if ((c = TREE_CMP(x->dce_key, y->dce_key)) != 0)
+		return (c);
+	if ((c = TREE_CMP(x->dce_prop, y->dce_prop)) != 0)
+		return (c);
+	c = TREE_CMP(DVA_GET_VDEV(&x->dce_dva),
+	    DVA_GET_VDEV(&y->dce_dva));
+	if (c != 0)
+		return (c);
+	c = TREE_CMP(DVA_GET_OFFSET(&x->dce_dva),
+	    DVA_GET_OFFSET(&y->dce_dva));
+	if (c != 0)
+		return (c);
+	if ((c = TREE_CMP(x->dce_birth, y->dce_birth)) != 0)
+		return (c);
+	if ((c = TREE_CMP(x->dce_objset, y->dce_objset)) != 0)
+		return (c);
+	if ((c = TREE_CMP(x->dce_object, y->dce_object)) != 0)
+		return (c);
+	return (TREE_CMP(x->dce_blkid, y->dce_blkid));
+}
+
+/*
+ * Sort order of the apply tree.  The destination dataset leads so a
+ * batch stays open across consecutive candidates, because
+ * dsl_clonedup_batch_flush() costs a transaction and a previous-txg
+ * wait on every dataset change.  The wrapper below orders each
+ * dataset's entries by source.  A walk can index one locator twice,
+ * and the second visit can find a new block there, so the block's
+ * DVA and birth end the order and no two entries compare equal.
+ */
+static int
+dsl_clonedup_apply_cmp(const void *a, const void *b, boolean_t bysrc)
+{
+	const dsl_clonedup_entry_t *x = a;
+	const dsl_clonedup_entry_t *y = b;
+	int c;
+
+	if ((c = TREE_CMP(x->dce_objset, y->dce_objset)) != 0)
+		return (c);
+	if (bysrc) {
+		/* a batch holds one source dataset as well */
+		c = TREE_CMP(x->dce_src->dcs_objset,
+		    y->dce_src->dcs_objset);
+		if (c != 0)
+			return (c);
+		c = TREE_CMP(x->dce_src->dcs_object,
+		    y->dce_src->dcs_object);
+		if (c != 0)
+			return (c);
+		c = TREE_CMP(x->dce_src->dcs_blkid,
+		    y->dce_src->dcs_blkid);
+		if (c != 0)
+			return (c);
+	}
+	if ((c = TREE_CMP(x->dce_object, y->dce_object)) != 0)
+		return (c);
+	if ((c = TREE_CMP(x->dce_blkid, y->dce_blkid)) != 0)
+		return (c);
+	c = TREE_CMP(DVA_GET_VDEV(&x->dce_dva),
+	    DVA_GET_VDEV(&y->dce_dva));
+	if (c != 0)
+		return (c);
+	c = TREE_CMP(DVA_GET_OFFSET(&x->dce_dva),
+	    DVA_GET_OFFSET(&y->dce_dva));
+	if (c != 0)
+		return (c);
+	return (TREE_CMP(x->dce_birth, y->dce_birth));
+}
+
+static int
+dsl_clonedup_apply_compare_src(const void *a, const void *b)
+{
+	return (dsl_clonedup_apply_cmp(a, b, B_TRUE));
+}
+
+/*
+ * What the apply has learned about one group.  A group's destinations
+ * lie far apart in the apply tree, so the apply keeps this record per
+ * group, by key and prop.  dcg_counted says dclp_groups holds the
+ * group.  dcg_lost is set once the apply has found the group's source
+ * stale, and names the live copy that took its place.  A record and
+ * its dcg_lost together take less than the apply entry whose apply
+ * creates them, so they never hold more than the entries they
+ * outlive held.  dcg_next is the group's best copy after its decided
+ * source, which the order pass keeps when the group's copies in the
+ * apply tree differ in class, ganging or a removed vdev, see
+ * dsl_clonedup_group_keep_next().  The index cap leaves room for the
+ * record and dcg_next, see dsl_clonedup_mem_need().
+ */
+typedef struct dsl_clonedup_lost {
+	dva_t		dcx_dva;	/* the stale source */
+	uint64_t	dcx_birth;
+	dsl_clonedup_src_t dcx_src;	/* what replaced it */
+} dsl_clonedup_lost_t;
+
+typedef struct dsl_clonedup_gsrc {
+	avl_node_t	dcg_node;
+	uint64_t	dcg_key;
+	uint64_t	dcg_prop;
+	dsl_clonedup_lost_t *dcg_lost;	/* or NULL */
+	dsl_clonedup_src_t *dcg_next;	/* or NULL */
+	boolean_t	dcg_counted;
+} dsl_clonedup_gsrc_t;
+
+static int
+dsl_clonedup_gsrc_compare(const void *a, const void *b)
+{
+	const dsl_clonedup_gsrc_t *x = a;
+	const dsl_clonedup_gsrc_t *y = b;
+	int c;
+
+	if ((c = TREE_CMP(x->dcg_key, y->dcg_key)) != 0)
+		return (c);
+	return (TREE_CMP(x->dcg_prop, y->dcg_prop));
+}
+
+/*
+ * Load the saved progress struct.  A missing entry is a pool that
+ * never ran clonedup.  Any other problem is logged and treated the
+ * same way, so a damaged entry can never keep a pool from importing.
+ */
+static void
+dsl_clonedup_load_phys(dsl_pool_t *dp, dsl_clonedup_phys_t *phys)
+{
+	objset_t *mos = dp->dp_meta_objset;
+	uint64_t intsize;
+	uint64_t num;
+	int err;
+
+	memset(phys, 0, sizeof (*phys));
+	err = zap_length(mos, DMU_POOL_DIRECTORY_OBJECT,
+	    DMU_POOL_CLONEDUP_SCAN, &intsize, &num);
+	if (err == ENOENT)
+		return;
+	if (err == 0 && (intsize != sizeof (uint64_t) ||
+	    num != DSL_CLONEDUP_PHYS_NUMINTS))
+		err = SET_ERROR(EINVAL);
+	if (err == 0) {
+		err = zap_lookup(mos, DMU_POOL_DIRECTORY_OBJECT,
+		    DMU_POOL_CLONEDUP_SCAN, sizeof (uint64_t),
+		    DSL_CLONEDUP_PHYS_NUMINTS, phys);
+	}
+	if (err != 0)
+		goto bad;
+
+	if (phys->dclp_version != DSL_CLONEDUP_PHYS_VERSION) {
+		zfs_dbgmsg("clonedup: %s has phys version %llu, "
+		    "ignoring saved state", spa_name(dp->dp_spa),
+		    (u_longlong_t)phys->dclp_version);
+		memset(phys, 0, sizeof (*phys));
+		return;
+	}
+	if (phys->dclp_partition_shift > DCL_MAX_PARTITION_SHIFT ||
+	    phys->dclp_partition >=
+	    1ULL << phys->dclp_partition_shift ||
+	    phys->dclp_phase > POOL_CLONEDUP_APPLY) {
+		err = SET_ERROR(EINVAL);
+		goto bad;
+	}
+	return;
+
+bad:
+	zfs_dbgmsg("clonedup: %s: cannot read saved state, error %d",
+	    spa_name(dp->dp_spa), err);
+	memset(phys, 0, sizeof (*phys));
+}
+
+static const char *const dsl_clonedup_kstat_names[DCK_NUM] = {
+	"verify_reads", "verify_bytes", "verify_passes",
+	"verify_recheck_stale", "verify_recheck_dirty",
+	"verify_recheck_other", "verify_lock_waits", "sibling_waits",
+	"clones",
+	"yields", "yield_waits", "index_walks", "match_walks",
+	"dst_mounted", "dst_owned", "batches",
+	"key_collisions", "cksum_collisions",
+	"mem_peak", "canceled_runs", "walk_resumes",
+};
+
+#define	DCL_BUMP(dcl, id, n)	wmsum_add(&(dcl)->dcl_wsums[id], (n))
+
+static int
+dsl_clonedup_kstat_update(kstat_t *ksp, int rw)
+{
+	dsl_clonedup_t *dcl = ksp->ks_private;
+
+	if (rw == KSTAT_WRITE)
+		return (SET_ERROR(EACCES));
+	for (int i = 0; i < DCK_NUM; i++) {
+		dcl->dcl_kstat[i].value.ui64 =
+		    wmsum_value(&dcl->dcl_wsums[i]);
+	}
+	return (0);
+}
+
+static void
+dsl_clonedup_kstat_create(dsl_clonedup_t *dcl)
+{
+	char *name;
+	kstat_t *ksp;
+
+	for (int i = 0; i < DCK_NUM; i++) {
+		wmsum_init(&dcl->dcl_wsums[i], 0);
+		(void) strlcpy(dcl->dcl_kstat[i].name,
+		    dsl_clonedup_kstat_names[i], KSTAT_STRLEN);
+		dcl->dcl_kstat[i].data_type = KSTAT_DATA_UINT64;
+	}
+	name = kmem_asprintf("zfs/%s", spa_name(dcl->dcl_dp->dp_spa));
+	ksp = kstat_create(name, 0, "clonedup", "misc",
+	    KSTAT_TYPE_NAMED, DCK_NUM, KSTAT_FLAG_VIRTUAL);
+	if (ksp != NULL) {
+		ksp->ks_data = dcl->dcl_kstat;
+		ksp->ks_private = dcl;
+		ksp->ks_update = dsl_clonedup_kstat_update;
+		kstat_install(ksp);
+	}
+	dcl->dcl_ksp = ksp;
+	kmem_strfree(name);
+}
+
+static void
+dsl_clonedup_kstat_destroy(dsl_clonedup_t *dcl)
+{
+	if (dcl->dcl_ksp != NULL)
+		kstat_delete(dcl->dcl_ksp);
+	dcl->dcl_ksp = NULL;
+	for (int i = 0; i < DCK_NUM; i++)
+		wmsum_fini(&dcl->dcl_wsums[i]);
+}
+
+int
+dsl_clonedup_init(dsl_pool_t *dp)
+{
+	dsl_clonedup_t *dcl;
+
+	ASSERT0P(dp->dp_clonedup);
+	dcl = kmem_zalloc(sizeof (*dcl), KM_SLEEP);
+	dcl->dcl_dp = dp;
+	mutex_init(&dcl->dcl_lock, NULL, MUTEX_DEFAULT, NULL);
+	mutex_init(&dcl->dcl_yield_lock, NULL, MUTEX_DEFAULT, NULL);
+	cv_init(&dcl->dcl_yield_cv, NULL, CV_DEFAULT, NULL);
+	list_create(&dcl->dcl_wants, sizeof (dsl_clonedup_want_t),
+	    offsetof(dsl_clonedup_want_t, dcy_node));
+	cv_init(&dcl->dcl_apply_cv, NULL, CV_DEFAULT, NULL);
+	mutex_init(&dcl->dcl_verify_lock, NULL, MUTEX_DEFAULT, NULL);
+	cv_init(&dcl->dcl_verify_cv, NULL, CV_DEFAULT, NULL);
+	dsl_clonedup_load_phys(dp, &dcl->dcl_phys);
+	dcl->dcl_phys_written = dcl->dcl_phys;
+	dsl_clonedup_kstat_create(dcl);
+	dp->dp_clonedup = dcl;
+	return (0);
+}
+
+static void dsl_clonedup_index_destroy(dsl_clonedup_t *dcl);
+
+void
+dsl_clonedup_fini(dsl_pool_t *dp)
+{
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	dsl_clonedup_want_t *wt;
+
+	if (dcl == NULL)
+		return;
+	dp->dp_clonedup = NULL;
+	dsl_clonedup_index_destroy(dcl);
+	dsl_clonedup_kstat_destroy(dcl);
+	cv_destroy(&dcl->dcl_verify_cv);
+	mutex_destroy(&dcl->dcl_verify_lock);
+	cv_destroy(&dcl->dcl_apply_cv);
+	while ((wt = list_remove_head(&dcl->dcl_wants)) != NULL)
+		kmem_free(wt, sizeof (*wt));
+	list_destroy(&dcl->dcl_wants);
+	cv_destroy(&dcl->dcl_yield_cv);
+	mutex_destroy(&dcl->dcl_yield_lock);
+	mutex_destroy(&dcl->dcl_lock);
+	kmem_free(dcl, sizeof (*dcl));
+}
+
+uint64_t
+dsl_clonedup_last_txg(dsl_pool_t *dp)
+{
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+
+	if (dcl == NULL)
+		return (0);
+	return (dcl->dcl_phys.dclp_last_txg);
+}
+
+/* A scan sync goes on with a walk where an earlier one stopped. */
+void
+dsl_clonedup_walk_resumed(dsl_pool_t *dp)
+{
+	DCL_BUMP(dp->dp_clonedup, DCK_WALK_RESUMES, 1);
+}
+
+/*
+ * A restart after an export or a crash begins the current partition
+ * again and keeps nothing finer than these fields, so nothing finer
+ * is worth a write.  The counters reach the disk with the state
+ * change that ends the run.
+ */
+static boolean_t
+dsl_clonedup_phys_moved(const dsl_clonedup_phys_t *a,
+    const dsl_clonedup_phys_t *b)
+{
+	return (a->dclp_state != b->dclp_state ||
+	    a->dclp_flags != b->dclp_flags ||
+	    a->dclp_phase != b->dclp_phase ||
+	    a->dclp_partition_shift != b->dclp_partition_shift ||
+	    a->dclp_partition != b->dclp_partition ||
+	    a->dclp_min_txg != b->dclp_min_txg ||
+	    a->dclp_max_txg != b->dclp_max_txg ||
+	    a->dclp_last_txg != b->dclp_last_txg);
+}
+
+void
+dsl_clonedup_sync_state(dsl_clonedup_t *dcl, dmu_tx_t *tx)
+{
+	dsl_pool_t *dp = dcl->dcl_dp;
+	dsl_clonedup_phys_t *phys;
+	boolean_t moved;
+
+	ASSERT(dmu_tx_is_syncing(tx));
+	/* most txgs of a run move nothing worth a write */
+	mutex_enter(&dcl->dcl_lock);
+	moved = !(dcl->dcl_phys.dclp_flags & DSF_CLONEDUP_DRYRUN) &&
+	    dsl_clonedup_phys_moved(&dcl->dcl_phys,
+	    &dcl->dcl_phys_written);
+	mutex_exit(&dcl->dcl_lock);
+	if (!moved)
+		return;
+	phys = kmem_alloc(sizeof (*phys), KM_SLEEP);
+	mutex_enter(&dcl->dcl_lock);
+	dcl->dcl_phys.dclp_version = DSL_CLONEDUP_PHYS_VERSION;
+	*phys = dcl->dcl_phys;
+	mutex_exit(&dcl->dcl_lock);
+	VERIFY0(zap_update(dp->dp_meta_objset,
+	    DMU_POOL_DIRECTORY_OBJECT, DMU_POOL_CLONEDUP_SCAN,
+	    sizeof (uint64_t), DSL_CLONEDUP_PHYS_NUMINTS,
+	    phys, tx));
+	dcl->dcl_phys_written = *phys;
+	kmem_free(phys, sizeof (*phys));
+}
+
+/*
+ * Index memory management.
+ */
+static uint64_t
+dsl_clonedup_mem_max(dsl_clonedup_t *dcl)
+{
+	uint64_t max = zfs_clonedup_scan_mem_max;
+
+	if (max == 0) {
+		max = dsl_scan_mem_lim(dcl->dcl_dp->dp_spa);
+		max = MAX(max, DCL_MIN_MEM);
+	}
+	return (max);
+}
+
+static void
+dsl_clonedup_index_create(dsl_clonedup_t *dcl)
+{
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	ASSERT(!dcl->dcl_index_active);
+	avl_create(&dcl->dcl_index, dsl_clonedup_entry_compare,
+	    sizeof (dsl_clonedup_entry_t),
+	    offsetof(dsl_clonedup_entry_t, dce_node));
+	avl_create(&dcl->dcl_apply, dsl_clonedup_apply_compare_src,
+	    sizeof (dsl_clonedup_entry_t),
+	    offsetof(dsl_clonedup_entry_t, dce_node));
+	avl_create(&dcl->dcl_gsrc, dsl_clonedup_gsrc_compare,
+	    sizeof (dsl_clonedup_gsrc_t),
+	    offsetof(dsl_clonedup_gsrc_t, dcg_node));
+	dcl->dcl_apply_ready = B_FALSE;
+	dcl->dcl_take_birth = 0;
+	dcl->dcl_apply_shared = 0;
+	dcl->dcl_apply_total = 0;
+	dcl->dcl_nentries = 0;
+	dcl->dcl_nsrc = 0;
+	dcl->dcl_nrepeat = 0;
+	dcl->dcl_nnext = 0;
+	dcl->dcl_mem_used = 0;
+	dcl->dcl_mem_max = dsl_clonedup_mem_max(dcl);
+	dcl->dcl_index_active = B_TRUE;
+}
+
+static void
+dsl_clonedup_entry_free(dsl_clonedup_t *dcl, dsl_clonedup_entry_t *e)
+{
+	if (e->dce_src != NULL) {
+		kmem_free(e->dce_src, sizeof (*e->dce_src));
+		dcl->dcl_nsrc--;
+		dcl->dcl_mem_used -= sizeof (dsl_clonedup_src_t);
+	}
+	kmem_cache_free(dsl_clonedup_entry_cache, e);
+	dcl->dcl_nentries--;
+	dcl->dcl_mem_used -= sizeof (*e);
+}
+
+static void
+dsl_clonedup_index_destroy(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_gsrc_t *gs;
+	void *cookie = NULL;
+
+	if (!dcl->dcl_index_active)
+		return;
+	while ((e = avl_destroy_nodes(&dcl->dcl_index,
+	    &cookie)) != NULL)
+		dsl_clonedup_entry_free(dcl, e);
+	avl_destroy(&dcl->dcl_index);
+	cookie = NULL;
+	while ((e = avl_destroy_nodes(&dcl->dcl_apply,
+	    &cookie)) != NULL)
+		dsl_clonedup_entry_free(dcl, e);
+	avl_destroy(&dcl->dcl_apply);
+	cookie = NULL;
+	while ((gs = avl_destroy_nodes(&dcl->dcl_gsrc,
+	    &cookie)) != NULL) {
+		if (gs->dcg_lost != NULL) {
+			dcl->dcl_mem_used -= sizeof (*gs->dcg_lost);
+			kmem_free(gs->dcg_lost,
+			    sizeof (*gs->dcg_lost));
+		}
+		if (gs->dcg_next != NULL) {
+			dcl->dcl_mem_used -= sizeof (*gs->dcg_next);
+			kmem_free(gs->dcg_next,
+			    sizeof (*gs->dcg_next));
+		}
+		dcl->dcl_mem_used -= sizeof (*gs);
+		kmem_free(gs, sizeof (*gs));
+	}
+	avl_destroy(&dcl->dcl_gsrc);
+	dcl->dcl_apply_ready = B_FALSE;
+	ASSERT0(dcl->dcl_nentries);
+	ASSERT0(dcl->dcl_nsrc);
+	dcl->dcl_index_active = B_FALSE;
+	atomic_inc_64(&dcl->dcl_gen);
+}
+
+static inline uint64_t
+dsl_clonedup_partition_of(uint64_t key, uint64_t shift)
+{
+	return (shift == 0 ? 0 : key >> (64 - shift));
+}
+
+static boolean_t
+dsl_clonedup_same_group(const dsl_clonedup_entry_t *a,
+    const dsl_clonedup_entry_t *b)
+{
+	return (a->dce_key == b->dce_key &&
+	    a->dce_prop == b->dce_prop);
+}
+
+/* Does an entry inserted at where join a group in the index? */
+static boolean_t
+dsl_clonedup_index_repeat(dsl_clonedup_t *dcl,
+    const dsl_clonedup_entry_t *probe, avl_index_t where)
+{
+	dsl_clonedup_entry_t *n;
+
+	n = avl_nearest(&dcl->dcl_index, where, AVL_BEFORE);
+	if (n != NULL && dsl_clonedup_same_group(n, probe))
+		return (B_TRUE);
+	n = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
+	return (n != NULL && dsl_clonedup_same_group(n, probe));
+}
+
+/* a group record and its dcg_next, see dsl_clonedup_gsrc_t */
+#define	DCL_NEXT_BYTES \
+	(sizeof (dsl_clonedup_gsrc_t) + sizeof (dsl_clonedup_src_t))
+#define	DCL_NEXT_EXTRA \
+	(DCL_NEXT_BYTES > sizeof (dsl_clonedup_entry_t) ? \
+	DCL_NEXT_BYTES - sizeof (dsl_clonedup_entry_t) : 0)
+
+/*
+ * Bytes n index entries need by the end of the order pass, r of them
+ * after the first of their group.  The pass gives each copy it moves
+ * into the apply tree a source of its own, and frees a group's phase
+ * two source and every copy it does not move.  So a group of k
+ * entries grows by k - 1 sources at most.
+ *
+ * The pass also gives a record and dcg_next to a group whose copies
+ * in the apply tree differ in kind, see
+ * dsl_clonedup_group_keep_next().  Such a group moves two copies or
+ * more.  Without a phase two source, its source is one of its own
+ * entries, so it has three entries at least, and the pass frees the
+ * source's entry.  That entry and DCL_NEXT_EXTRA for each repeat
+ * cover the record, so the pass adds the record only once that entry
+ * has left the index.  dsl_clonedup_mem_over() counts a whole record
+ * for each group of two entries or more with a phase two source.
+ */
+static uint64_t
+dsl_clonedup_mem_need(uint64_t n, uint64_t r)
+{
+	return (n * sizeof (dsl_clonedup_entry_t) +
+	    r * (sizeof (dsl_clonedup_src_t) + DCL_NEXT_EXTRA));
+}
+
+/*
+ * Whether add more bytes would take the index past its cap, counting
+ * the sources and group records the order pass adds later.
+ */
+static boolean_t
+dsl_clonedup_mem_over(dsl_clonedup_t *dcl, uint64_t add)
+{
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	return (dcl->dcl_mem_used + add +
+	    dsl_clonedup_mem_need(0, dcl->dcl_nrepeat) +
+	    dcl->dcl_nnext * DCL_NEXT_BYTES > dcl->dcl_mem_max);
+}
+
+/* Raise DCK_MEM_PEAK to what the index holds now. */
+static void
+dsl_clonedup_mem_note(dsl_clonedup_t *dcl)
+{
+	uint64_t now = dcl->dcl_mem_used;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (now > dcl->dcl_mem_peak) {
+		DCL_BUMP(dcl, DCK_MEM_PEAK, now - dcl->dcl_mem_peak);
+		dcl->dcl_mem_peak = now;
+	}
+}
+
+/*
+ * Double the partition count and drop every entry that falls outside
+ * the half of the current partition being kept.  The other half is
+ * revisited by a later pass of this run.
+ */
+static void
+dsl_clonedup_split(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_entry_t *next;
+	dsl_clonedup_entry_t *last = NULL;
+	uint64_t before = dcl->dcl_nentries;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (p->dclp_partition_shift >= DCL_MAX_PARTITION_SHIFT)
+		return;
+	p->dclp_partition_shift++;
+	p->dclp_partition <<= 1;
+	dcl->dcl_nrepeat = 0;
+	dcl->dcl_nnext = 0;
+	for (e = avl_first(&dcl->dcl_index); e != NULL; e = next) {
+		next = AVL_NEXT(&dcl->dcl_index, e);
+		if (dsl_clonedup_partition_of(e->dce_key,
+		    p->dclp_partition_shift) != p->dclp_partition) {
+			avl_remove(&dcl->dcl_index, e);
+			dsl_clonedup_entry_free(dcl, e);
+			p->dclp_blocks_indexed--;
+			continue;
+		}
+		if (last != NULL && dsl_clonedup_same_group(last, e))
+			dcl->dcl_nrepeat++;
+		if (e->dce_src != NULL && next != NULL &&
+		    dsl_clonedup_same_group(e, next))
+			dcl->dcl_nnext++;
+		last = e;
+	}
+	dcl->dcl_splits++;
+	zfs_dbgmsg("clonedup: %s: index over %llu bytes, split into "
+	    "%llu partitions, kept %llu of %llu entries",
+	    spa_name(dcl->dcl_dp->dp_spa),
+	    (u_longlong_t)dcl->dcl_mem_max,
+	    (u_longlong_t)(1ULL << p->dclp_partition_shift),
+	    (u_longlong_t)dcl->dcl_nentries, (u_longlong_t)before);
+}
+
+/*
+ * Whether a split leaves the partition that gets key less to hold:
+ * whether an entry of the index falls in the other half from key.
+ * No split parts a group from its probe, so without one a split
+ * only doubles the partition count.  The index keeps its keys in
+ * order, and they share the partition's bits, so its first and last
+ * entries tell.  dcl_lock is held.
+ */
+static boolean_t
+dsl_clonedup_split_frees(dsl_clonedup_t *dcl, uint64_t key)
+{
+	uint64_t shift = dcl->dcl_phys.dclp_partition_shift + 1;
+	uint64_t half = dsl_clonedup_partition_of(key, shift);
+	dsl_clonedup_entry_t *e;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (shift > DCL_MAX_PARTITION_SHIFT)
+		return (B_FALSE);
+	e = avl_first(&dcl->dcl_index);
+	if (e != NULL &&
+	    dsl_clonedup_partition_of(e->dce_key, shift) != half)
+		return (B_TRUE);
+	e = avl_last(&dcl->dcl_index);
+	if (e != NULL &&
+	    dsl_clonedup_partition_of(e->dce_key, shift) != half)
+		return (B_TRUE);
+	return (B_FALSE);
+}
+
+/*
+ * Block keys.
+ */
+static uint64_t
+dsl_clonedup_bp_key(const blkptr_t *bp)
+{
+	const zio_cksum_t *c = &bp->blk_cksum;
+
+	return (cityhash4(c->zc_word[0], c->zc_word[1], c->zc_word[2],
+	    c->zc_word[3]));
+}
+
+static uint64_t
+dsl_clonedup_bp_prop(const blkptr_t *bp)
+{
+	uint64_t p = bp->blk_prop & DCE_PROP_BP_MASK;
+
+	/*
+	 * A clone installs the source pointer whole, so copies with
+	 * unequal DVA counts never pair.  Grouping them apart lets
+	 * the copies with each count pair among themselves.
+	 */
+	DCE_PROP_SET_NDVAS(p, BP_GET_NDVAS(bp));
+	return (p);
+}
+
+/*
+ * Whether a block pointer can take part in a run at all.  The dataset
+ * level rules (snapshots, the clonedup property) are the caller's.
+ * A block whose DVA[0] is on a special-class vdev also gets
+ * DCE_F_SPECIAL in *flagsp, and one whose DVA[0] is on a removing or
+ * indirect vdev gets DCE_F_REMOVED.  Such a block can be redirected
+ * but never survives.  spa_remap_blkptr() never remaps a cloned
+ * block pointer, so a survivor there would keep its indirect mapping
+ * for good.  The caller holds a config lock, which vdev_lookup_top()
+ * needs.
+ *
+ * A gang block takes part like any other.  Its checksum and sizes
+ * are those of its whole data, the asize of each DVA counts the gang
+ * tree, and reads, clones and frees go through the tree.  Its DVA[0]
+ * names the gang header, so the vdev tests below look at the header.
+ */
+boolean_t
+dsl_clonedup_bp_eligible(spa_t *spa, const blkptr_t *bp,
+    const dnode_phys_t *dnp, const zbookmark_phys_t *zb,
+    uint8_t *flagsp)
+{
+	enum zio_checksum ck;
+	vdev_t *vd;
+
+	if (zb->zb_level != 0 || dnp == NULL)
+		return (B_FALSE);
+	if (zb->zb_blkid == DMU_SPILL_BLKID ||
+	    zb->zb_blkid == DMU_BONUS_BLKID)
+		return (B_FALSE);
+	if (dnp->dn_type != DMU_OT_PLAIN_FILE_CONTENTS)
+		return (B_FALSE);
+	if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp) ||
+	    BP_IS_REDACTED(bp) || BP_GET_DEDUP(bp) ||
+	    BP_IS_PROTECTED(bp) || BP_IS_METADATA(bp) ||
+	    BP_GET_NDVAS(bp) == 0)
+		return (B_FALSE);
+
+	ck = BP_GET_CHECKSUM(bp);
+	if (ck >= ZIO_CHECKSUM_FUNCTIONS || ck == ZIO_CHECKSUM_OFF ||
+	    ck == ZIO_CHECKSUM_NOPARITY)
+		return (B_FALSE);
+
+	ASSERT(spa_config_held(spa, SCL_ALL, RW_READER) != 0);
+	vd = vdev_lookup_top(spa, DVA_GET_VDEV(&bp->blk_dva[0]));
+	if (vd == NULL)
+		return (B_FALSE);
+	if (vd->vdev_ops == &vdev_indirect_ops || vd->vdev_removing)
+		*flagsp |= DCE_F_REMOVED;
+	if (vd->vdev_alloc_bias == VDEV_BIAS_SPECIAL)
+		*flagsp |= DCE_F_SPECIAL;
+	return (B_TRUE);
+}
+
+/*
+ * Whether bp's DVA[0] is on a removing or indirect vdev, the test
+ * that gives an entry DCE_F_REMOVED in dsl_clonedup_bp_eligible().
+ */
+boolean_t
+dsl_clonedup_bp_removing(spa_t *spa, const blkptr_t *bp)
+{
+	vdev_t *vd;
+	boolean_t removing;
+
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	vd = vdev_lookup_top(spa, DVA_GET_VDEV(&bp->blk_dva[0]));
+	removing = vd == NULL || vd->vdev_ops == &vdev_indirect_ops ||
+	    vd->vdev_removing;
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+	return (removing);
+}
+
+static void
+dsl_clonedup_entry_fill(dsl_clonedup_entry_t *e, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    uint8_t flags)
+{
+	memset(e, 0, sizeof (*e));
+	e->dce_key = dsl_clonedup_bp_key(bp);
+	e->dce_prop = dsl_clonedup_bp_prop(bp);
+	e->dce_dva = bp->blk_dva[0];
+	e->dce_birth = BP_GET_PHYSICAL_BIRTH(bp);
+	e->dce_objset = zb->zb_objset;
+	e->dce_object = zb->zb_object;
+	e->dce_blkid = zb->zb_blkid;
+	e->dce_blkszsec = dnp->dn_datablkszsec;
+	e->dce_dntype = dnp->dn_type;
+	e->dce_flags = flags;
+}
+
+static void
+dsl_clonedup_src_fill(dsl_clonedup_src_t *s, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    uint8_t flags)
+{
+	memset(s, 0, sizeof (*s));
+	s->dcs_dva = bp->blk_dva[0];
+	s->dcs_birth = BP_GET_PHYSICAL_BIRTH(bp);
+	s->dcs_objset = zb->zb_objset;
+	s->dcs_object = zb->zb_object;
+	s->dcs_blkid = zb->zb_blkid;
+	s->dcs_blkszsec = dnp->dn_datablkszsec;
+	s->dcs_dntype = dnp->dn_type;
+	s->dcs_flags = flags;
+}
+
+/*
+ * Phase one: remember a block born inside the run's window.  A block
+ * seen twice is found by its full locator and ignored.  The walk can
+ * see a block twice when a snapshot it is inside is destroyed.  It
+ * finishes the snapshot's range in the next dataset, then walks that
+ * dataset again.  A block cloned in between is new at a locator the
+ * first pass indexed, and gets an entry of its own.
+ */
+static void
+dsl_clonedup_insert(dsl_clonedup_t *dcl, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    uint8_t flags)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_entry_t probe;
+	dsl_clonedup_entry_t *e;
+	avl_index_t where;
+	boolean_t repeat;
+
+	dsl_clonedup_entry_fill(&probe, bp, zb, dnp, flags);
+	if (dsl_clonedup_partition_of(probe.dce_key,
+	    p->dclp_partition_shift) != p->dclp_partition)
+		return;
+	if (avl_find(&dcl->dcl_index, &probe, &where) != NULL)
+		return;
+	/*
+	 * Split before the entry goes in, so the index holds no more
+	 * than its cap, unless no split leaves the probe's partition
+	 * less to hold, see dsl_clonedup_split_frees().  A split
+	 * drops whole groups, so it cannot change whether the probe
+	 * joins one.
+	 */
+	repeat = dsl_clonedup_index_repeat(dcl, &probe, where);
+	while (dsl_clonedup_mem_over(dcl,
+	    dsl_clonedup_mem_need(1, repeat)) &&
+	    dsl_clonedup_split_frees(dcl, probe.dce_key) &&
+	    p->dclp_partition_shift < DCL_MAX_PARTITION_SHIFT) {
+		dsl_clonedup_split(dcl);
+		if (dsl_clonedup_partition_of(probe.dce_key,
+		    p->dclp_partition_shift) != p->dclp_partition)
+			return;
+		(void) avl_find(&dcl->dcl_index, &probe, &where);
+	}
+
+	e = kmem_cache_alloc(dsl_clonedup_entry_cache, KM_SLEEP);
+	*e = probe;
+	avl_insert(&dcl->dcl_index, e, where);
+	dcl->dcl_nentries++;
+	if (repeat)
+		dcl->dcl_nrepeat++;
+	dcl->dcl_mem_used += sizeof (*e);
+	dsl_clonedup_mem_note(dcl);
+	p->dclp_blocks_indexed++;
+}
+
+static boolean_t dsl_clonedup_src_better(
+    const dsl_clonedup_src_t *a, const dsl_clonedup_src_t *b);
+
+/*
+ * Phase two: an older block with the same key and properties as a
+ * group is recorded as that group's source.  Candidates are ranked
+ * the way the apply ranks them, so which one wins does not depend on
+ * the order the walk reaches them in.  A block on a removing or
+ * indirect vdev is never recorded, since it serves no group.
+ */
+static void
+dsl_clonedup_match(dsl_clonedup_t *dcl, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    uint8_t flags)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_entry_t probe;
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_entry_t *n;
+	dsl_clonedup_src_t cand;
+	avl_index_t where;
+	boolean_t two;
+
+	if (flags & DCE_F_REMOVED)
+		return;
+	memset(&probe, 0, sizeof (probe));
+	probe.dce_key = dsl_clonedup_bp_key(bp);
+	probe.dce_prop = dsl_clonedup_bp_prop(bp);
+	if (dsl_clonedup_partition_of(probe.dce_key,
+	    p->dclp_partition_shift) != p->dclp_partition)
+		return;
+
+	e = avl_find(&dcl->dcl_index, &probe, &where);
+	if (e == NULL)
+		e = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
+	if (e == NULL || e->dce_key != probe.dce_key ||
+	    e->dce_prop != probe.dce_prop)
+		return;
+
+	dsl_clonedup_src_fill(&cand, bp, zb, dnp, flags);
+	if (e->dce_src != NULL) {
+		if (dsl_clonedup_src_better(&cand, e->dce_src))
+			*e->dce_src = cand;
+		return;
+	}
+	/*
+	 * Split first, as dsl_clonedup_insert() does.  e shares the
+	 * probe's key, so e and the rest of its group survive any
+	 * split the probe survives.  A group of two entries or more
+	 * with a source may get a record, see
+	 * dsl_clonedup_mem_need().
+	 */
+	n = AVL_NEXT(&dcl->dcl_index, e);
+	two = n != NULL && dsl_clonedup_same_group(e, n);
+	while (dsl_clonedup_mem_over(dcl, sizeof (cand) +
+	    (two ? DCL_NEXT_BYTES : 0)) &&
+	    dsl_clonedup_split_frees(dcl, probe.dce_key) &&
+	    p->dclp_partition_shift < DCL_MAX_PARTITION_SHIFT) {
+		dsl_clonedup_split(dcl);
+		if (dsl_clonedup_partition_of(probe.dce_key,
+		    p->dclp_partition_shift) != p->dclp_partition)
+			return;
+	}
+	e->dce_src = kmem_zalloc(sizeof (*e->dce_src), KM_SLEEP);
+	*e->dce_src = cand;
+	dcl->dcl_nsrc++;
+	if (two)
+		dcl->dcl_nnext++;
+	dcl->dcl_mem_used += sizeof (dsl_clonedup_src_t);
+	dsl_clonedup_mem_note(dcl);
+}
+
+/*
+ * Whether the scan's walk can use a block, judged from its birth and
+ * key alone.  The scan callback asks before it looks the block up in
+ * the BRT and takes dcl_lock.  Only the walk's own thread changes the
+ * fields read here, so no lock is needed.
+ */
+boolean_t
+dsl_clonedup_wanted(dsl_clonedup_t *dcl, const blkptr_t *bp)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	uint64_t birth = BP_GET_PHYSICAL_BIRTH(bp);
+
+	switch (p->dclp_phase) {
+	case POOL_CLONEDUP_INDEX:
+		if (birth <= p->dclp_min_txg)
+			return (B_FALSE);
+		break;
+	case POOL_CLONEDUP_MATCH:
+		if (birth > p->dclp_min_txg)
+			return (B_FALSE);
+		break;
+	default:
+		return (B_FALSE);
+	}
+	return (dcl->dcl_index_active &&
+	    dsl_clonedup_partition_of(dsl_clonedup_bp_key(bp),
+	    p->dclp_partition_shift) == p->dclp_partition);
+}
+
+void
+dsl_clonedup_visit(dsl_clonedup_t *dcl, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    uint8_t flags)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	uint64_t birth = BP_GET_PHYSICAL_BIRTH(bp);
+
+	mutex_enter(&dcl->dcl_lock);
+	p->dclp_blocks_examined++;
+	if (dcl->dcl_index_active) {
+		switch (p->dclp_phase) {
+		case POOL_CLONEDUP_INDEX:
+			if (birth > p->dclp_min_txg)
+				dsl_clonedup_insert(dcl, bp, zb, dnp,
+				    flags);
+			break;
+		case POOL_CLONEDUP_MATCH:
+			if (birth <= p->dclp_min_txg)
+				dsl_clonedup_match(dcl, bp, zb, dnp,
+				    flags);
+			break;
+		default:
+			break;
+		}
+	}
+	mutex_exit(&dcl->dcl_lock);
+}
+
+/*
+ * Run and phase control, driven from dsl_scan_sync().
+ */
+/*
+ * Start a run.  A restart after import keeps the partition being
+ * worked and the start time.  Every run keeps dclp_last_txg and
+ * dclp_scrub_end; everything else starts over.
+ */
+void
+dsl_clonedup_run_setup(dsl_clonedup_t *dcl, uint64_t flags,
+    uint64_t min_txg, uint64_t max_txg, boolean_t restart,
+    dmu_tx_t *tx)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_phys_t *saved;
+
+	saved = kmem_alloc(sizeof (*saved), KM_SLEEP);
+	mutex_enter(&dcl->dcl_lock);
+	*saved = *p;
+	dsl_clonedup_index_destroy(dcl);
+	dcl->dcl_dbg_left = 16;
+	dcl->dcl_apply_total = 0;
+	atomic_store_64(&dcl->dcl_pass_rate, 0);
+	memset(p, 0, sizeof (*p));
+	p->dclp_version = DSL_CLONEDUP_PHYS_VERSION;
+	p->dclp_last_txg = saved->dclp_last_txg;
+	p->dclp_scrub_end = saved->dclp_scrub_end;
+	if (restart) {
+		p->dclp_partition_shift = saved->dclp_partition_shift;
+		p->dclp_partition = saved->dclp_partition;
+		p->dclp_start_time = saved->dclp_start_time;
+	}
+	p->dclp_state = DSS_SCANNING;
+	p->dclp_flags = flags;
+	p->dclp_phase = POOL_CLONEDUP_INDEX;
+	DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+	p->dclp_min_txg = min_txg;
+	/*
+	 * The finished partitions were walked up to the old bound,
+	 * so it stays the bound the next run opens at.  The walks
+	 * after a restart use the scan's own, later one.
+	 */
+	p->dclp_max_txg = restart ? saved->dclp_max_txg : max_txg;
+	if (!restart)
+		p->dclp_start_time = gethrestime_sec();
+	dsl_clonedup_index_create(dcl);
+	mutex_exit(&dcl->dcl_lock);
+	kmem_free(saved, sizeof (*saved));
+	dsl_clonedup_sync_state(dcl, tx);
+}
+
+/*
+ * End a run.  restart is set for the restart after an import, which
+ * ends the run only to start it again at once.
+ */
+void
+dsl_clonedup_run_done(dsl_clonedup_t *dcl, boolean_t complete,
+    boolean_t restart, dmu_tx_t *tx)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+
+	mutex_enter(&dcl->dcl_lock);
+	p->dclp_state = complete ? DSS_FINISHED : DSS_CANCELED;
+	if (!complete && !restart)
+		DCL_BUMP(dcl, DCK_CANCELED_RUNS, 1);
+	p->dclp_end_time = gethrestime_sec();
+	p->dclp_phase = POOL_CLONEDUP_NONE;
+	/*
+	 * A quick run never looked at older data, so the window stays
+	 * open for the next default run to match these blocks.
+	 */
+	if (complete && !(p->dclp_flags &
+	    (DSF_CLONEDUP_DRYRUN | DSF_CLONEDUP_QUICK))) {
+		p->dclp_last_txg = p->dclp_max_txg;
+		spa->spa_clonedup_last_txg = p->dclp_last_txg;
+	}
+	dsl_clonedup_index_destroy(dcl);
+	mutex_exit(&dcl->dcl_lock);
+	dsl_clonedup_sync_state(dcl, tx);
+}
+
+/*
+ * zpool status recommends a scrub after a sequential rebuild only
+ * when the scan record holds a scrub that finished before the
+ * rebuild ended, or holds nothing.  A clonedup run takes over the
+ * record.  So a run that takes over another scan's record notes what
+ * zpool status would have read from it.  That is the end time of a
+ * finished scrub, 0 for an empty record, and UINT64_MAX for any other
+ * record, which never calls for a scrub.  Every later run keeps the
+ * value.
+ */
+void
+dsl_clonedup_note_scrub(dsl_clonedup_t *dcl,
+    const dsl_scan_phys_t *sp)
+{
+	uint64_t end = UINT64_MAX;
+
+	if (sp->scn_state == DSS_NONE)
+		end = 0;
+	else if (sp->scn_state == DSS_FINISHED &&
+	    sp->scn_func == POOL_SCAN_SCRUB)
+		end = sp->scn_end_time;
+	mutex_enter(&dcl->dcl_lock);
+	dcl->dcl_phys.dclp_scrub_end = end;
+	mutex_exit(&dcl->dcl_lock);
+}
+
+static dsl_clonedup_next_t
+dsl_clonedup_partition_done_locked(dsl_clonedup_t *dcl,
+    uint64_t *min_txgp)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	dsl_clonedup_index_destroy(dcl);
+	if (p->dclp_partition + 1 <
+	    (1ULL << p->dclp_partition_shift)) {
+		p->dclp_partition++;
+		p->dclp_phase = POOL_CLONEDUP_INDEX;
+		DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+		dsl_clonedup_index_create(dcl);
+		*min_txgp = p->dclp_min_txg;
+		return (DCLN_WALK);
+	}
+	return (DCLN_FINISH);
+}
+
+dsl_clonedup_next_t
+dsl_clonedup_partition_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
+    dmu_tx_t *tx)
+{
+	dsl_clonedup_next_t next;
+
+	mutex_enter(&dcl->dcl_lock);
+	next = dsl_clonedup_partition_done_locked(dcl, min_txgp);
+	mutex_exit(&dcl->dcl_lock);
+	dsl_clonedup_sync_state(dcl, tx);
+	return (next);
+}
+
+dsl_clonedup_next_t
+dsl_clonedup_walk_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
+    dmu_tx_t *tx)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_next_t next;
+
+	mutex_enter(&dcl->dcl_lock);
+	switch (p->dclp_phase) {
+	case POOL_CLONEDUP_INDEX:
+		if (dcl->dcl_nentries == 0) {
+			next = dsl_clonedup_partition_done_locked(dcl,
+			    min_txgp);
+		} else if ((p->dclp_flags &
+		    (DSF_CLONEDUP_FULL | DSF_CLONEDUP_QUICK)) ||
+		    p->dclp_min_txg == 0) {
+			p->dclp_phase = POOL_CLONEDUP_APPLY;
+			next = DCLN_APPLY;
+		} else {
+			p->dclp_phase = POOL_CLONEDUP_MATCH;
+			DCL_BUMP(dcl, DCK_MATCH_WALKS, 1);
+			*min_txgp = 0;
+			next = DCLN_WALK;
+		}
+		break;
+	case POOL_CLONEDUP_MATCH:
+		p->dclp_phase = POOL_CLONEDUP_APPLY;
+		next = DCLN_APPLY;
+		break;
+	default:
+		/*
+		 * An unexpected phase is not worth a panic: end the
+		 * run and leave the data alone.
+		 */
+		zfs_dbgmsg("clonedup: %s: walk finished in phase "
+		    "%llu, ending the run",
+		    spa_name(dcl->dcl_dp->dp_spa),
+		    (u_longlong_t)p->dclp_phase);
+		next = DCLN_FINISH;
+		break;
+	}
+	mutex_exit(&dcl->dcl_lock);
+	dsl_clonedup_sync_state(dcl, tx);
+	return (next);
+}
+
+/*
+ * The record of the next partition, or of the end of the run, goes
+ * out in txg.  A clone in a later txg would reach the disk after the
+ * record that covers it.  Wait until txg reaches the newest one.
+ */
+boolean_t
+dsl_clonedup_apply_done(dsl_clonedup_t *dcl, uint64_t txg)
+{
+	boolean_t done;
+
+	mutex_enter(&dcl->dcl_lock);
+	if (dcl->dcl_apply_txg > txg) {
+		mutex_exit(&dcl->dcl_lock);
+		return (B_FALSE);
+	}
+	done = dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_APPLY &&
+	    (!dcl->dcl_index_active || dcl->dcl_nentries == 0) &&
+	    dcl->dcl_apply_busy == 0;
+	mutex_exit(&dcl->dcl_lock);
+	return (done);
+}
+
+/*
+ * Apply phase: verify and clone, in the open-context zthr.
+ */
+
+static int zfs_clonedup_apply_enabled = 1;
+
+/* Blocks the apply workers together put in one txg, at most. */
+static uint_t zfs_clonedup_apply_blocks_per_txg = 8192;
+
+/*
+ * Apply workers.  0 derives one per four cores.  Either way the
+ * count is held to DCL_MAX_WORKERS.
+ */
+static uint_t zfs_clonedup_apply_threads = 0;
+
+/*
+ * zfs_clonedup_apply_blocks_per_txg also caps one transaction and one
+ * take from the index.  Each clone reserves brt_sync_dirty_est() of
+ * sync space, and a small pool cannot reserve that for a whole txg of
+ * clones, so dsl_clonedup_batch_max() sizes a transaction from the
+ * pool.  DCL_BATCH_MIN keeps the smallest pool making progress, and
+ * DCL_GROUP_MAX caps a take.
+ */
+#define	DCL_BATCH_MIN		64
+#define	DCL_GROUP_MAX		1024
+
+/*
+ * A destination that is being mounted or unmounted answers EBUSY
+ * for a few ticks.  The open is retried this often, this far apart.
+ */
+#define	DCL_OPEN_RETRIES	100
+#define	DCL_OPEN_RETRY_MS	10
+
+/*
+ * Only a try that something outside the apply refuses counts.  The
+ * worker waits for a destination that another worker owns or reads
+ * as a source, see dsl_clonedup_dst_hold().  A destination that
+ * refuses every try stays busy for DCL_BUSY_MS more, and the worker
+ * counts its candidates as busy until then without trying again.
+ */
+#define	DCL_BUSY_MS		1000
+
+/*
+ * A verify pass holds the range locks of its pairs from its first
+ * lock until it has compared what it read, which includes the time
+ * the next pass takes to lock and check its own pairs, and a writer
+ * of one of its blocks waits for all of that.  A pass aims to hold
+ * its locks for DCL_PASS_MS.  That is the longest the dirty data
+ * throttle delays one transaction of zfs_write() by default, see
+ * zfs_delay_max_ns, and zfs_write() holds its range lock as a writer
+ * meanwhile, so a writer that waits for a pass waits about as long as
+ * it could behind another write.  A pass reads at most what the last
+ * pass of the run read in DCL_PASS_MS of holding its locks, at the
+ * rate it held them at, and at least one pair.  A pass that meets a
+ * slower disk than the last one holds its locks longer, and the pass
+ * after it is sized down.  A rate counts bytes, and a pass of small
+ * blocks spends its time on reads, so DCL_PASS_READS caps the reads
+ * of a pass as well.  The check of a pair can read an indirect block
+ * for each of its blocks, so once the pass or the one in flight holds
+ * a lock, a pair the pass drops at its check counts as the reads it
+ * would have made.  Before any pass of the run has unlocked there is
+ * no rate, and that cap, half the budget and DCL_PASS_FIRST bound a
+ * pass.  The debug wait under a pass's locks does not count toward
+ * its time.  A worker that waits for the budget naps
+ * DCL_BUDGET_NAP_MS at a time, and one that waits for another
+ * thread's range lock DCL_LOCK_NAP_MS at a time.
+ */
+#define	DCL_PASS_MS		100
+#define	DCL_PASS_READS		32
+#define	DCL_PASS_FIRST		(32ULL << 20)
+#define	DCL_BUDGET_NAP_MS	10
+#define	DCL_LOCK_NAP_MS		1
+
+/*
+ * Debug: sleep this many ms before queueing a block.  A sleep keeps
+ * the value it began with, and ends early once it has lasted as long
+ * as a lowered value.
+ */
+static uint_t zfs_clonedup_apply_txg_delay = 0;
+
+/*
+ * Debug: sleep this many ms under a verify pass's locks.  A sleep
+ * ends early once it has lasted as long as a lowered value.
+ */
+static uint_t zfs_clonedup_apply_verify_delay = 0;
+
+/*
+ * How long an administrative operation waits for the apply thread to
+ * let go of the datasets it holds.  After that the operation goes
+ * ahead, and fails with EBUSY if the apply still holds what it
+ * needs, as it would if a send or a mount held the dataset.
+ */
+static uint_t zfs_clonedup_yield_timeout_ms = 10000;
+
+typedef struct dsl_clonedup_group {
+	dsl_clonedup_entry_t **g_entries;	/* the caller's */
+	uint_t		g_count;
+	uint_t		g_max;
+	dsl_clonedup_src_t *g_src;	/* from phase two, or NULL */
+	const dsl_clonedup_src_t *g_next; /* dcg_next, or NULL */
+	uint64_t	g_key;
+	uint64_t	g_prop;
+	boolean_t	g_counted;	/* the caller counts it */
+	boolean_t	g_live;		/* a destination needs work */
+	int		g_lost;		/* why it is its own source */
+} dsl_clonedup_group_t;
+
+typedef struct dsl_clonedup_stats {
+	uint64_t	s_groups;
+	uint64_t	s_candidates;
+	uint64_t	s_applied;
+	uint64_t	s_saved;
+	uint64_t	s_stale;
+	uint64_t	s_dirty;
+	uint64_t	s_differs;
+	uint64_t	s_busy;
+	uint64_t	s_policy;
+	uint64_t	s_other;
+} dsl_clonedup_stats_t;
+
+typedef struct dsl_clonedup_dsinfo {
+	uint64_t	di_mode;	/* clonedup property */
+	boolean_t	di_snapshot;
+	boolean_t	di_inconsistent;
+} dsl_clonedup_dsinfo_t;
+
+/*
+ * A dataset's clonedup facts are the same for every candidate in it,
+ * and reading them means holding the dataset and walking the dsl_dir
+ * chain for the clonedup property, so each worker caches them.  The
+ * cache is keyed on the dataset object and emptied when the syncing
+ * txg moves, so a property change takes effect within a txg.  In
+ * index order every dataset holding a candidate is live at once, so
+ * DCL_DSINFO_MAX is a memory bound only; past it the rest is read
+ * uncached.
+ */
+#define	DCL_DSINFO_MAX	4096
+
+typedef struct dsl_clonedup_dscache {
+	avl_node_t		dc_node;
+	uint64_t		dc_dsobj;
+	int			dc_err;
+	dsl_clonedup_dsinfo_t	dc_info;
+} dsl_clonedup_dscache_t;
+
+static int
+dsl_clonedup_dscache_compare(const void *a, const void *b)
+{
+	const dsl_clonedup_dscache_t *x = a;
+	const dsl_clonedup_dscache_t *y = b;
+
+	return (TREE_CMP(x->dc_dsobj, y->dc_dsobj));
+}
+
+static void
+dsl_clonedup_dscache_vacate(dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_dscache_t *c;
+	void *cookie = NULL;
+
+	while ((c = avl_destroy_nodes(&w->dcw_dscache,
+	    &cookie)) != NULL)
+		kmem_free(c, sizeof (*c));
+}
+
+static void
+dsl_clonedup_dscache_init(dsl_clonedup_worker_t *w)
+{
+	avl_create(&w->dcw_dscache, dsl_clonedup_dscache_compare,
+	    sizeof (dsl_clonedup_dscache_t),
+	    offsetof(dsl_clonedup_dscache_t, dc_node));
+	w->dcw_dscache_txg = 0;
+	w->dcw_dscache_ready = B_TRUE;
+}
+
+static void
+dsl_clonedup_dscache_fini(dsl_clonedup_worker_t *w)
+{
+	if (!w->dcw_dscache_ready)
+		return;
+	dsl_clonedup_dscache_vacate(w);
+	avl_destroy(&w->dcw_dscache);
+	w->dcw_dscache_ready = B_FALSE;
+}
+
+/* Does the live bp still name the block the index recorded? */
+static boolean_t
+dsl_clonedup_bp_matches(const blkptr_t *bp, const dva_t *dva,
+    uint64_t birth)
+{
+	if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp))
+		return (B_FALSE);
+	return (BP_GET_PHYSICAL_BIRTH(bp) == birth &&
+	    DVA_EQUAL(&bp->blk_dva[0], dva));
+}
+
+static void
+dsl_clonedup_remap_step(uint64_t vdev, uint64_t offset,
+    uint64_t size, void *arg)
+{
+	(void) vdev, (void) offset, (void) size;
+	(*(uint_t *)arg)++;
+}
+
+/*
+ * dbuf_write() remaps every pointer of an indirect block or a dnode
+ * block it writes, see dbuf_remap().  So a block on an indirect vdev
+ * moves off it when a write next to it syncs, a redirect included,
+ * and a paced run finds its later pairs moved.  Whether bp is the
+ * block that dva and birth named, moved so.  It is when a copy of
+ * bp with dva and birth remaps to bp's DVA[0] and physical birth
+ * through one mapping.  A block that the remap takes through two
+ * mappings or more had a DVA in between, which a clone may hold and
+ * dcp_odva cannot name, see dsl_clonedup_old_cloned().
+ * dva can be stale and name a range that the removal never copied.
+ * spa_remap_blkptr_stale() reports such a range instead of
+ * remapping it.
+ */
+static boolean_t
+dsl_clonedup_bp_remapped(spa_t *spa, const blkptr_t *bp,
+    const dva_t *dva, uint64_t birth)
+{
+	blkptr_t exp = *bp;
+	boolean_t moved;
+	uint_t steps = 0;
+	int err;
+
+	if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp))
+		return (B_FALSE);
+	exp.blk_dva[0] = *dva;
+	BP_SET_PHYSICAL_BIRTH(&exp, birth);
+	BP_SET_REWRITE(&exp, 0);
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	err = spa_remap_blkptr_stale(spa, &exp,
+	    dsl_clonedup_remap_step, &steps, &moved);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+	return (err == 0 && moved && steps == 1 &&
+	    dsl_clonedup_bp_matches(bp, &exp.blk_dva[0],
+	    BP_GET_PHYSICAL_BIRTH(&exp)));
+}
+
+/*
+ * Does bp still name e's block, remapped or not?  *movedp says
+ * whether a remap moved it.
+ */
+static boolean_t
+dsl_clonedup_dst_is(dsl_clonedup_t *dcl,
+    const dsl_clonedup_entry_t *e, const blkptr_t *bp,
+    boolean_t *movedp)
+{
+	*movedp = B_FALSE;
+	if (dsl_clonedup_bp_matches(bp, &e->dce_dva, e->dce_birth))
+		return (B_TRUE);
+	*movedp = (e->dce_flags & DCE_F_REMOVED) &&
+	    dsl_clonedup_bp_remapped(dcl->dcl_dp->dp_spa, bp,
+	    &e->dce_dva, e->dce_birth);
+	return (*movedp);
+}
+
+/*
+ * If pd's destination block is on an indirect vdev and has been
+ * remapped since pd was queued, make the remapped pointer the one pd
+ * expects, and keep the DVA it had in dcp_odva, see
+ * dsl_clonedup_old_cloned().  A remap keeps the checksum and
+ * BP_GET_BIRTH(), so a pointer without both is another block.  A
+ * pair that a remap already moved is left alone.  The caller holds
+ * the block's lock.
+ */
+static void
+dsl_clonedup_dst_remap(dsl_clonedup_pend_t *pd)
+{
+	objset_t *os = zfs_clonedup_dst_objset(pd->dcp_dst);
+	spa_t *spa = dmu_objset_spa(os);
+	blkptr_t *dexp = &pd->dcp_dbp;
+	uint64_t off = pd->dcp_blkid * pd->dcp_blksz;
+	blkptr_t bp;
+	size_t nb = 1;
+	vdev_t *vd;
+	boolean_t indirect;
+
+	if (DVA_IS_VALID(&pd->dcp_odva) ||
+	    !spa_feature_is_active(spa, SPA_FEATURE_DEVICE_REMOVAL))
+		return;
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	vd = vdev_lookup_top(spa, DVA_GET_VDEV(&dexp->blk_dva[0]));
+	indirect = vd != NULL && vd->vdev_ops == &vdev_indirect_ops;
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+	if (!indirect ||
+	    dsl_clonedup_src_in_range(os, pd->dcp_dobject,
+	    pd->dcp_blkid, pd->dcp_blksz) != 0 ||
+	    dmu_read_l0_bps(os, pd->dcp_dobject, off, pd->dcp_blksz,
+	    &bp, &nb) != 0 || nb != 1)
+		return;
+	if (!zfs_dedupe_bp_same_block(&bp, dexp) &&
+	    BP_GET_BIRTH(&bp) == BP_GET_BIRTH(dexp) &&
+	    ZIO_CHECKSUM_EQUAL(bp.blk_cksum, dexp->blk_cksum) &&
+	    dsl_clonedup_bp_remapped(spa, &bp, &dexp->blk_dva[0],
+	    BP_GET_PHYSICAL_BIRTH(dexp))) {
+		pd->dcp_odva = dexp->blk_dva[0];
+		*dexp = bp;
+	}
+}
+
+/*
+ * How many bytes of verify reads may be outstanding.  This is a
+ * scrub's limit, so a clonedup run loads a device no harder than a
+ * scrub of the same pool and answers to the same tunables.  The reads
+ * count in dcl_verify_inflight, not in spa_scrub_inflight.  A scrub
+ * or a resilver that replaces a run can finish before the run's
+ * passes in flight land, and a scan that finishes asserts that none
+ * of its own reads are out.
+ */
+static uint64_t
+dsl_clonedup_verify_limit(dsl_clonedup_t *dcl)
+{
+	dsl_scan_t *scn = dcl->dcl_dp->dp_scan;
+	uint64_t lim = scn != NULL ? scn->scn_maxinflight_bytes : 0;
+
+	/* dsl_scan_init() sets it at import; this only guards zero */
+	return (lim != 0 ? lim : 32ULL << 20);
+}
+
+/*
+ * A pair whose contents differ either shares only the 64-bit key,
+ * cityhash4 of the checksum, which costs a wasted read, or shares the
+ * full checksum, which is a collision in the checksum itself.  The
+ * second is counted and logged apart, since a match under a checksum
+ * strong enough for dedup is cloned without a read.
+ */
+static void
+dsl_clonedup_count_collision(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, const dsl_clonedup_pend_t *pd)
+{
+	if (!ZIO_CHECKSUM_EQUAL(pd->dcp_sbp.blk_cksum,
+	    pd->dcp_dbp.blk_cksum)) {
+		DCL_BUMP(dcl, DCK_KEY_COLLISIONS, 1);
+		return;
+	}
+	DCL_BUMP(dcl, DCK_CKSUM_COLLISIONS, 1);
+	zfs_dbgmsg("clonedup: checksum collision: objset %llu object "
+	    "%llu blkid %llu against objset %llu object %llu blkid "
+	    "%llu, checksum %d",
+	    (u_longlong_t)w->dcw_batch.dcb_dsobj,
+	    (u_longlong_t)pd->dcp_dobject,
+	    (u_longlong_t)pd->dcp_blkid,
+	    (u_longlong_t)w->dcw_batch.dcb_srcobj,
+	    (u_longlong_t)pd->dcp_sobject,
+	    (u_longlong_t)pd->dcp_sblkid,
+	    (int)BP_GET_CHECKSUM(&pd->dcp_dbp));
+}
+
+/* Give the budget back the moment the read lands, as a scrub does. */
+static void
+dsl_clonedup_verify_done(zio_t *zio)
+{
+	dsl_clonedup_t *dcl = spa_get_dsl(zio->io_spa)->dp_clonedup;
+	int *errp = zio->io_private;
+
+	*errp = zio->io_error;
+	mutex_enter(&dcl->dcl_verify_lock);
+	ASSERT3U(dcl->dcl_verify_inflight, >=, zio->io_lsize);
+	dcl->dcl_verify_inflight -= zio->io_lsize;
+	cv_broadcast(&dcl->dcl_verify_cv);
+	mutex_exit(&dcl->dcl_verify_lock);
+}
+
+/* The reads of one verify pass, issued under one parent zio. */
+typedef struct dsl_clonedup_pass {
+	zio_t		*dp_pio;
+	uint_t		dp_first;
+	uint_t		dp_end;
+	uint_t		dp_owner;	/* last source read, + 1 */
+	uint64_t	dp_bytes;	/* what its reads read */
+	hrtime_t	dp_locked;	/* when it first locked */
+} dsl_clonedup_pass_t;
+
+/* The most the next pass may read, see DCL_PASS_MS. */
+static uint64_t
+dsl_clonedup_pass_cap(dsl_clonedup_t *dcl, uint64_t limit)
+{
+	uint64_t cap = MAX(1, limit / 2);
+	uint64_t rate = atomic_load_64(&dcl->dcl_pass_rate);
+
+	if (rate != 0)
+		cap = MIN(cap, rate * DCL_PASS_MS);
+	else
+		cap = MIN(cap, DCL_PASS_FIRST);
+	return (MAX(1, cap));
+}
+
+/* Keep the rate a pass held its locks at, in bytes per ms. */
+static void
+dsl_clonedup_pass_timed(dsl_clonedup_t *dcl,
+    const dsl_clonedup_pass_t *ps)
+{
+	hrtime_t took = MAX(1, gethrtime() - ps->dp_locked);
+
+	if (ps->dp_bytes == 0)
+		return;
+	atomic_store_64(&dcl->dcl_pass_rate,
+	    MAX(1, ps->dp_bytes * MSEC2NSEC(1) / took));
+}
+
+/*
+ * Take bytes of the budget for a pass before the pass locks anything,
+ * so no range lock is held while the budget is short.  B_FALSE says
+ * that it is short, now or, with wait, after a nap of up to
+ * DCL_BUDGET_NAP_MS.
+ */
+static boolean_t
+dsl_clonedup_verify_reserve(dsl_clonedup_t *dcl, uint64_t bytes,
+    uint64_t limit, boolean_t wait)
+{
+	kmutex_t *lock = &dcl->dcl_verify_lock;
+	kcondvar_t *cv = &dcl->dcl_verify_cv;
+	uint64_t *inflight = &dcl->dcl_verify_inflight;
+	boolean_t ok;
+
+	mutex_enter(lock);
+	if (*inflight + bytes > limit && wait) {
+		(void) cv_timedwait(cv, lock, ddi_get_lbolt() +
+		    MAX(1, MSEC_TO_TICK(DCL_BUDGET_NAP_MS)));
+	}
+	ok = *inflight + bytes <= limit;
+	if (ok)
+		*inflight += bytes;
+	mutex_exit(lock);
+	return (ok);
+}
+
+/*
+ * A pass that reserved bytes reads used of them.  What it does not
+ * read goes back.  A first pair larger than the reservation is read
+ * whole, as a scrub sends a large block whole, and counts in full.
+ */
+static void
+dsl_clonedup_verify_settle(dsl_clonedup_t *dcl, uint64_t bytes,
+    uint64_t used)
+{
+	kmutex_t *lock = &dcl->dcl_verify_lock;
+	kcondvar_t *cv = &dcl->dcl_verify_cv;
+	uint64_t *inflight = &dcl->dcl_verify_inflight;
+
+	mutex_enter(lock);
+	ASSERT3U(*inflight, >=, bytes);
+	*inflight = *inflight - bytes + used;
+	if (used < bytes)
+		cv_broadcast(cv);
+	mutex_exit(lock);
+}
+
+/*
+ * One read, the shape scan_exec_io() uses: raw abd, no ARC.  It is
+ * issued in open context, so it leaves out ZIO_FLAG_SCAN_THREAD.  A
+ * mirror or raidz repair write would inherit that flag, and
+ * vdev_stat_update() takes a write that carries it for a scan's
+ * repair, issued in syncing context.
+ *
+ * The read is an ordinary one, so the vdev counters, the ereports
+ * and the error log see a bad copy it meets, even one that a mirror
+ * then repairs.  Nothing can free either block of a pair while its
+ * read is out.  The pass holds a file's range lock as a reader, which
+ * keeps writers off its block, and the apply owns a dataset that
+ * nothing has mounted.  A source in another dataset is long held,
+ * which keeps a destroy or a rollback off it, and while the reads of
+ * a batch are out dmu_objset_own() refuses to mount a head that the
+ * batch reads with no range lock, see dsl_clonedup_window_open().
+ */
+static void
+dsl_clonedup_verify_read(dsl_clonedup_t *dcl, zio_t *pio,
+    const blkptr_t *bp, uint64_t object, uint64_t blkid,
+    uint64_t dsobj, abd_t **abdp, int *errp)
+{
+	int zf = ZIO_FLAG_CANFAIL | ZIO_FLAG_RAW_COMPRESS;
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+	uint64_t size = BP_GET_PSIZE(bp);
+	zbookmark_phys_t zb;
+
+	*abdp = abd_alloc_for_io(size, B_FALSE);
+	*errp = 0;
+	DCL_BUMP(dcl, DCK_VERIFY_READS, 1);
+	DCL_BUMP(dcl, DCK_VERIFY_BYTES, size);
+	SET_BOOKMARK(&zb, dsobj, object, 0, blkid);
+	zio_nowait(zio_read(pio, spa, bp, *abdp, size,
+	    dsl_clonedup_verify_done, errp, ZIO_PRIORITY_SCRUB, zf,
+	    &zb));
+}
+
+/*
+ * A verify read failed, and ZFS has counted the error and logged it
+ * as it does for any read.  Check both block pointers of the pair
+ * again, with zfs_clonedup_src_validate(), under the locks the pass
+ * still holds.  A pair with a block that moved is stale, one with
+ * changes not yet synced is dirty, and any other is other.
+ */
+static void
+dsl_clonedup_verify_failed(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dsl_clonedup_pend_t *pd,
+    dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	zfs_clonedup_dst_t *dst = pd->dcp_dst;
+	zfs_clonedup_result_t sres;
+	zfs_clonedup_result_t dres;
+	blkptr_t bp;
+
+	(void) zfs_clonedup_src_validate(b->dcb_sos, pd->dcp_sobject,
+	    pd->dcp_sblkid, &pd->dcp_sbp, &bp, &sres);
+	(void) zfs_clonedup_src_validate(zfs_clonedup_dst_objset(dst),
+	    zfs_clonedup_dst_object(dst), pd->dcp_blkid, &pd->dcp_dbp,
+	    &bp, &dres);
+	if (sres == ZCR_SRC_STALE || dres == ZCR_SRC_STALE) {
+		st->s_stale++;
+		DCL_BUMP(dcl, DCK_VERIFY_RECHECK_STALE, 1);
+	} else if (sres == ZCR_SRC_DIRTY || dres == ZCR_SRC_DIRTY) {
+		st->s_dirty++;
+		DCL_BUMP(dcl, DCK_VERIFY_RECHECK_DIRTY, 1);
+	} else {
+		st->s_other++;
+		DCL_BUMP(dcl, DCK_VERIFY_RECHECK_OTHER, 1);
+	}
+}
+
+static void
+dsl_clonedup_verify_one(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    dsl_clonedup_pend_t *pd, abd_t *sabd, int serr,
+    dsl_clonedup_stats_t *st)
+{
+	uint64_t size = BP_GET_PSIZE(&pd->dcp_dbp);
+
+	/*
+	 * dsl_clonedup_verify_issue() gave every pend of the pass a
+	 * buffer, and the pass's first pend the source read.
+	 */
+	ASSERT3P(sabd, !=, NULL);
+	ASSERT3P(pd->dcp_dabd, !=, NULL);
+	if (serr != 0 || pd->dcp_derr != 0) {
+		dsl_clonedup_verify_failed(dcl, w, pd, st);
+		pd->dcp_drop = B_TRUE;
+	} else if (BP_GET_PSIZE(&pd->dcp_sbp) != size ||
+	    BP_GET_LSIZE(&pd->dcp_sbp) !=
+	    BP_GET_LSIZE(&pd->dcp_dbp) ||
+	    abd_cmp(sabd, pd->dcp_dabd) != 0) {
+		st->s_differs++;
+		dsl_clonedup_count_collision(dcl, w, pd);
+		pd->dcp_drop = B_TRUE;
+	}
+}
+
+/* Count a pair left out for err, or for res with err 0. */
+static void
+dsl_clonedup_count_skip(dsl_clonedup_stats_t *st, int err,
+    zfs_clonedup_result_t res)
+{
+	if (err == EPERM || err == EROFS)
+		st->s_policy++;
+	else if (err != 0)
+		st->s_other++;
+	else if (res == ZCR_SRC_STALE || res == ZCR_DST_STALE)
+		st->s_stale++;
+	else if (res == ZCR_SRC_DIRTY || res == ZCR_DST_DIRTY)
+		st->s_dirty++;
+	else
+		st->s_other++;
+}
+
+/*
+ * Lock one pair for its verify reads, as a reader: the destination's
+ * block, and the source's when this pair reads the source for the
+ * pass.  Then check that both blocks are still the ones the pair
+ * names.  A pair whose blocks moved, or that has run into a policy
+ * since it was queued, is counted and dropped here, before anything
+ * reads the space it named.  EAGAIN is a lock somebody else holds, or
+ * one of a file or volume that a writer waits for, with nothing
+ * taken, and *srcp says whether it is the source's.  So a writer
+ * waits only for the locks that were held when it began to wait.
+ */
+static int
+dsl_clonedup_verify_lock(dsl_clonedup_worker_t *w,
+    dsl_clonedup_pend_t *pd, boolean_t newsrc, boolean_t *srcp,
+    dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	zfs_clonedup_result_t res;
+	blkptr_t bp;
+	int err;
+
+	*srcp = B_FALSE;
+	err = zfs_clonedup_dst_lock(pd->dcp_dst, pd->dcp_blkid,
+	    pd->dcp_blksz, B_FALSE, &pd->dcp_lock);
+	if (err == 0 && zfs_clonedup_dst_write_waiting(pd->dcp_dst)) {
+		zfs_clonedup_dst_unlock(pd->dcp_lock);
+		pd->dcp_lock = NULL;
+		err = SET_ERROR(EAGAIN);
+	}
+	if (err != 0)
+		return (err);
+	if (newsrc && (zfs_clonedup_src_lock(pd->dcp_sref) != 0 ||
+	    zfs_clonedup_src_write_waiting(pd->dcp_sref))) {
+		zfs_clonedup_src_unlock(pd->dcp_sref);
+		zfs_clonedup_dst_unlock(pd->dcp_lock);
+		pd->dcp_lock = NULL;
+		*srcp = B_TRUE;
+		return (SET_ERROR(EAGAIN));
+	}
+	dsl_clonedup_dst_remap(pd);
+	err = zfs_clonedup_dst_check(pd->dcp_dst, pd->dcp_blkid,
+	    &pd->dcp_dbp, B_TRUE, &res);
+	if (err == 0 && res == ZCR_QUEUED && newsrc) {
+		err = zfs_clonedup_src_validate(b->dcb_sos,
+		    pd->dcp_sobject, pd->dcp_sblkid, &pd->dcp_sbp,
+		    &bp, &res);
+		if (err == 0 && res == ZCR_APPLIED)
+			res = ZCR_QUEUED;
+	}
+	if (err == 0 && res == ZCR_QUEUED)
+		return (0);
+	dsl_clonedup_count_skip(st, err, res);
+	zfs_clonedup_dst_unlock(pd->dcp_lock);
+	pd->dcp_lock = NULL;
+	if (newsrc)
+		zfs_clonedup_src_unlock(pd->dcp_sref);
+	pd->dcp_drop = B_TRUE;
+	return (0);
+}
+
+/*
+ * Lock and issue one pass, with cap bytes of the budget reserved for
+ * it, and return where the next one starts.  Every pair of the pass
+ * is locked and checked before the first read goes out, and the
+ * budget the pass does not use goes back then.  A pair whose lock
+ * somebody else holds, or whose file or volume a writer waits for,
+ * ends the pass before it, with *stallp set and *srcp saying which
+ * lock it was, see dsl_clonedup_verify_lock().  So does a pair whose
+ * source other, the pass still in flight, holds, so that a writer of
+ * that source waits for one pass.  A pair whose source a writer
+ * waited for while an earlier pass held it, the source of pend
+ * wsrc - 1, is busy, so that no later pass of this batch takes the
+ * block again.  A pair dropped at its check counts toward
+ * DCL_PASS_READS once this pass or other holds a lock.  The debug
+ * wait counts toward neither pass's time.
+ */
+static uint_t
+dsl_clonedup_verify_issue(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint_t i, uint_t n, uint64_t cap,
+    uint_t wsrc, dsl_clonedup_pass_t *other,
+    dsl_clonedup_pass_t *ps, boolean_t *stallp, boolean_t *srcp,
+    dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+	dsl_clonedup_pend_t *owner = NULL;
+	const dsl_clonedup_pend_t *busy = NULL;
+	const dsl_clonedup_pend_t *wanted = NULL;
+	uint64_t held = 0;
+	uint_t reads = 0;
+
+	if (other != NULL && other->dp_owner != 0)
+		busy = &b->dcb_pend[other->dp_owner - 1];
+	if (wsrc != 0)
+		wanted = &b->dcb_pend[wsrc - 1];
+	ps->dp_pio = zio_root(spa, NULL, NULL, ZIO_FLAG_CANFAIL);
+	ps->dp_first = i;
+	ps->dp_bytes = 0;
+	ps->dp_locked = gethrtime();
+	for (; i < n; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+		boolean_t newsrc;
+		uint64_t need;
+
+		pd->dcp_sabd = pd->dcp_dabd = NULL;
+		pd->dcp_sowner = B_FALSE;
+		pd->dcp_locked = B_FALSE;
+		pd->dcp_serr = pd->dcp_derr = 0;
+		if (pd->dcp_trusted || pd->dcp_drop)
+			continue;
+		newsrc = owner == NULL ||
+		    !zfs_dedupe_bp_same_block(&pd->dcp_sbp,
+		    &owner->dcp_sbp);
+		if (newsrc && busy != NULL &&
+		    pd->dcp_sobject == busy->dcp_sobject &&
+		    pd->dcp_sblkid == busy->dcp_sblkid)
+			break;
+		if (newsrc && wanted != NULL &&
+		    pd->dcp_sobject == wanted->dcp_sobject &&
+		    pd->dcp_sblkid == wanted->dcp_sblkid) {
+			pd->dcp_drop = B_TRUE;
+			st->s_busy++;
+			continue;
+		}
+		need = BP_GET_PSIZE(&pd->dcp_dbp);
+		if (newsrc)
+			need += BP_GET_PSIZE(&pd->dcp_sbp);
+		if (held != 0 && held + need > cap)
+			break;
+		if ((held != 0 || busy != NULL) &&
+		    reads + 1 + newsrc > DCL_PASS_READS)
+			break;
+		if (dsl_clonedup_verify_lock(w, pd, newsrc, srcp,
+		    st) != 0) {
+			*stallp = B_TRUE;
+			break;
+		}
+		if (!pd->dcp_drop || held != 0 || busy != NULL)
+			reads += 1 + newsrc;
+		if (pd->dcp_drop)
+			continue;
+		held += need;
+		pd->dcp_locked = B_TRUE;
+		pd->dcp_sowner = newsrc;
+		if (newsrc)
+			owner = pd;
+	}
+	ps->dp_end = i;
+	ps->dp_owner = owner != NULL ?
+	    (uint_t)(owner - b->dcb_pend) + 1 : 0;
+	dsl_clonedup_verify_settle(dcl, cap, held);
+	if (owner == NULL)
+		return (i);
+
+	DCL_BUMP(dcl, DCK_VERIFY_PASSES, 1);
+	if (zfs_clonedup_apply_verify_delay != 0) {
+		hrtime_t t = gethrtime();
+		clock_t nap = MAX(1, MSEC_TO_TICK(DCL_BUDGET_NAP_MS));
+
+		while (gethrtime() - t <
+		    MSEC2NSEC(zfs_clonedup_apply_verify_delay))
+			delay(nap);
+		t = gethrtime() - t;
+		ps->dp_locked += t;
+		if (other != NULL)
+			other->dp_locked += t;
+	}
+	ps->dp_bytes = held;
+	for (uint_t j = ps->dp_first; j < ps->dp_end; j++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[j];
+
+		if (!pd->dcp_locked)
+			continue;
+		if (pd->dcp_sowner) {
+			dsl_clonedup_verify_read(dcl, ps->dp_pio,
+			    &pd->dcp_sbp, pd->dcp_sobject,
+			    pd->dcp_sblkid, b->dcb_srcobj,
+			    &pd->dcp_sabd, &pd->dcp_serr);
+		}
+		dsl_clonedup_verify_read(dcl, ps->dp_pio,
+		    &pd->dcp_dbp, pd->dcp_dobject,
+		    pd->dcp_blkid, b->dcb_dsobj,
+		    &pd->dcp_dabd, &pd->dcp_derr);
+	}
+	return (i);
+}
+
+/*
+ * Wait for one pass to land, compare everything it read, let go of
+ * its locks and keep the rate it held them at.  A source whose lock a
+ * writer waited for meanwhile goes in *wsrcp, see
+ * dsl_clonedup_verify_issue().
+ */
+static void
+dsl_clonedup_verify_reap(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dsl_clonedup_pass_t *ps, uint_t *wsrcp,
+    dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	abd_t *sabd = NULL;
+	int serr = 0;
+
+	(void) zio_wait(ps->dp_pio);
+	ps->dp_pio = NULL;
+
+	for (uint_t j = ps->dp_first; j < ps->dp_end; j++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[j];
+
+		if (!pd->dcp_locked)
+			continue;
+		if (pd->dcp_sowner) {
+			if (sabd != NULL)
+				abd_free(sabd);
+			sabd = pd->dcp_sabd;
+			serr = pd->dcp_serr;
+		}
+		dsl_clonedup_verify_one(dcl, w, pd, sabd, serr, st);
+		abd_free(pd->dcp_dabd);
+		pd->dcp_dabd = NULL;
+	}
+	if (sabd != NULL)
+		abd_free(sabd);
+	for (uint_t j = ps->dp_first; j < ps->dp_end; j++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[j];
+
+		if (!pd->dcp_locked)
+			continue;
+		zfs_clonedup_dst_unlock(pd->dcp_lock);
+		pd->dcp_lock = NULL;
+		if (pd->dcp_sowner &&
+		    zfs_clonedup_src_unlock_wanted(pd->dcp_sref))
+			*wsrcp = j + 1;
+		pd->dcp_locked = B_FALSE;
+	}
+	dsl_clonedup_pass_timed(dcl, ps);
+}
+
+/*
+ * Every verify read of the batch is out, or none will be: leave every
+ * pair that still needs one as busy.
+ */
+static void
+dsl_clonedup_verify_busy(dsl_clonedup_worker_t *w, uint_t i,
+    dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+
+	for (; i < b->dcb_count; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+
+		if (!pd->dcp_trusted && !pd->dcp_drop) {
+			pd->dcp_drop = B_TRUE;
+			st->s_busy++;
+		}
+	}
+}
+
+/*
+ * A verify read of a source in a dataset nobody else owns needs the
+ * dataset to stay unowned until the read lands, since no range lock
+ * keeps writers off the block.  The worker publishes the dataset as
+ * its window while the reads of a batch are out, and dmu_objset_own()
+ * refuses it meanwhile, see dsl_clonedup_src_held().  An owner that
+ * was refused marks the dataset wanted, and no window opens on it
+ * again until the mark lapses, and dsl_clonedup_window_open() returns
+ * B_FALSE meanwhile.  Each dataset has a mark of its own.
+ */
+static dsl_clonedup_want_t *
+dsl_clonedup_want_find(dsl_clonedup_t *dcl, uint64_t dsobj,
+    int64_t now)
+{
+	dsl_clonedup_want_t *wt;
+	dsl_clonedup_want_t *next;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_yield_lock));
+	for (wt = list_head(&dcl->dcl_wants); wt != NULL; wt = next) {
+		next = list_next(&dcl->dcl_wants, wt);
+		if (now >= wt->dcy_lease) {
+			list_remove(&dcl->dcl_wants, wt);
+			kmem_free(wt, sizeof (*wt));
+		} else if (wt->dcy_dsobj == dsobj) {
+			return (wt);
+		}
+	}
+	return (NULL);
+}
+
+static boolean_t
+dsl_clonedup_window_wanted(dsl_clonedup_t *dcl, uint64_t dsobj)
+{
+	return (dsl_clonedup_want_find(dcl, dsobj,
+	    ddi_get_lbolt64()) != NULL);
+}
+
+static boolean_t
+dsl_clonedup_window_open(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t dsobj)
+{
+	boolean_t ok;
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	ok = !dsl_clonedup_window_wanted(dcl, dsobj);
+	if (ok)
+		w->dcw_window = dsobj;
+	mutex_exit(&dcl->dcl_yield_lock);
+	return (ok);
+}
+
+static void
+dsl_clonedup_window_close(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w)
+{
+	if (w->dcw_window == 0)
+		return;
+	mutex_enter(&dcl->dcl_yield_lock);
+	w->dcw_window = 0;
+	mutex_exit(&dcl->dcl_yield_lock);
+}
+
+/*
+ * Another worker must not own a source that a batch reads with no
+ * owner, so the first such pair of a batch publishes the dataset
+ * until the batch is done, see dsl_clonedup_dst_hold().  A worker
+ * that holds the dataset as a destination, or is taking it, makes
+ * this B_FALSE, and the caller waits for that worker instead.  Both
+ * sides look and publish under dcl_yield_lock, so one of them always
+ * sees the other.
+ */
+static boolean_t
+dsl_clonedup_read_begin(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t dsobj)
+{
+	boolean_t ok = B_TRUE;
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+		dsl_clonedup_worker_t *o = dcl->dcl_workers[i];
+
+		if (o != NULL && o != w && o->dcw_held_dst == dsobj)
+			ok = B_FALSE;
+	}
+	if (ok)
+		w->dcw_queued_src = dsobj;
+	mutex_exit(&dcl->dcl_yield_lock);
+	return (ok);
+}
+
+static void
+dsl_clonedup_read_end(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	if (w->dcw_queued_src == 0)
+		return;
+	mutex_enter(&dcl->dcl_yield_lock);
+	w->dcw_queued_src = 0;
+	mutex_exit(&dcl->dcl_yield_lock);
+}
+
+/*
+ * Open the batch's window, at its start or after a wait with nothing
+ * locked or read, and check that nobody has taken the dataset in the
+ * meantime.  B_FALSE leaves the window closed.
+ */
+static boolean_t
+dsl_clonedup_window_reopen(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+
+	if (!dsl_clonedup_window_open(dcl, w, b->dcb_srcobj))
+		return (B_FALSE);
+	if (zfs_clonedup_src_unowned(b->dcb_sos))
+		return (B_TRUE);
+	dsl_clonedup_window_close(dcl, w);
+	return (B_FALSE);
+}
+
+static boolean_t dsl_clonedup_let_go(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w);
+static boolean_t dsl_clonedup_stop(dsl_clonedup_t *dcl,
+    zthr_t *zthr);
+static boolean_t dsl_clonedup_stale(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w);
+
+/*
+ * Whether the verify must stop before its next pass: an owner wants
+ * the source that the worker reads unowned, the worker has to let go
+ * of what it holds, see dsl_clonedup_let_go(), or its run has ended.
+ */
+static boolean_t
+dsl_clonedup_verify_stop(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	boolean_t wanted = B_FALSE;
+
+	if (b->dcb_window) {
+		mutex_enter(&dcl->dcl_yield_lock);
+		wanted = dsl_clonedup_window_wanted(dcl,
+		    b->dcb_srcobj);
+		mutex_exit(&dcl->dcl_yield_lock);
+	}
+	return (wanted || dsl_clonedup_let_go(dcl, w) ||
+	    dsl_clonedup_stale(dcl, w));
+}
+
+/*
+ * Wait for bytes of the budget with nothing locked, a nap at a time,
+ * and give up once the verify must stop or the run ends.
+ */
+static boolean_t
+dsl_clonedup_verify_wait(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t bytes, uint64_t limit)
+{
+	while (!dsl_clonedup_verify_reserve(dcl, bytes, limit,
+	    B_TRUE)) {
+		if (dsl_clonedup_verify_stop(dcl, w) ||
+		    atomic_load_32(&dcl->dcl_apply_stop))
+			return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
+/*
+ * The objects of one side of a batch whose writer outlasted the
+ * verify's wait.  Past DCL_SLOW_MAX, a further one costs a wait
+ * per pair.
+ */
+#define	DCL_SLOW_MAX	8
+
+static boolean_t
+dsl_clonedup_slow_has(const uint64_t *slow, uint_t n, uint64_t obj)
+{
+	for (uint_t i = 0; i < n; i++) {
+		if (slow[i] == obj)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+/*
+ * One nap of a worker that waits for another thread's range lock with
+ * nothing locked.  B_FALSE says that the worker must let go instead,
+ * see dsl_clonedup_let_go(), or that the run stops, see
+ * dsl_clonedup_stop(), which also covers a cancelled apply thread and
+ * a signal to a receive's thread.
+ */
+static boolean_t
+dsl_clonedup_lock_nap(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	if (dsl_clonedup_let_go(dcl, w) ||
+	    dsl_clonedup_stop(dcl, dcl->dcl_zthr))
+		return (B_FALSE);
+	zfs_sleep_until(gethrtime() + MSEC2NSEC(DCL_LOCK_NAP_MS));
+	return (B_TRUE);
+}
+
+/*
+ * Wait for whoever holds the lock of a destination block that a
+ * commit found taken, a nap at a time, for DCL_PASS_MS at most.  A
+ * commit only tries the lock, and a try leaves no mark that makes
+ * new readers queue behind it, so readers that overlap can keep the
+ * block for as long as they keep coming.  EBUSY says that the wait
+ * ran out, and EINTR that the worker must let go, see
+ * dsl_clonedup_lock_nap().
+ */
+int
+dsl_clonedup_lock_wait(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    zfs_clonedup_dst_t *dst, uint64_t blkid, uint64_t blksz,
+    boolean_t writer)
+{
+	hrtime_t end = gethrtime() + MSEC2NSEC(DCL_PASS_MS);
+
+	while (!zfs_clonedup_dst_lock_free(dst, blkid, blksz,
+	    writer)) {
+		if (gethrtime() >= end)
+			return (SET_ERROR(EBUSY));
+		if (!dsl_clonedup_lock_nap(dcl, w))
+			return (SET_ERROR(EINTR));
+	}
+	return (0);
+}
+
+/*
+ * Whether a clone in a txg after tx's references bp, the block that
+ * a commit in tx is about to free.  The commit asks once it holds
+ * the block's range lock.  A clone that read the block under that
+ * lock assigned its own transaction and put its reference in the
+ * BRT's pending trees before it let go.  While tx's txg is the open
+ * one, the clone's txg is that or an earlier one, and
+ * brt_pending_apply() counts the reference before our txg frees the
+ * block.  Once our txg has closed, the open txg is the next one, as
+ * tx keeps ours from finishing its quiesce, and a clone there shows
+ * in that txg's pending trees.  The first time this finds our txg
+ * closed, it sets *closedp and writes a dbgmsg.
+ */
+boolean_t
+dsl_clonedup_tx_late(dmu_tx_t *tx, const blkptr_t *bp,
+    boolean_t *closedp)
+{
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	uint64_t txg = dmu_tx_get_txg(tx);
+
+	if (atomic_load_64(&dp->dp_tx.tx_open_txg) == txg)
+		return (B_FALSE);
+	if (!*closedp) {
+		zfs_dbgmsg("clonedup: txg %llu is no longer open "
+		    "under a destination's lock", (u_longlong_t)txg);
+		*closedp = B_TRUE;
+	}
+	if (!brt_pending_in_txg(dp->dp_spa, bp, txg + 1))
+		return (B_FALSE);
+	zfs_dbgmsg("clonedup: a clone in txg %llu references a block "
+	    "that txg %llu frees", (u_longlong_t)(txg + 1),
+	    (u_longlong_t)txg);
+	return (B_TRUE);
+}
+
+/*
+ * Whether a clone references pd's block under dcp_odva, the DVA it
+ * had before a remap moved it.  The commit in tx frees the block
+ * under the new DVA, and the BRT does not count that clone there.
+ * The block had no other DVA since the walk, because a remap
+ * through more than one mapping never matches, see
+ * dsl_clonedup_bp_remapped().
+ *
+ * A clone reads its source's pointer first and assigns later, so
+ * the remap does not bound the clone's txg.  The lock does.
+ * zfs_clone_range() and zvol_clone_range() hold the source's range
+ * lock as a reader from the read to their commit, and the commit
+ * here holds the block's lock as a writer.  So a clone that read
+ * the old DVA has committed, in a txg no later than the open one,
+ * and tx keeps the open txg at tx's or the next.  No clone reads
+ * an owned destination, and one from before the apply took it
+ * finished first.  The commit runs once the txg before tx's has
+ * begun to sync, see dsl_clonedup_batch_flush(), and spa_sync()
+ * runs brt_pending_apply() before it sets spa_syncing_txg, so
+ * brt_maybe_exists() sees a clone in that txg or an earlier one.
+ * A clone in tx's txg or the next is in that txg's pending tree.
+ * A dry run holds no tx and looks in the BRT alone.
+ */
+static boolean_t
+dsl_clonedup_old_cloned(dmu_tx_t *tx, const dsl_clonedup_pend_t *pd)
+{
+	objset_t *os = zfs_clonedup_dst_objset(pd->dcp_dst);
+	spa_t *spa = dmu_objset_spa(os);
+	blkptr_t obp = pd->dcp_dbp;
+	uint64_t txg;
+
+	if (!DVA_IS_VALID(&pd->dcp_odva))
+		return (B_FALSE);
+	obp.blk_dva[0] = pd->dcp_odva;
+	if (brt_maybe_exists(spa, &obp))
+		return (B_TRUE);
+	if (tx == NULL)
+		return (B_FALSE);
+	txg = dmu_tx_get_txg(tx);
+	return (brt_pending_in_txg(spa, &obp, txg) ||
+	    brt_pending_in_txg(spa, &obp, txg + 1));
+}
+
+/*
+ * Wait for whoever holds the lock that the verify of pd found taken,
+ * the source's with src set, a nap at a time.  Wait also for the
+ * writers that wait for a range of that file or volume, among them a
+ * writer that the passes woke as they let go and that has yet to run,
+ * but for no more than DCL_PASS_MS, since such a writer may wait for
+ * somebody else.  EBUSY says that a writer still waits then, and
+ * EINTR that the worker must let go, see dsl_clonedup_lock_nap().
+ */
+static int
+dsl_clonedup_verify_lock_wait(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dsl_clonedup_pend_t *pd, boolean_t src)
+{
+	hrtime_t end = gethrtime() + MSEC2NSEC(DCL_PASS_MS);
+	zfs_clonedup_dst_t *dst = pd->dcp_dst;
+	void *sref = pd->dcp_sref;
+	boolean_t ok, wanted;
+
+	for (;;) {
+		if (src) {
+			ok = zfs_clonedup_src_lock_free(sref);
+			wanted = zfs_clonedup_src_write_waiting(sref);
+		} else {
+			ok = zfs_clonedup_dst_lock_free(dst,
+			    pd->dcp_blkid, pd->dcp_blksz, B_FALSE);
+			wanted = zfs_clonedup_dst_write_waiting(dst);
+		}
+		if (ok && !wanted)
+			return (0);
+		if (ok && gethrtime() >= end)
+			return (SET_ERROR(EBUSY));
+		if (!dsl_clonedup_lock_nap(dcl, w))
+			return (SET_ERROR(EINTR));
+	}
+}
+
+/*
+ * Compare every queued pair.  Reads go out at scrub priority and
+ * count against a budget as large as a scrub's, see
+ * dsl_clonedup_verify_limit().  A pass reserves its share of
+ * the budget before it locks anything, and takes no more than
+ * dsl_clonedup_pass_cap() allows, see DCL_PASS_MS.  Two passes are
+ * kept in flight, so the disk has work while the compare runs and the
+ * compare has work while the reads land.  A group's copies share one
+ * source read: the index hands them out together, so the previous
+ * pend's buffer serves until the source changes.
+ *
+ * A pass holds the range locks of its pairs as a reader from its
+ * first lock until it has compared them, so a reader of those blocks
+ * never waits for it.  No pass takes a lock of a file or volume while
+ * a writer waits for a range of it, so a writer waits only for the
+ * passes that held a lock there when it began to wait, which
+ * DCL_PASS_MS aims to bound.  When a pair's
+ * lock is taken, or a writer waits, the pass ends before the pair.
+ * Once every pass in flight has landed, and the worker holds no range
+ * lock, it waits for the holder and the writer, see
+ * dsl_clonedup_verify_lock_wait(), and starts the next pass at that
+ * pair.  A pair that finds its lock taken a second time is busy, and
+ * so is a pair whose writer still waits when that wait runs out.
+ * Such a writer costs the batch that one wait: every later pair whose
+ * pass ends at the same file or volume is busy at once.  A
+ * source in a dataset nobody owns has no range lock, and the worker's
+ * verify window keeps owners off the dataset instead.  The window is
+ * closed while the worker waits for a holder or for the budget.  An
+ * owner that wants the dataset gets it once the passes in flight
+ * land, and so does a yield, see dsl_clonedup_let_go(), which also
+ * ends a wait for the budget or for a lock.  The pairs left over are
+ * busy.
+ */
+static void
+dsl_clonedup_batch_verify(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	uint64_t limit = dsl_clonedup_verify_limit(dcl);
+	uint64_t cap;
+	uint_t n = b->dcb_count;
+	uint_t i = 0;
+	uint_t keep = 0;
+	uint_t wsrc = 0;
+	dsl_clonedup_pass_t ps[2];
+	boolean_t stall = B_FALSE;
+	boolean_t src = B_FALSE;
+	uint64_t slow[2][DCL_SLOW_MAX];
+	uint_t nslow[2] = { 0, 0 };
+	uint64_t obj;
+	uint_t cur;
+	uint_t k;
+	int err;
+
+	if (b->dcb_window && !dsl_clonedup_window_reopen(dcl, w))
+		n = 0;
+	while (i < n && !dsl_clonedup_verify_stop(dcl, w)) {
+		dsl_clonedup_pend_t *pd;
+
+		cap = dsl_clonedup_pass_cap(dcl, limit);
+		if (!dsl_clonedup_verify_reserve(dcl, cap, limit,
+		    B_FALSE)) {
+			dsl_clonedup_window_close(dcl, w);
+			if (!dsl_clonedup_verify_wait(dcl, w, cap,
+			    limit))
+				break;
+			if (b->dcb_window &&
+			    !dsl_clonedup_window_reopen(dcl, w)) {
+				dsl_clonedup_verify_settle(dcl, cap,
+				    0);
+				break;
+			}
+		}
+		memset(ps, 0, sizeof (ps));
+		cur = 0;
+		i = dsl_clonedup_verify_issue(dcl, w, i, n, cap, wsrc,
+		    NULL, &ps[0], &stall, &src, st);
+		while (ps[cur].dp_pio != NULL) {
+			uint_t nxt = cur ^ 1;
+
+			cap = dsl_clonedup_pass_cap(dcl, limit);
+			if (i < n && !stall &&
+			    !dsl_clonedup_verify_stop(dcl, w) &&
+			    dsl_clonedup_verify_reserve(dcl, cap,
+			    limit, B_FALSE)) {
+				i = dsl_clonedup_verify_issue(dcl, w,
+				    i, n, cap, wsrc, &ps[cur],
+				    &ps[nxt], &stall, &src, st);
+			}
+			dsl_clonedup_verify_reap(dcl, w, &ps[cur],
+			    &wsrc, st);
+			cur = nxt;
+		}
+		if (!stall)
+			continue;
+		stall = B_FALSE;
+		if (dsl_clonedup_verify_stop(dcl, w))
+			break;
+		pd = &b->dcb_pend[i];
+		k = src ? 1 : 0;
+		obj = src ? pd->dcp_sobject : pd->dcp_dobject;
+		if (pd->dcp_waits++ != 0 ||
+		    dsl_clonedup_slow_has(slow[k], nslow[k], obj)) {
+			pd->dcp_drop = B_TRUE;
+			st->s_busy++;
+			i++;
+			continue;
+		}
+		dsl_clonedup_window_close(dcl, w);
+		DCL_BUMP(dcl, DCK_VERIFY_LOCK_WAITS, 1);
+		err = dsl_clonedup_verify_lock_wait(dcl, w, pd, src);
+		if (err == EBUSY) {
+			if (nslow[k] < DCL_SLOW_MAX)
+				slow[k][nslow[k]++] = obj;
+			pd->dcp_drop = B_TRUE;
+			st->s_busy++;
+			i++;
+		} else if (err != 0) {
+			break;
+		}
+		if (b->dcb_window &&
+		    !dsl_clonedup_window_reopen(dcl, w))
+			break;
+	}
+	dsl_clonedup_verify_busy(w, i, st);
+	dsl_clonedup_window_close(dcl, w);
+
+	n = b->dcb_count;
+	for (i = 0; i < n; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+
+		if (pd->dcp_drop) {
+			zfs_clonedup_src_rele(pd->dcp_sref);
+			continue;
+		}
+		st->s_candidates++;
+		if (keep != i)
+			b->dcb_pend[keep] = *pd;
+		keep++;
+	}
+	b->dcb_count = keep;
+}
+
+/*
+ * Before the second round of a commit, wait for the holder of each
+ * lock that a pair of the first round found taken.  A pair whose
+ * holder outlasts the wait is busy, see dsl_clonedup_lock_wait().
+ * B_FALSE says that the worker must let go, and *nretryp is then the
+ * count of the pairs that the second round would have tried, and
+ * otherwise of those it tries.
+ */
+static boolean_t
+dsl_clonedup_retry_wait(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    uint_t n, uint_t *nretryp, dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	boolean_t ok = B_TRUE;
+	int err;
+
+	*nretryp = 0;
+	for (uint_t i = 0; i < n; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+
+		if (pd->dcp_drop || !pd->dcp_retry)
+			continue;
+		if (ok) {
+			err = dsl_clonedup_lock_wait(dcl, w,
+			    pd->dcp_dst, pd->dcp_blkid,
+			    pd->dcp_blksz, !b->dcb_dryrun);
+			if (err == EBUSY) {
+				pd->dcp_drop = B_TRUE;
+				st->s_busy++;
+				continue;
+			}
+			ok = err == 0;
+		}
+		(*nretryp)++;
+	}
+	return (ok);
+}
+
+static int
+dsl_clonedup_ds_info_read(dsl_pool_t *dp, uint64_t dsobj,
+    dsl_clonedup_dsinfo_t *di)
+{
+	dsl_dataset_t *ds;
+	int err;
+
+	memset(di, 0, sizeof (*di));
+	dsl_pool_config_enter(dp, FTAG);
+	err = dsl_dataset_hold_obj(dp, dsobj, FTAG, &ds);
+	if (err == 0) {
+		di->di_snapshot = ds->ds_is_snapshot;
+		di->di_inconsistent =
+		    (dsl_dataset_phys(ds)->ds_flags &
+		    DS_FLAG_INCONSISTENT) != 0;
+		di->di_mode = ZFS_CLONEDUP_OFF;
+		(void) dsl_prop_get_int_ds(ds,
+		    zfs_prop_to_name(ZFS_PROP_CLONEDUP),
+		    &di->di_mode);
+		dsl_dataset_rele(ds, FTAG);
+	}
+	dsl_pool_config_exit(dp, FTAG);
+	return (err);
+}
+
+static int
+dsl_clonedup_ds_info(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    uint64_t dsobj, dsl_clonedup_dsinfo_t *di)
+{
+	dsl_pool_t *dp = dcl->dcl_dp;
+	uint64_t txg = spa_syncing_txg(dp->dp_spa);
+	dsl_clonedup_dscache_t *c;
+	dsl_clonedup_dscache_t probe;
+	avl_index_t where;
+	int err;
+
+	if (!w->dcw_dscache_ready)
+		return (dsl_clonedup_ds_info_read(dp, dsobj, di));
+
+	if (w->dcw_dscache_txg != txg) {
+		dsl_clonedup_dscache_vacate(w);
+		w->dcw_dscache_txg = txg;
+	}
+	probe.dc_dsobj = dsobj;
+	c = avl_find(&w->dcw_dscache, &probe, &where);
+	if (c != NULL) {
+		*di = c->dc_info;
+		return (c->dc_err);
+	}
+	err = dsl_clonedup_ds_info_read(dp, dsobj, di);
+	if (avl_numnodes(&w->dcw_dscache) < DCL_DSINFO_MAX) {
+		c = kmem_alloc(sizeof (*c), KM_SLEEP);
+		c->dc_dsobj = dsobj;
+		c->dc_err = err;
+		c->dc_info = *di;
+		avl_insert(&w->dcw_dscache, c, where);
+	}
+	return (err);
+}
+
+/*
+ * Pools whose apply can hold a dataset, from the start of
+ * dsl_clonedup_apply_groups() until it has let go of everything,
+ * and operations that began while there were none.  Such an
+ * operation pauses no pool, and an apply of its pool that starts
+ * before it ends waits for it, see dsl_clonedup_yield_idle().
+ */
+static uint64_t dsl_clonedup_appliers;
+static uint64_t dsl_clonedup_unpaused;
+
+/* Whether an operation on dcl's pool holds an idle pause. */
+static boolean_t
+dsl_clonedup_idle_held(dsl_clonedup_t *dcl)
+{
+	const char *pool = spa_name(dcl->dcl_dp->dp_spa);
+	dsl_clonedup_idle_t *di;
+
+	if (atomic_load_64(&dsl_clonedup_unpaused) == 0)
+		return (B_FALSE);
+	mutex_enter(&dsl_clonedup_idle_lock);
+	for (di = list_head(&dsl_clonedup_idle_list); di != NULL;
+	    di = list_next(&dsl_clonedup_idle_list, di)) {
+		if (strcmp(di->dci_pool, pool) == 0)
+			break;
+	}
+	mutex_exit(&dsl_clonedup_idle_lock);
+	return (di != NULL);
+}
+
+/*
+ * The apply thread publishes the datasets it holds, or is about to
+ * hold, under dcl_yield_lock.  An operation that a long hold would
+ * make fail (destroy, rollback, receive, mount)
+ * brackets itself with dsl_clonedup_yield_begin() and _end(): begin
+ * asks the thread to let go of everything and waits for that, and
+ * the thread holds nothing again until the last such operation has
+ * ended.  The pause counts operations, not txgs, because the
+ * thread's own txg waits push txgs through in milliseconds on a
+ * quiet pool.
+ */
+static boolean_t
+dsl_clonedup_yield_pending(dsl_clonedup_t *dcl)
+{
+	return (atomic_load_32(&dcl->dcl_yield_pause) != 0 ||
+	    dsl_clonedup_idle_held(dcl));
+}
+
+/*
+ * Whether the worker must let go of what it holds, as for a yield:
+ * one is pending, or an unmount waits for a file system the worker
+ * holds, see zfs_clonedup_held_wanted().
+ */
+static boolean_t
+dsl_clonedup_let_go(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+
+	return (dsl_clonedup_yield_pending(dcl) ||
+	    zfs_clonedup_held_wanted(w->dcw_dst, w->dcw_spin) ||
+	    (b->dcb_ndst > 0 &&
+	    zfs_clonedup_held_wanted(b->dcb_dsts[0], NULL)));
+}
+
+/* zthr_iscancelled() is for the zthr's own thread alone */
+static boolean_t
+dsl_clonedup_stop(dsl_clonedup_t *dcl, zthr_t *zthr)
+{
+	if (atomic_load_32(&dcl->dcl_apply_stop))
+		return (B_TRUE);
+	if (zthr == NULL || !zthr_iscurthread(zthr) ||
+	    !zthr_iscancelled(zthr))
+		return (B_FALSE);
+	atomic_store_32(&dcl->dcl_apply_stop, B_TRUE);
+	return (B_TRUE);
+}
+
+/*
+ * Wait out the yields, then publish dsobj in *heldp.  Waiting while
+ * the other slot is published would hold what the yielding operation
+ * is about to need, so that case is ERESTART instead: the caller
+ * releases everything and comes back.
+ */
+static int
+dsl_clonedup_hold_begin(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    uint64_t *heldp, uint64_t dsobj)
+{
+	boolean_t waited = B_FALSE;
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	while (dsl_clonedup_yield_pending(dcl)) {
+		if (dsl_clonedup_stop(dcl, dcl->dcl_zthr)) {
+			mutex_exit(&dcl->dcl_yield_lock);
+			return (SET_ERROR(EINTR));
+		}
+		if (w->dcw_held_src != 0 ||
+		    w->dcw_held_dst != 0) {
+			mutex_exit(&dcl->dcl_yield_lock);
+			return (SET_ERROR(ERESTART));
+		}
+		if (!waited) {
+			waited = B_TRUE;
+			DCL_BUMP(dcl, DCK_YIELD_WAITS, 1);
+			zfs_dbgmsg("clonedup hold %llu waits for %u "
+			    "operations", (u_longlong_t)dsobj,
+			    dcl->dcl_yield_pause);
+		}
+		(void) cv_timedwait(&dcl->dcl_yield_cv,
+		    &dcl->dcl_yield_lock, ddi_get_lbolt() + hz);
+	}
+	*heldp = dsobj;
+	mutex_exit(&dcl->dcl_yield_lock);
+	return (0);
+}
+
+static void
+dsl_clonedup_hold_end(dsl_clonedup_t *dcl, uint64_t *heldp)
+{
+	mutex_enter(&dcl->dcl_yield_lock);
+	*heldp = 0;
+	cv_broadcast(&dcl->dcl_yield_cv);
+	mutex_exit(&dcl->dcl_yield_lock);
+}
+
+/* how many workers hold, or are acquiring, a dataset */
+static uint_t
+dsl_clonedup_any_held(dsl_clonedup_t *dcl)
+{
+	uint_t n = 0;
+
+	for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+		dsl_clonedup_worker_t *w = dcl->dcl_workers[i];
+
+		if (w != NULL &&
+		    (w->dcw_held_src != 0 || w->dcw_held_dst != 0))
+			n++;
+	}
+	return (n);
+}
+
+/*
+ * How many workers hold a destination.  Sources are shared, so
+ * dsl_clonedup_any_held() cannot tell two workers sharing a
+ * destination from two holding the same source.
+ */
+static uint_t
+dsl_clonedup_dst_held(dsl_clonedup_t *dcl)
+{
+	uint_t n = 0;
+
+	for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+		dsl_clonedup_worker_t *w = dcl->dcl_workers[i];
+
+		if (w != NULL && w->dcw_held_dst != 0)
+			n++;
+	}
+	return (n);
+}
+
+static const char dsl_clonedup_yield_tag[] = "clonedup yield";
+
+/*
+ * Ask the apply to let go of everything, and wait until it has or
+ * until zfs_clonedup_yield_timeout_ms.  The caller holds a reference
+ * on spa and no lock the apply could need to let go.  The pause lasts
+ * until the caller hands the return value to
+ * dsl_clonedup_yield_end().  Until then a reference of the pause's
+ * own keeps the pool from being exported, so the end reaches the same
+ * pause.  NULL is a pool with no clonedup state and nothing to end.
+ */
+dsl_clonedup_t *
+dsl_clonedup_yield_begin(spa_t *spa)
+{
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	dsl_clonedup_t *dcl;
+	clock_t deadline;
+
+	if (dp == NULL || (dcl = dp->dp_clonedup) == NULL)
+		return (NULL);
+
+	spa_open_ref(spa, dsl_clonedup_yield_tag);
+	mutex_enter(&dcl->dcl_yield_lock);
+	atomic_inc_32(&dcl->dcl_yield_pause);
+	if (!dsl_clonedup_any_held(dcl)) {
+		mutex_exit(&dcl->dcl_yield_lock);
+		return (dcl);
+	}
+	zfs_dbgmsg("clonedup yield: %u worker(s) holding, %u of them "
+	    "a destination", dsl_clonedup_any_held(dcl),
+	    dsl_clonedup_dst_held(dcl));
+	DCL_BUMP(dcl, DCK_YIELDS, 1);
+	dsl_clonedup_apply_wakeup(spa);
+	deadline = ddi_get_lbolt() +
+	    MSEC_TO_TICK(zfs_clonedup_yield_timeout_ms);
+	while (dsl_clonedup_any_held(dcl)) {
+		if (cv_timedwait(&dcl->dcl_yield_cv,
+		    &dcl->dcl_yield_lock, deadline) == -1)
+			break;
+	}
+	zfs_dbgmsg("clonedup yield done: %u worker(s) holding",
+	    dsl_clonedup_any_held(dcl));
+	mutex_exit(&dcl->dcl_yield_lock);
+	return (dcl);
+}
+
+void
+dsl_clonedup_yield_end(dsl_clonedup_t *dcl)
+{
+	if (dcl == NULL)
+		return;
+	if (DSL_CLONEDUP_IS_IDLE(dcl)) {
+		dsl_clonedup_idle_t *di = (dsl_clonedup_idle_t *)
+		    ((uintptr_t)dcl & ~(uintptr_t)1);
+
+		mutex_enter(&dsl_clonedup_idle_lock);
+		list_remove(&dsl_clonedup_idle_list, di);
+		mutex_exit(&dsl_clonedup_idle_lock);
+		atomic_dec_64(&dsl_clonedup_unpaused);
+		kmem_free(di, sizeof (*di));
+		return;
+	}
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	ASSERT3U(dcl->dcl_yield_pause, >, 0);
+	if (dcl->dcl_yield_pause > 0)
+		atomic_dec_32(&dcl->dcl_yield_pause);
+	cv_broadcast(&dcl->dcl_yield_cv);
+	mutex_exit(&dcl->dcl_yield_lock);
+	spa_close(dcl->dcl_dp->dp_spa, dsl_clonedup_yield_tag);
+}
+
+/*
+ * A pause for an operation on the pool that name begins with, which
+ * starts while no pool's apply can hold a dataset.  It looks up no
+ * pool and takes no pool's lock.  An apply of that pool that starts
+ * before the caller hands the pause to dsl_clonedup_yield_end()
+ * holds nothing until then.  NULL means an apply is running, and the
+ * caller needs its pool's own pause.
+ */
+dsl_clonedup_t *
+dsl_clonedup_yield_idle(const char *name)
+{
+	dsl_clonedup_idle_t *di = kmem_alloc(sizeof (*di), KM_SLEEP);
+	dsl_clonedup_t *dy = (dsl_clonedup_t *)((uintptr_t)di | 1);
+	size_t len = MIN(strcspn(name, "/@#"),
+	    sizeof (di->dci_pool) - 1);
+
+	memcpy(di->dci_pool, name, len);
+	di->dci_pool[len] = '\0';
+	mutex_enter(&dsl_clonedup_idle_lock);
+	list_insert_tail(&dsl_clonedup_idle_list, di);
+	mutex_exit(&dsl_clonedup_idle_lock);
+	atomic_inc_64(&dsl_clonedup_unpaused);
+	membar_sync();
+	if (atomic_load_64(&dsl_clonedup_appliers) == 0)
+		return (dy);
+	dsl_clonedup_yield_end(dy);
+	return (NULL);
+}
+
+/*
+ * The same, with the pool found from a dataset name.  spa_open()
+ * takes spa_namespace_lock unless the caller holds it already.
+ * While no apply runs, dsl_clonedup_yield_idle() answers instead.
+ */
+dsl_clonedup_t *
+dsl_clonedup_yield_begin_name(const char *name)
+{
+	dsl_clonedup_t *dcl;
+	spa_t *spa;
+
+	if ((dcl = dsl_clonedup_yield_idle(name)) != NULL)
+		return (dcl);
+	if (spa_open(name, &spa, FTAG) != 0)
+		return (NULL);
+	dcl = dsl_clonedup_yield_begin(spa);
+	spa_close(spa, FTAG);
+	return (dcl);
+}
+
+/*
+ * Whether the owner of dsobj, who has just taken it, must let go
+ * again because a worker's verify window holds the dataset, see
+ * dsl_clonedup_window_open().  The window ends once the reads in
+ * flight land, and no new one opens while the dataset is wanted, so
+ * the caller drops what it holds and tries again: ERESTART.  After
+ * zfs_clonedup_yield_timeout_ms of that the answer is EBUSY, as for a
+ * yield that times out.  Each dataset keeps its own mark and clock,
+ * so owners refused on two datasets do not reset each other's.
+ */
+int
+dsl_clonedup_src_held(dsl_pool_t *dp, uint64_t dsobj)
+{
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	int64_t now = ddi_get_lbolt64();
+	dsl_clonedup_want_t *spare = NULL;
+	dsl_clonedup_want_t *wt = NULL;
+	boolean_t held;
+	int err = 0;
+
+	/*
+	 * The caller owns the dataset.  A window that opens after
+	 * that finds the owner under ds_lock before it relies on a
+	 * source having none, so only a window already open can
+	 * hold the dataset unowned.
+	 */
+	if (dcl == NULL ||
+	    atomic_load_64(&dsl_clonedup_appliers) == 0)
+		return (0);
+	mutex_enter(&dcl->dcl_yield_lock);
+	for (;;) {
+		held = B_FALSE;
+		for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+			dsl_clonedup_worker_t *o;
+
+			o = dcl->dcl_workers[i];
+			if (o != NULL && o->dcw_window == dsobj)
+				held = B_TRUE;
+		}
+		if (!held)
+			break;
+		wt = dsl_clonedup_want_find(dcl, dsobj, now);
+		if (wt != NULL || spare != NULL)
+			break;
+		mutex_exit(&dcl->dcl_yield_lock);
+		spare = kmem_alloc(sizeof (*spare), KM_SLEEP);
+		mutex_enter(&dcl->dcl_yield_lock);
+	}
+	if (held) {
+		if (wt == NULL) {
+			wt = spare;
+			spare = NULL;
+			wt->dcy_dsobj = dsobj;
+			wt->dcy_since = now;
+			list_insert_tail(&dcl->dcl_wants, wt);
+		}
+		wt->dcy_lease = now + MSEC_TO_TICK(100);
+		err = now - wt->dcy_since <
+		    MSEC_TO_TICK(zfs_clonedup_yield_timeout_ms) ?
+		    ERESTART : EBUSY;
+	}
+	mutex_exit(&dcl->dcl_yield_lock);
+	if (spare != NULL)
+		kmem_free(spare, sizeof (*spare));
+	return (err == 0 ? 0 : SET_ERROR(err));
+}
+
+static void
+dsl_clonedup_src_unpin(dsl_clonedup_worker_t *w)
+{
+	zfs_clonedup_src_unpin(w->dcw_spin);
+	w->dcw_spin = NULL;
+	w->dcw_spin_for = 0;
+}
+
+/*
+ * Source datasets are long-held so they cannot be destroyed between
+ * reading the source bp and cloning it.  The verify pass keeps a
+ * source block in place while its read is out, and the previous-txg
+ * wait in dsl_clonedup_batch_flush() closes the writer race.
+ */
+static void
+dsl_clonedup_src_rele(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_src_unpin(w);
+	if (w->dcw_src_ds != NULL) {
+		dsl_dataset_long_rele(w->dcw_src_ds, dcl);
+		dsl_dataset_rele(w->dcw_src_ds, dcl);
+	}
+	w->dcw_src_ds = NULL;
+	w->dcw_src_os = NULL;
+	w->dcw_src_objset = 0;
+	dsl_clonedup_hold_end(dcl, &w->dcw_held_src);
+}
+
+static int
+dsl_clonedup_src_hold(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    uint64_t dsobj, objset_t **osp)
+{
+	dsl_pool_t *dp = dcl->dcl_dp;
+	dsl_dataset_t *ds = NULL;
+	objset_t *os = NULL;
+	int err;
+
+	if (w->dcw_src_ds != NULL &&
+	    w->dcw_src_objset == dsobj) {
+		*osp = w->dcw_src_os;
+		return (0);
+	}
+	dsl_clonedup_src_rele(dcl, w);
+	err = dsl_clonedup_hold_begin(dcl, w, &w->dcw_held_src,
+	    dsobj);
+	if (err != 0)
+		return (err);
+
+	dsl_pool_config_enter(dp, FTAG);
+	err = dsl_dataset_hold_obj(dp, dsobj, dcl, &ds);
+	if (err == 0) {
+		dsl_dataset_long_hold(ds, dcl);
+		err = dmu_objset_from_ds(ds, &os);
+		if (err != 0) {
+			dsl_dataset_long_rele(ds, dcl);
+			dsl_dataset_rele(ds, dcl);
+		}
+	}
+	dsl_pool_config_exit(dp, FTAG);
+	if (err != 0) {
+		dsl_clonedup_hold_end(dcl, &w->dcw_held_src);
+		return (err);
+	}
+
+	w->dcw_src_ds = ds;
+	w->dcw_src_os = os;
+	w->dcw_src_objset = dsobj;
+	*osp = os;
+	return (0);
+}
+
+/*
+ * The first few refusals of a run go to the debug log so that a run
+ * which cloned nothing can say why.
+ */
+static void
+dsl_clonedup_dbg(dsl_clonedup_t *dcl, const char *what,
+    uint64_t dsobj, uint64_t object, uint64_t blkid,
+    const dsl_clonedup_loc_t *src, int err, int res)
+{
+	uint32_t left;
+
+	do {
+		left = dcl->dcl_dbg_left;
+		if (left == 0)
+			return;
+	} while (atomic_cas_32(&dcl->dcl_dbg_left, left, left - 1) !=
+	    left);
+	zfs_dbgmsg("clonedup %s: objset %llu object %llu blkid %llu "
+	    "from objset %llu object %llu blkid %llu err %d res %d",
+	    what, (u_longlong_t)dsobj, (u_longlong_t)object,
+	    (u_longlong_t)blkid,
+	    (u_longlong_t)(src != NULL ? src->l_objset : 0),
+	    (u_longlong_t)(src != NULL ? src->l_object : 0),
+	    (u_longlong_t)(src != NULL ? src->l_blkid : 0), err, res);
+}
+
+static void dsl_clonedup_batch_flush(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w);
+
+/*
+ * The close can wait for a txg to sync, so the source pin goes
+ * first, as it does in dsl_clonedup_batch_flush().
+ */
+static void
+dsl_clonedup_dst_rele(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	if (w->dcw_dst != NULL) {
+		dsl_clonedup_src_unpin(w);
+		zfs_clonedup_dst_close(w->dcw_dst);
+	}
+	w->dcw_dst = NULL;
+	w->dcw_dst_objset = 0;
+	w->dcw_dst_object = 0;
+	dsl_clonedup_hold_end(dcl, &w->dcw_held_dst);
+}
+
+/*
+ * The handles a batch has parked, hashed by object, since a batch
+ * can hold thousands of them and most lookups miss.  Chains hang off
+ * the slot array so nothing else has to move.
+ */
+static uint_t
+dsl_clonedup_dst_bucket(const dsl_clonedup_batch_t *b, uint64_t obj)
+{
+	return ((uint_t)((obj * 0x9E3779B97F4A7C15ULL) >> 32) &
+	    b->dcb_dstmask);
+}
+
+static void
+dsl_clonedup_dst_link(dsl_clonedup_batch_t *b, uint_t slot)
+{
+	uint_t h = dsl_clonedup_dst_bucket(b, b->dcb_dstobj[slot]);
+
+	b->dcb_dstnext[slot] = b->dcb_dsthash[h];
+	b->dcb_dsthash[h] = slot + 1;
+}
+
+static void
+dsl_clonedup_dst_unlink(dsl_clonedup_batch_t *b, uint_t slot)
+{
+	uint_t h = dsl_clonedup_dst_bucket(b, b->dcb_dstobj[slot]);
+	uint32_t *pp = &b->dcb_dsthash[h];
+
+	while (*pp != 0) {
+		uint_t cur = *pp - 1;
+
+		if (cur == slot) {
+			*pp = b->dcb_dstnext[slot];
+			return;
+		}
+		pp = &b->dcb_dstnext[cur];
+	}
+}
+
+static boolean_t
+dsl_clonedup_dst_find(const dsl_clonedup_batch_t *b, uint64_t obj,
+    uint_t *slotp)
+{
+	uint32_t e = b->dcb_dsthash[dsl_clonedup_dst_bucket(b, obj)];
+
+	while (e != 0) {
+		uint_t slot = e - 1;
+
+		if (b->dcb_dstobj[slot] == obj) {
+			*slotp = slot;
+			return (B_TRUE);
+		}
+		e = b->dcb_dstnext[slot];
+	}
+	return (B_FALSE);
+}
+
+/*
+ * Whether a worker other than w reads dsobj as a source that nobody
+ * owns, see dsl_clonedup_read_begin().
+ */
+static boolean_t
+dsl_clonedup_sibling_src(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t dsobj)
+{
+	boolean_t held = B_FALSE;
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+		dsl_clonedup_worker_t *o = dcl->dcl_workers[i];
+
+		if (o != NULL && o != w &&
+		    (o->dcw_queued_src == dsobj ||
+		    o->dcw_window == dsobj))
+			held = B_TRUE;
+	}
+	mutex_exit(&dcl->dcl_yield_lock);
+	return (held);
+}
+
+static int
+dsl_clonedup_dst_hold(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    uint64_t dsobj, uint64_t object, zfs_clonedup_dst_t **dstp)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	boolean_t sib = B_FALSE;
+	int err;
+	int tries;
+
+	if (w->dcw_dst != NULL &&
+	    w->dcw_dst_objset == dsobj &&
+	    w->dcw_dst_object == object) {
+		*dstp = w->dcw_dst;
+		return (0);
+	}
+	/*
+	 * A handle parked for the flush is still open, so look there
+	 * before opening another.  In source order the destinations
+	 * cycle among the copies of one file, and each would
+	 * otherwise pay a fresh zfs_zget.  A batch holds one dataset,
+	 * so the object alone identifies the handle.
+	 */
+	if (b->dcb_count > 0 && b->dcb_dsobj == dsobj) {
+		uint_t i;
+
+		if (dsl_clonedup_dst_find(b, object, &i)) {
+			zfs_clonedup_dst_t *hit = b->dcb_dsts[i];
+
+			dsl_clonedup_dst_unlink(b, i);
+			if (w->dcw_dst != NULL) {
+				b->dcb_dsts[i] = w->dcw_dst;
+				b->dcb_dstobj[i] = w->dcw_dst_object;
+				dsl_clonedup_dst_link(b, i);
+			} else {
+				uint_t last = --b->dcb_ndst;
+
+				if (last != i) {
+					dsl_clonedup_dst_unlink(b,
+					    last);
+					b->dcb_dsts[i] =
+					    b->dcb_dsts[last];
+					b->dcb_dstobj[i] =
+					    b->dcb_dstobj[last];
+					dsl_clonedup_dst_link(b, i);
+				}
+			}
+			w->dcw_dst = hit;
+			w->dcw_dst_objset = dsobj;
+			w->dcw_dst_object = object;
+			*dstp = hit;
+			return (0);
+		}
+	}
+	if (b->dcb_count > 0 && (b->dcb_dsobj != dsobj ||
+	    b->dcb_ndst == b->dcb_max))
+		dsl_clonedup_batch_flush(dcl, w);
+	if (b->dcb_count > 0) {
+		/*
+		 * Same dataset, another object: a queued block still
+		 * needs the open handle, so park it for the flush and
+		 * leave the dataset published to the yield handshake.
+		 * A dataset is owned only once and a filesystem
+		 * entered once, so another object shares the parked
+		 * handle's ownership or entry.
+		 */
+		if (w->dcw_dst != NULL) {
+			b->dcb_dstobj[b->dcb_ndst] =
+			    w->dcw_dst_object;
+			b->dcb_dsts[b->dcb_ndst] = w->dcw_dst;
+			dsl_clonedup_dst_link(b, b->dcb_ndst++);
+			w->dcw_dst = NULL;
+			w->dcw_dst_objset = 0;
+			w->dcw_dst_object = 0;
+		}
+	} else {
+		if (w->dcw_spin_for != dsobj)
+			dsl_clonedup_src_unpin(w);
+		w->dcw_spin_for = 0;
+		dsl_clonedup_dst_rele(dcl, w);
+		if (dsobj == w->dcw_busy_dst &&
+		    ddi_get_lbolt64() < w->dcw_busy_until)
+			return (SET_ERROR(EBUSY));
+		err = dsl_clonedup_hold_begin(dcl, w,
+		    &w->dcw_held_dst, dsobj);
+		if (err != 0)
+			return (err);
+	}
+	for (tries = 0; ; ) {
+		if (b->dcb_ndst > 0) {
+			err = zfs_clonedup_dst_share(b->dcb_dsts[0],
+			    object, &w->dcw_dst);
+		} else if (dsl_clonedup_sibling_src(dcl, w, dsobj)) {
+			err = SET_ERROR(EALREADY);
+		} else {
+			err = zfs_clonedup_dst_open(
+			    dcl->dcl_dp->dp_spa, dsobj, object,
+			    &w->dcw_dst);
+		}
+		/*
+		 * The hold is dropped for the wait: the operation
+		 * that answered EBUSY may be waiting for it.  Another
+		 * worker that owns the dataset or reads it as a
+		 * source answers EALREADY.  It is no outside
+		 * operation, so the wait goes on until it is done,
+		 * and such a try does not count.  This worker holds
+		 * no destination meanwhile, so that worker never
+		 * waits for it.
+		 */
+		if (err == EBUSY) {
+			tries++;
+		} else if (err == EALREADY && !sib) {
+			sib = B_TRUE;
+			DCL_BUMP(dcl, DCK_SIBLING_WAITS, 1);
+		}
+		if ((err != EBUSY && err != EALREADY) ||
+		    b->dcb_count != 0 || tries >= DCL_OPEN_RETRIES ||
+		    dsl_clonedup_stop(dcl, dcl->dcl_zthr))
+			break;
+		dsl_clonedup_hold_end(dcl, &w->dcw_held_dst);
+		if (dsl_clonedup_let_go(dcl, w))
+			return (SET_ERROR(ERESTART));
+		delay(MSEC_TO_TICK(DCL_OPEN_RETRY_MS));
+		err = dsl_clonedup_hold_begin(dcl, w,
+		    &w->dcw_held_dst, dsobj);
+		if (err != 0)
+			return (err);
+	}
+	if (err == EBUSY && tries >= DCL_OPEN_RETRIES) {
+		w->dcw_busy_dst = dsobj;
+		w->dcw_busy_until = ddi_get_lbolt64() +
+		    MSEC_TO_TICK(DCL_BUSY_MS);
+	}
+	if (err == EALREADY)
+		err = SET_ERROR(EBUSY);
+	if (err != 0) {
+		dsl_clonedup_dbg(dcl, "open", dsobj, object, 0, NULL,
+		    err, -1);
+		if (b->dcb_count == 0)
+			dsl_clonedup_hold_end(dcl, &w->dcw_held_dst);
+		return (err);
+	}
+	DCL_BUMP(dcl, zfs_clonedup_dst_kind(w->dcw_dst), 1);
+	w->dcw_dst_objset = dsobj;
+	w->dcw_dst_object = object;
+	*dstp = w->dcw_dst;
+	return (0);
+}
+
+/* Release everything when asked to; the source is re-held later. */
+static void
+dsl_clonedup_yield_release(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w)
+{
+	if (!dsl_clonedup_let_go(dcl, w))
+		return;
+	dsl_clonedup_batch_flush(dcl, w);
+	dsl_clonedup_dst_rele(dcl, w);
+	dsl_clonedup_src_rele(dcl, w);
+}
+
+static void
+dsl_clonedup_entry_to_src(const dsl_clonedup_entry_t *e,
+    dsl_clonedup_src_t *s)
+{
+	memset(s, 0, sizeof (*s));
+	s->dcs_dva = e->dce_dva;
+	s->dcs_birth = e->dce_birth;
+	s->dcs_objset = e->dce_objset;
+	s->dcs_object = e->dce_object;
+	s->dcs_blkid = e->dce_blkid;
+	s->dcs_blkszsec = e->dce_blkszsec;
+	s->dcs_dntype = e->dce_dntype;
+	s->dcs_flags = e->dce_flags;
+}
+
+/*
+ * Source preference: a block that is not a gang block, so the
+ * redirects free the gang trees; then a block on a special-class
+ * vdev; then a block whose BRT range held an entry when
+ * the walk saw it, an entry that may be another block's; then the
+ * older block; then the lowest locator.  A block on a removing or
+ * indirect vdev ranks below every other, since it never survives,
+ * see dsl_clonedup_bp_eligible().
+ */
+static int
+dsl_clonedup_src_rank(const dsl_clonedup_src_t *s)
+{
+	int rank = 0;
+
+	if (s->dcs_flags & DCE_F_REMOVED)
+		return (-1);
+	if (!DVA_GET_GANG(&s->dcs_dva))
+		rank += 8;
+	if (s->dcs_flags & DCE_F_SPECIAL)
+		rank += 4;
+	if (s->dcs_flags & DCE_F_MAYBE_SHARED)
+		rank += 1;
+	return (rank);
+}
+
+static boolean_t
+dsl_clonedup_src_better_ranked(int ra, const dsl_clonedup_src_t *a,
+    int rb, const dsl_clonedup_src_t *b)
+{
+	if (ra != rb)
+		return (ra > rb);
+	if (a->dcs_birth != b->dcs_birth)
+		return (a->dcs_birth < b->dcs_birth);
+	if (a->dcs_objset != b->dcs_objset)
+		return (a->dcs_objset < b->dcs_objset);
+	if (a->dcs_object != b->dcs_object)
+		return (a->dcs_object < b->dcs_object);
+	return (a->dcs_blkid < b->dcs_blkid);
+}
+
+static boolean_t
+dsl_clonedup_src_better(const dsl_clonedup_src_t *a,
+    const dsl_clonedup_src_t *b)
+{
+	return (dsl_clonedup_src_better_ranked(
+	    dsl_clonedup_src_rank(a), a,
+	    dsl_clonedup_src_rank(b), b));
+}
+
+/*
+ * Whether src may serve the entries of g from index start on.  A src
+ * on a removing or indirect vdev serves none.  A gang src may not
+ * serve a copy that is not a gang block, since that copy survives.  A
+ * src off the special class may not serve a copy on it, since the
+ * copy on the special class survives.  The one exception is a gang
+ * copy on the special class under a src that is not a gang block.
+ * The src serves the rest of the group, and that copy keeps its own
+ * block, see dsl_clonedup_src_keeps().  A copy on a removing or
+ * indirect vdev never survives, so it bars no src.  A src off the
+ * special class does not take such a copy on the special class, see
+ * dsl_clonedup_group_spec().
+ */
+static boolean_t
+dsl_clonedup_src_serves(const dsl_clonedup_group_t *g, uint_t start,
+    const dsl_clonedup_src_t *src)
+{
+	boolean_t gang = DVA_GET_GANG(&src->dcs_dva);
+	boolean_t special = (src->dcs_flags & DCE_F_SPECIAL) != 0;
+
+	if (src->dcs_flags & DCE_F_REMOVED)
+		return (B_FALSE);
+	for (uint_t i = start; i < g->g_count; i++) {
+		const dsl_clonedup_entry_t *e = g->g_entries[i];
+		boolean_t egang = DVA_GET_GANG(&e->dce_dva);
+
+		if (e->dce_flags & DCE_F_REMOVED)
+			continue;
+		if (gang && !egang)
+			return (B_FALSE);
+		if (!special && (e->dce_flags & DCE_F_SPECIAL) &&
+		    egang == gang)
+			return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
+/*
+ * Whether e keeps its own block under src.  No copy on the special
+ * class is redirected off it.  The ranks and
+ * dsl_clonedup_src_serves() leave such a copy under a src off the
+ * special class only when the copy is a gang block and the src is
+ * not, or the copy is on a removing or indirect vdev.
+ */
+static boolean_t
+dsl_clonedup_src_keeps(const dsl_clonedup_src_t *src,
+    const dsl_clonedup_entry_t *e)
+{
+	return ((e->dce_flags & DCE_F_SPECIAL) != 0 &&
+	    !(src->dcs_flags & DCE_F_SPECIAL));
+}
+
+/*
+ * Pick the surviving copy for a group.  Tier 0 reuses the source of
+ * the previous take of the same group, so a group larger than one
+ * take still ends up sharing one block, or else the copy that
+ * removed copies of the group went onto, see
+ * dsl_clonedup_group_spec().  Tier 1 is the older block
+ * the match walk found, tier 2 the best copy after the decided source
+ * that the order pass kept, see dsl_clonedup_gsrc_t, and tier 3 the
+ * best of the entries from index start on.  Tiers 0 to 2 are passed
+ * over when dsl_clonedup_src_serves() refuses their source.  Returns
+ * the tier used, so a caller that finds the block gone can ask for
+ * the next one.
+ */
+static int
+dsl_clonedup_group_choose_src(dsl_clonedup_worker_t *w,
+    const dsl_clonedup_group_t *g, uint_t start, int tier,
+    dsl_clonedup_src_t *src)
+{
+	int used = 3;
+
+	if (tier <= 0 && w->dcw_group_src_valid &&
+	    w->dcw_group_key == g->g_key &&
+	    w->dcw_group_prop == g->g_prop &&
+	    dsl_clonedup_src_serves(g, start, &w->dcw_group_src)) {
+		*src = w->dcw_group_src;
+		used = 0;
+	} else if (tier <= 0 &&
+	    (w->dcw_group_spec.dcs_flags & DCE_F_KEPT) &&
+	    dsl_clonedup_src_serves(g, start, &w->dcw_group_spec)) {
+		*src = w->dcw_group_spec;
+		used = 0;
+	} else if (tier <= 1 && g->g_src != NULL &&
+	    dsl_clonedup_src_serves(g, start, g->g_src)) {
+		*src = *g->g_src;
+		used = 1;
+	} else if (tier <= 2 && g->g_next != NULL &&
+	    dsl_clonedup_src_serves(g, start, g->g_next)) {
+		*src = *g->g_next;
+		used = 2;
+	} else {
+		dsl_clonedup_src_t cand;
+		int rsrc;
+		int rcand;
+
+		dsl_clonedup_entry_to_src(g->g_entries[start], src);
+		rsrc = dsl_clonedup_src_rank(src);
+		for (uint_t i = start + 1; i < g->g_count; i++) {
+			dsl_clonedup_entry_to_src(g->g_entries[i],
+			    &cand);
+			rcand = dsl_clonedup_src_rank(&cand);
+			if (dsl_clonedup_src_better_ranked(rcand,
+			    &cand, rsrc, src)) {
+				*src = cand;
+				rsrc = rcand;
+			}
+		}
+	}
+	w->dcw_group_src = *src;
+	w->dcw_group_key = g->g_key;
+	w->dcw_group_prop = g->g_prop;
+	w->dcw_group_src_valid = B_TRUE;
+	return (used);
+}
+
+/*
+ * The entry whose block was chosen as source turned out stale.  Move
+ * it to index start so the next choice and the apply loop skip it.
+ */
+static void
+dsl_clonedup_group_drop_src(dsl_clonedup_group_t *g, uint_t start,
+    const dsl_clonedup_src_t *src)
+{
+	for (uint_t i = start; i < g->g_count; i++) {
+		dsl_clonedup_entry_t *e = g->g_entries[i];
+
+		if (DVA_EQUAL(&e->dce_dva, &src->dcs_dva) &&
+		    e->dce_birth == src->dcs_birth) {
+			g->g_entries[i] = g->g_entries[start];
+			g->g_entries[start] = e;
+			return;
+		}
+	}
+}
+
+/*
+ * How many entries of one group the apply weighs together.  A group
+ * is copies of one block and needs two of them to form a pair, so it
+ * floors at two however small the per-txg cap is.  The tunable can
+ * change at any time, so dsl_clonedup_order_index() reads it once,
+ * sizes its borrowed buffer from it and hands the same value to every
+ * take of the pass.
+ */
+static uint_t
+dsl_clonedup_group_max(void)
+{
+	return (MIN(MAX(2, zfs_clonedup_apply_blocks_per_txg),
+	    DCL_GROUP_MAX));
+}
+
+/* Is b another reference to a's block? */
+static boolean_t
+dsl_clonedup_same_ref(const dsl_clonedup_entry_t *a,
+    const dsl_clonedup_entry_t *b)
+{
+	return (b != NULL && DVA_EQUAL(&a->dce_dva, &b->dce_dva) &&
+	    a->dce_birth == b->dce_birth);
+}
+
+/*
+ * e is the first reference to its block that the takes reach, and
+ * next follows it in the index.  A block's references sort together,
+ * so the rest are all still there.  Saved counts the block at one of
+ * them, and this flags the others.
+ */
+static void
+dsl_clonedup_count_at(dsl_clonedup_t *dcl, dsl_clonedup_entry_t *e,
+    dsl_clonedup_entry_t *next)
+{
+	dsl_clonedup_entry_t *n;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	for (n = next; dsl_clonedup_same_ref(e, n);
+	    n = AVL_NEXT(&dcl->dcl_index, n)) {
+		n->dce_flags |= DCE_F_REPEAT;
+	}
+}
+
+/*
+ * Take the next group of equal-content candidates out of the index
+ * into buf, which has room for max of them.  The entries now belong
+ * to the caller.
+ */
+static boolean_t
+dsl_clonedup_group_take(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    dsl_clonedup_group_t *g, dsl_clonedup_entry_t **buf, uint_t max)
+{
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_entry_t *next;
+
+	memset(g, 0, sizeof (*g));
+	g->g_max = max;
+
+	mutex_enter(&dcl->dcl_lock);
+	if (!dcl->dcl_index_active || w->dcw_gen != dcl->dcl_gen ||
+	    (e = avl_first(&dcl->dcl_index)) == NULL) {
+		mutex_exit(&dcl->dcl_lock);
+		return (B_FALSE);
+	}
+	g->g_key = e->dce_key;
+	g->g_prop = e->dce_prop;
+	g->g_entries = buf;
+	while (e != NULL && e->dce_key == g->g_key &&
+	    e->dce_prop == g->g_prop && g->g_count < g->g_max) {
+		next = AVL_NEXT(&dcl->dcl_index, e);
+		avl_remove(&dcl->dcl_index, e);
+		dcl->dcl_nentries--;
+		dcl->dcl_mem_used -= sizeof (*e);
+		if (e->dce_src != NULL) {
+			dcl->dcl_nsrc--;
+			dcl->dcl_mem_used -=
+			    sizeof (dsl_clonedup_src_t);
+			if (g->g_src == NULL)
+				g->g_src = e->dce_src;
+			else
+				kmem_free(e->dce_src,
+				    sizeof (*e->dce_src));
+			e->dce_src = NULL;
+		}
+		/*
+		 * References to one physical block share DVA[0] and
+		 * physical birth, as zfs_dedupe_bp_same_block()
+		 * checks, so they sort together and the takes reach
+		 * them in a row.  At the first of them,
+		 * dsl_clonedup_count_at() flags the rest.
+		 */
+		if (e->dce_birth != dcl->dcl_take_birth ||
+		    !DVA_EQUAL(&e->dce_dva, &dcl->dcl_take_dva))
+			dsl_clonedup_count_at(dcl, e, next);
+		dcl->dcl_take_dva = e->dce_dva;
+		dcl->dcl_take_birth = e->dce_birth;
+		g->g_entries[g->g_count++] = e;
+		e = next;
+	}
+	dcl->dcl_apply_busy++;
+	mutex_exit(&dcl->dcl_lock);
+	return (B_TRUE);
+}
+
+static void
+dsl_clonedup_group_free(dsl_clonedup_group_t *g)
+{
+	for (uint_t i = 0; i < g->g_count; i++) {
+		if (g->g_entries[i] != NULL)
+			kmem_cache_free(dsl_clonedup_entry_cache,
+			    g->g_entries[i]);
+	}
+	if (g->g_src != NULL)
+		kmem_free(g->g_src, sizeof (*g->g_src));
+	memset(g, 0, sizeof (*g));
+}
+
+/*
+ * Count n blocks in tx's txg and return B_TRUE, or commit tx and
+ * return B_FALSE, with *waitp the txg that opens next on its own, or
+ * 0 for none to wait for.
+ */
+static boolean_t
+dsl_clonedup_pace(dmu_tx_t *tx, uint_t n, uint64_t *waitp)
+{
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	uint64_t cap = MAX(1, zfs_clonedup_apply_blocks_per_txg);
+	uint64_t txg = dmu_tx_get_txg(tx);
+	boolean_t room;
+	boolean_t newest;
+
+	mutex_enter(&dcl->dcl_lock);
+	if (txg > dcl->dcl_apply_txg) {
+		dcl->dcl_apply_txg = txg;
+		dcl->dcl_apply_in_txg = 0;
+	}
+	newest = txg == dcl->dcl_apply_txg;
+	room = newest && (dcl->dcl_apply_in_txg == 0 ||
+	    dcl->dcl_apply_in_txg + n <= cap);
+	if (room)
+		dcl->dcl_apply_in_txg += n;
+	mutex_exit(&dcl->dcl_lock);
+	*waitp = 0;
+	if (room)
+		return (B_TRUE);
+	dmu_tx_commit(tx);
+	if (newest)
+		*waitp = txg + 1;
+	return (B_FALSE);
+}
+
+/*
+ * The waits of a batch's commit, a nap at a time, so that a worker
+ * asked to let go stops waiting: for txg to open, which it does on
+ * its own, and for txg to sync, while the worker holds a transaction
+ * in the txg after it.  B_FALSE says that the worker must let go, see
+ * dsl_clonedup_let_go(), or that its run has ended, see
+ * dsl_clonedup_stale().  A pool that suspends ends the second wait,
+ * and txg_wait_synced_flags() then reports it.
+ */
+static boolean_t
+dsl_clonedup_wait_open(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    uint64_t txg)
+{
+	dsl_pool_t *dp = dcl->dcl_dp;
+
+	while (atomic_load_64(&dp->dp_tx.tx_open_txg) < txg) {
+		if (dsl_clonedup_let_go(dcl, w) ||
+		    dsl_clonedup_stale(dcl, w))
+			return (B_FALSE);
+		delay(MAX(1, MSEC_TO_TICK(DCL_BUDGET_NAP_MS)));
+	}
+	return (B_TRUE);
+}
+
+static boolean_t
+dsl_clonedup_wait_synced(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t txg)
+{
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+
+	while (spa_last_synced_txg(spa) < txg &&
+	    !spa_suspended(spa)) {
+		if (dsl_clonedup_let_go(dcl, w) ||
+		    dsl_clonedup_stale(dcl, w))
+			return (B_FALSE);
+		delay(MAX(1, MSEC_TO_TICK(DCL_BUDGET_NAP_MS)));
+	}
+	return (B_TRUE);
+}
+
+/*
+ * dcl_gen only grows.  A worker that reads it a moment late learns of
+ * the change at its next look, as it would from a locked read made
+ * just before the change.
+ */
+static boolean_t
+dsl_clonedup_stale(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	return (w->dcw_gen != atomic_load_64(&dcl->dcl_gen));
+}
+
+static void
+dsl_clonedup_stats_add(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    const dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (w->dcw_gen != dcl->dcl_gen)
+		return;
+	p->dclp_groups += st->s_groups;
+	p->dclp_candidates += st->s_candidates;
+	p->dclp_applied += st->s_applied;
+	p->dclp_bytes_saved += st->s_saved;
+	p->dclp_skipped_stale += st->s_stale;
+	p->dclp_skipped_dirty += st->s_dirty;
+	p->dclp_skipped_differs += st->s_differs;
+	p->dclp_skipped_busy += st->s_busy;
+	p->dclp_skipped_policy += st->s_policy;
+	p->dclp_skipped_other += st->s_other;
+}
+
+static void
+dsl_clonedup_stats_fold(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    const dsl_clonedup_stats_t *st)
+{
+	mutex_enter(&dcl->dcl_lock);
+	dsl_clonedup_stats_add(dcl, w, st);
+	mutex_exit(&dcl->dcl_lock);
+}
+
+static void
+dsl_clonedup_stats_sum(dsl_clonedup_stats_t *a,
+    const dsl_clonedup_stats_t *b)
+{
+	a->s_groups += b->s_groups;
+	a->s_candidates += b->s_candidates;
+	a->s_applied += b->s_applied;
+	a->s_saved += b->s_saved;
+	a->s_stale += b->s_stale;
+	a->s_dirty += b->s_dirty;
+	a->s_differs += b->s_differs;
+	a->s_busy += b->s_busy;
+	a->s_policy += b->s_policy;
+	a->s_other += b->s_other;
+}
+
+/*
+ * What one transaction may hold.  Each clone reserves
+ * brt_sync_dirty_est() of sync space, and a full
+ * zfs_clonedup_apply_blocks_per_txg of them is more than a small
+ * pool can reserve.  So a batch takes at most a quarter of the
+ * dirty budget and a 64th of what the pool can still allocate: a
+ * large pool still reaches the tunable, a small one gets a batch
+ * it can afford.
+ *
+ * Each clone hold also counts memory, see dsl_clonedup_hold_mem().
+ * dmu_tx_assign() retries for as long as a transaction's memory is
+ * more than the ARC target, forever once it is more than the ARC
+ * maximum, which zfs_arc_max cannot set below DMU_MAX_ACCESS.  With
+ * 128K indirect blocks a one-block hold counts 131752 bytes, or
+ * 262824 on the last block a level-1 block maps, where it counts the
+ * next level-1 block too.  So a batch takes at most 256 clones, and a
+ * transaction takes a further hold only while its holds count no more
+ * than 131752 bytes for each clone the batch may take, 33728512 bytes
+ * at most, see dsl_clonedup_batch_hold().  The first hold always goes
+ * in and counts at most 434688.
+ */
+static uint_t
+dsl_clonedup_batch_max(dsl_clonedup_t *dcl)
+{
+	uint64_t want = MAX(1, zfs_clonedup_apply_blocks_per_txg);
+	uint64_t ind = DMU_MAX_ACCESS >> (DN_MAX_INDBLKSHIFT + 1);
+	uint64_t room;
+
+	room = MIN(zfs_dirty_data_max / 4,
+	    dsl_pool_adjustedsize(dcl->dcl_dp,
+	    ZFS_SPACE_CHECK_NORMAL) / 64) /
+	    brt_sync_dirty_est(dcl->dcl_dp->dp_spa);
+	room = MIN(MAX(DCL_BATCH_MIN, room), ind);
+	return ((uint_t)MIN(want, room));
+}
+
+/*
+ * The memory dmu_tx_hold_clone_by_dnode() counts for a hold of blocks
+ * lo to hi of an object whose level-1 blocks map 1 << epbs blocks
+ * each: the dnode, the level-1 blocks from lo's to that of the block
+ * after hi, and a brt_entry_t for each block.
+ */
+static uint64_t
+dsl_clonedup_hold_mem(uint_t epbs, uint64_t lo, uint64_t hi)
+{
+	uint64_t nl1 = ((hi + 1) >> epbs) - (lo >> epbs) + 1;
+
+	return (DNODE_MIN_SIZE + (nl1 << (epbs + SPA_BLKPTRSHIFT)) +
+	    (hi - lo + 1) * sizeof (brt_entry_t));
+}
+
+static void
+dsl_clonedup_batch_init(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	uint_t nb;
+
+	b->dcb_max = dsl_clonedup_batch_max(dcl);
+	b->dcb_count = 0;
+	b->dcb_ndst = 0;
+	b->dcb_pend = vmem_alloc(sizeof (*b->dcb_pend) * b->dcb_max,
+	    KM_SLEEP);
+	b->dcb_dsts = vmem_alloc(sizeof (*b->dcb_dsts) * b->dcb_max,
+	    KM_SLEEP);
+	b->dcb_dstobj = vmem_alloc(sizeof (*b->dcb_dstobj) *
+	    b->dcb_max, KM_SLEEP);
+	nb = 64;
+	while (nb < b->dcb_max)
+		nb <<= 1;
+	b->dcb_dstmask = nb - 1;
+	b->dcb_dsthash = vmem_zalloc(sizeof (*b->dcb_dsthash) * nb,
+	    KM_SLEEP);
+	b->dcb_dstnext = vmem_alloc(sizeof (*b->dcb_dstnext) *
+	    b->dcb_max, KM_SLEEP);
+}
+
+static void
+dsl_clonedup_batch_fini(dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+
+	if (b->dcb_pend != NULL)
+		vmem_free(b->dcb_pend,
+		    sizeof (*b->dcb_pend) * b->dcb_max);
+	if (b->dcb_dsts != NULL)
+		vmem_free(b->dcb_dsts,
+		    sizeof (*b->dcb_dsts) * b->dcb_max);
+	if (b->dcb_dstobj != NULL)
+		vmem_free(b->dcb_dstobj,
+		    sizeof (*b->dcb_dstobj) * b->dcb_max);
+	if (b->dcb_dsthash != NULL)
+		vmem_free(b->dcb_dsthash,
+		    sizeof (*b->dcb_dsthash) * (b->dcb_dstmask + 1));
+	if (b->dcb_dstnext != NULL)
+		vmem_free(b->dcb_dstnext,
+		    sizeof (*b->dcb_dstnext) * b->dcb_max);
+	b->dcb_pend = NULL;
+	b->dcb_dsts = NULL;
+	b->dcb_dstobj = NULL;
+	b->dcb_dsthash = NULL;
+	b->dcb_dstnext = NULL;
+	b->dcb_dstmask = 0;
+	b->dcb_max = 0;
+	b->dcb_count = 0;
+	b->dcb_ndst = 0;
+}
+
+/*
+ * dmu_tx_assign() found a quota, or the pool, out of room.  Its test
+ * leaves out the transaction's own reservation, so a smaller batch
+ * would fail the same way, as would zfs_clone_range().  Skip the
+ * clones, and mark them dropped the way a failed verify does.
+ */
+static void
+dsl_clonedup_batch_refuse(dsl_clonedup_worker_t *w,
+    dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+
+	for (uint_t i = 0; i < b->dcb_count; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+
+		if (!pd->dcp_drop) {
+			pd->dcp_drop = B_TRUE;
+			st->s_policy++;
+		}
+	}
+}
+
+/*
+ * Whether dmu_tx_assign() would find no room for a batch of clones
+ * into os.  A dry run assigns no tx, so this makes the test
+ * dsl_dir_tempreserve_space() makes on a quiet pool.  A refquota, or
+ * a quota on the way up, is already reached, or the pool's unreserved
+ * space is used up.  A real run then skips the batch's clones, see
+ * dsl_clonedup_batch_refuse().
+ */
+static boolean_t
+dsl_clonedup_dry_full(dsl_clonedup_t *dcl, objset_t *os)
+{
+	dsl_dataset_t *ds = dmu_objset_ds(os);
+	uint64_t used;
+	uint64_t rsrv;
+
+	if (dsl_dataset_check_quota(ds, B_TRUE, 1, 0, &used,
+	    &rsrv) == EDQUOT)
+		return (B_TRUE);
+	for (dsl_dir_t *d = ds->ds_dir; d != NULL;
+	    d = d->dd_parent) {
+		uint64_t quota = dsl_dir_phys(d)->dd_quota;
+
+		if (d != ds->ds_dir) {
+			mutex_enter(&d->dd_lock);
+			used = dsl_dir_phys(d)->dd_used_bytes;
+			mutex_exit(&d->dd_lock);
+		}
+		if (d->dd_parent == NULL) {
+			uint64_t avail = dsl_pool_unreserved_space(
+			    dcl->dcl_dp, ZFS_SPACE_CHECK_NORMAL);
+
+			if (quota == 0 || avail < quota)
+				quota = avail;
+		}
+		if (quota != 0 && used >= quota)
+			return (B_TRUE);
+		/* a reservation keeps the parent out of it */
+		if ((d == ds->ds_dir && rsrv != 0) ||
+		    dsl_dir_phys(d)->dd_reserved > used)
+			break;
+	}
+	return (B_FALSE);
+}
+
+/*
+ * Check and finish, in tx, the pairs the verify kept that tx holds:
+ * every one on the first round, and on the second those whose lock
+ * the first found taken.  Each pair takes its destination's range
+ * lock on its own, as a writer, for just its checks and its clone, so
+ * a reader of the block waits for one clone at most.  A lock somebody
+ * holds is tried again a few times, see ZCD_LOCK_TRIES, and a pair
+ * that still misses it waits for the second round, which comes once
+ * tx has committed, and on the second round it is busy.  *nretryp
+ * counts the pairs left for it, and every other pair the round
+ * reaches is done.  A pair whose block a clone in a later txg
+ * references counts as one whose lock was taken, see
+ * dsl_clonedup_tx_late().  A pair whose block a clone references
+ * under its old DVA is stale, see dsl_clonedup_old_cloned().
+ * A dry run passes no tx, finishes every pair of the round and takes
+ * the lock as a reader.  It skips dsl_clonedup_tx_late(), which needs
+ * tx's txg, and looks for a clone under the old DVA in the BRT alone.
+ * It makes every other check a real run makes here, counts what a
+ * real run would finish, and writes nothing.
+ */
+static void
+dsl_clonedup_batch_finish(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint_t n, dmu_tx_t *tx,
+    boolean_t retry, uint_t *nretryp, dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	uint_t naps = ZCD_LOCK_NAPS;
+	boolean_t closed = B_FALSE;
+	int lerr;
+	/*
+	 * The apply hands destinations that share a source to the
+	 * batch together, so read and check that source once for the
+	 * run of them instead of once per destination.  A writer
+	 * that changes the source after the check does so in this
+	 * txg or a later one, which the clone is safe from, see
+	 * zfs_clonedup_src_validate().
+	 */
+	blkptr_t sval;
+	zfs_clonedup_result_t sres = ZCR_ERROR;
+	uint64_t sobj = 0;
+	uint64_t sblkid = 0;
+	boolean_t shave = B_FALSE;
+	uint64_t prev_snap;
+	int err = 0;
+
+	/*
+	 * Whether a snapshot holds a destination's old block, decided
+	 * as dsl_dataset_block_kill() will decide it, from the
+	 * dataset's last snapshot as it is now.  The walk's answer
+	 * misses a snapshot taken since, and the pair counts as
+	 * stale.  A run has waited for every snapshot that has passed
+	 * its check before its txg, see dsl_clonedup_batch_flush(),
+	 * and a dry run takes the answer as it stands.
+	 */
+	*nretryp = 0;
+	prev_snap = dsl_dataset_phys(
+	    dmu_objset_ds(b->dcb_os))->ds_prev_snap_txg;
+	for (uint_t i = 0; i < n; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+		zfs_clonedup_result_t res;
+		void *lock;
+
+		if (pd->dcp_drop || (retry && !pd->dcp_retry) ||
+		    (tx != NULL && !pd->dcp_held))
+			continue;
+		if (dsl_clonedup_stale(dcl, w))
+			break;
+		lerr = zfs_clonedup_dst_lock_tries(pd->dcp_dst,
+		    pd->dcp_blkid, pd->dcp_blksz, tx != NULL, &naps,
+		    &lock);
+		if (lerr == 0)
+			dsl_clonedup_dst_remap(pd);
+		if (lerr == 0 && tx != NULL && lock != NULL &&
+		    dsl_clonedup_tx_late(tx, &pd->dcp_dbp, &closed)) {
+			zfs_clonedup_dst_unlock(lock);
+			lerr = SET_ERROR(EAGAIN);
+		}
+		if (lerr != 0) {
+			if (retry) {
+				pd->dcp_drop = B_TRUE;
+				st->s_busy++;
+			} else {
+				pd->dcp_retry = B_TRUE;
+				(*nretryp)++;
+			}
+			continue;
+		}
+		pd->dcp_drop = B_TRUE;
+		if (dsl_clonedup_old_cloned(tx, pd)) {
+			st->s_stale++;
+			goto next;
+		}
+		if (BP_GET_BIRTH(&pd->dcp_dbp) <= prev_snap) {
+			st->s_stale++;
+			goto next;
+		}
+		if (!shave || pd->dcp_sobject != sobj ||
+		    pd->dcp_sblkid != sblkid) {
+			err = zfs_clonedup_src_validate(b->dcb_sos,
+			    pd->dcp_sobject, pd->dcp_sblkid,
+			    &pd->dcp_sbp, &sval, &sres);
+			if (err != 0)
+				sres = ZCR_ERROR;
+			sobj = pd->dcp_sobject;
+			sblkid = pd->dcp_sblkid;
+			shave = B_TRUE;
+		}
+		if (sres != ZCR_APPLIED) {
+			res = sres;
+		} else {
+			err = zfs_clonedup_dst_finish(pd->dcp_dst,
+			    pd->dcp_blkid, &pd->dcp_dbp, b->dcb_sos,
+			    pd->dcp_sobject, pd->dcp_sblkid,
+			    &pd->dcp_sbp, &sval, tx, &res);
+			if (err == EPERM || err == EROFS) {
+				st->s_policy++;
+				goto next;
+			}
+		}
+		switch (res) {
+		case ZCR_APPLIED:
+			st->s_applied++;
+			st->s_saved += pd->dcp_dasize;
+			if (tx != NULL)
+				DCL_BUMP(dcl, DCK_CLONES, 1);
+			break;
+		case ZCR_SRC_STALE:
+		case ZCR_DST_STALE:
+			st->s_stale++;
+			break;
+		case ZCR_SRC_DIRTY:
+		case ZCR_DST_DIRTY:
+			st->s_dirty++;
+			break;
+		default:
+			ASSERT3U(res, ==, ZCR_ERROR);
+			st->s_other++;
+			break;
+		}
+		if (res != ZCR_APPLIED) {
+			dsl_clonedup_loc_t sl = { b->dcb_srcobj,
+			    pd->dcp_sobject, pd->dcp_sblkid };
+
+			dsl_clonedup_dbg(dcl, "apply", b->dcb_dsobj,
+			    pd->dcp_dobject, pd->dcp_blkid, &sl, err,
+			    res);
+		}
+next:
+		zfs_clonedup_dst_unlock(lock);
+	}
+}
+
+/*
+ * Hold in tx what the live pairs of the batch write.  The pairs
+ * that share a destination object and an indirect block get one
+ * hold, over the blocks from the lowest pair's to the highest's.
+ * A hold counts its indirect block and the dnode at the pool's
+ * inflation, and the root keeps that reserved from the assign to
+ * the commit, so a hold for each pair would reserve them once per
+ * pair.  The first hold always goes in, and a further one only
+ * while the holds, with it, count no more than 131752 bytes of
+ * memory for each clone the batch may take, see
+ * dsl_clonedup_batch_max().  Returns B_TRUE when that leaves a live
+ * pair without a hold.
+ */
+static boolean_t
+dsl_clonedup_batch_hold(dsl_clonedup_batch_t *b, uint_t n,
+    boolean_t retry, dmu_tx_t *tx)
+{
+	uint64_t max = b->dcb_max * (DNODE_MIN_SIZE +
+	    (1ULL << DN_MAX_INDBLKSHIFT) + sizeof (brt_entry_t));
+	uint64_t mem = 0;
+
+	for (uint_t i = 0; i < n; i++)
+		b->dcb_pend[i].dcp_held = B_FALSE;
+	for (uint_t i = 0; i < n; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+		uint64_t lo = pd->dcp_blkid;
+		uint64_t hi = lo;
+		uint64_t cnt = 0;
+		uint64_t m;
+		uint_t shift;
+
+		if (pd->dcp_held || pd->dcp_drop ||
+		    pd->dcp_retry != retry)
+			continue;
+		shift = zfs_clonedup_dst_epbs(pd->dcp_dst);
+		for (uint_t j = i; j < n; j++) {
+			dsl_clonedup_pend_t *q = &b->dcb_pend[j];
+
+			if (q->dcp_held || q->dcp_drop ||
+			    q->dcp_retry != retry ||
+			    q->dcp_dst != pd->dcp_dst ||
+			    q->dcp_blksz != pd->dcp_blksz ||
+			    (q->dcp_blkid >> shift) !=
+			    (pd->dcp_blkid >> shift))
+				continue;
+			lo = MIN(lo, q->dcp_blkid);
+			hi = MAX(hi, q->dcp_blkid);
+		}
+		m = dsl_clonedup_hold_mem(shift, lo, hi);
+		if (mem != 0 && mem + m > max)
+			return (B_TRUE);
+		for (uint_t j = i; j < n; j++) {
+			dsl_clonedup_pend_t *q = &b->dcb_pend[j];
+
+			if (q->dcp_held || q->dcp_drop ||
+			    q->dcp_retry != retry ||
+			    q->dcp_dst != pd->dcp_dst ||
+			    q->dcp_blksz != pd->dcp_blksz ||
+			    (q->dcp_blkid >> shift) !=
+			    (pd->dcp_blkid >> shift))
+				continue;
+			q->dcp_held = B_TRUE;
+			cnt++;
+		}
+		zfs_clonedup_dst_tx_hold(tx, pd->dcp_dst, lo,
+		    hi - lo + 1, cnt, pd->dcp_blksz);
+		mem += m;
+	}
+	return (B_FALSE);
+}
+
+/*
+ * Send every queued clone out in one transaction, or in more when
+ * their holds count more memory than one may take, see
+ * dsl_clonedup_batch_hold().  The wait for the previous txg, which
+ * keeps a writer that still holds it from freeing a source under us,
+ * is paid once per transaction, before the transaction
+ * takes any range lock.  The pairs whose lock was taken get a second
+ * transaction after the worker has waited for each holder with
+ * nothing held, for DCL_PASS_MS at most, see
+ * dsl_clonedup_lock_wait().  Anything that has moved is dropped; the
+ * next run finds the block again.  A worker asked to let go while it
+ * waits for a txg leaves the pairs it has not cloned as busy, see
+ * dsl_clonedup_wait_open().
+ */
+static void
+dsl_clonedup_batch_flush(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	dsl_clonedup_stats_t st = { 0 };
+	dsl_pool_t *dp = dcl->dcl_dp;
+	uint_t n = b->dcb_count;
+	uint64_t applied;
+	uint64_t txg = 0;
+	uint64_t wait;
+	dmu_tx_t *tx;
+	int err;
+
+	if (n == 0)
+		return;
+	ASSERT3P(b->dcb_sos, ==, w->dcw_src_os);
+	if (dsl_clonedup_stale(dcl, w))
+		goto release;
+
+	dsl_clonedup_batch_verify(dcl, w, &st);
+	n = b->dcb_count;
+	for (int round = 0; n != 0 && round < 2; round++) {
+		boolean_t retry = round != 0;
+		uint_t nretry = 0;
+		uint_t live = 0;
+		boolean_t more = B_FALSE;
+		uint_t nr;
+
+		if (dsl_clonedup_stale(dcl, w))
+			goto release;
+		if (retry && !dsl_clonedup_retry_wait(dcl, w, n,
+		    &nretry, &st)) {
+			st.s_busy += nretry;
+			goto release;
+		}
+		if (retry && nretry == 0)
+			break;
+		if (b->dcb_dryrun) {
+			if (!retry &&
+			    dsl_clonedup_dry_full(dcl, b->dcb_os))
+				dsl_clonedup_batch_refuse(w, &st);
+			dsl_clonedup_batch_finish(dcl, w, n, NULL,
+			    retry, &nretry, &st);
+			if (nretry == 0)
+				break;
+			continue;
+		}
+again:
+		for (;;) {
+			uint_t nheld = 0;
+
+			live = 0;
+			tx = dmu_tx_create(b->dcb_os);
+			more = dsl_clonedup_batch_hold(b, n, retry,
+			    tx);
+			for (uint_t i = 0; i < n; i++) {
+				dsl_clonedup_pend_t *pd =
+				    &b->dcb_pend[i];
+
+				if (pd->dcp_drop)
+					continue;
+				live++;
+				if (!pd->dcp_held)
+					continue;
+				nheld++;
+			}
+			err = dmu_tx_assign(tx, DMU_TX_WAIT);
+			if (err == 0) {
+				if (dsl_clonedup_pace(tx, nheld,
+				    &wait))
+					break;
+				if (wait == 0 ||
+				    dsl_clonedup_wait_open(dcl, w,
+				    wait))
+					continue;
+				st.s_busy += live;
+				goto release;
+			}
+			dmu_tx_abort(tx);
+			if (err != EDQUOT && err != ENOSPC)
+				st.s_other += live;
+			else
+				dsl_clonedup_batch_refuse(w, &st);
+			goto release;
+		}
+		txg = dmu_tx_get_txg(tx);
+		if (!dsl_clonedup_wait_synced(dcl, w, txg - 1)) {
+			dmu_tx_commit(tx);
+			st.s_busy += live;
+			goto release;
+		}
+		err = txg_wait_synced_flags(dp, txg - 1,
+		    TXG_WAIT_SUSPEND);
+		if (err != 0) {
+			dmu_tx_commit(tx);
+			st.s_other += live;
+			goto release;
+		}
+		if (dsl_clonedup_stale(dcl, w)) {
+			dmu_tx_commit(tx);
+			goto release;
+		}
+		applied = st.s_applied;
+		dsl_clonedup_batch_finish(dcl, w, n, tx, retry,
+		    &nr, &st);
+		dmu_tx_commit(tx);
+		if (st.s_applied != applied)
+			DCL_BUMP(dcl, DCK_BATCHES, 1);
+		nretry += nr;
+		if (more && !dsl_clonedup_stale(dcl, w))
+			goto again;
+		if (nretry == 0)
+			break;
+	}
+release:
+	for (uint_t i = 0; i < n; i++)
+		zfs_clonedup_src_rele(b->dcb_pend[i].dcp_sref);
+	dsl_clonedup_src_unpin(w);
+	for (uint_t i = 0; i < b->dcb_ndst; i++)
+		zfs_clonedup_dst_close(b->dcb_dsts[i]);
+	if (b->dcb_ndst != 0) {
+		memset(b->dcb_dsthash, 0,
+		    sizeof (*b->dcb_dsthash) * (b->dcb_dstmask + 1));
+	}
+	b->dcb_ndst = 0;
+	b->dcb_count = 0;
+	dsl_clonedup_read_end(dcl, w);
+	dsl_clonedup_stats_fold(dcl, w, &st);
+}
+
+/*
+ * Whether a clone of sbp over dbp keeps every copy of dbp's data.
+ * The group key holds the DVA count, and the DVAs of a gang block are
+ * those of its gang header, which can have one copy more than the
+ * data.  A block that is not a gang block holds its data in every
+ * DVA, so it has as many copies as any block of its group.  A gang
+ * block may have fewer, so it serves only a block with one copy of
+ * its data: one with a single DVA, or a gang block whose DVA[1] holds
+ * a gang header alone, which its asize shows.
+ */
+static boolean_t
+dsl_clonedup_copies_kept(dsl_clonedup_t *dcl, const blkptr_t *sbp,
+    const blkptr_t *dbp)
+{
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+	const dva_t *dva = &dbp->blk_dva[1];
+	boolean_t one;
+	vdev_t *vd;
+
+	if (!BP_IS_GANG(sbp) || BP_GET_NDVAS(dbp) == 1)
+		return (B_TRUE);
+	if (!BP_IS_GANG(dbp))
+		return (B_FALSE);
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	vd = vdev_lookup_top(spa, DVA_GET_VDEV(dva));
+	one = vd != NULL &&
+	    DVA_GET_ASIZE(dva) == vdev_gang_header_asize(vd);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+	return (one);
+}
+
+/*
+ * Queue the block.  This takes no range lock: the verify pass and the
+ * clone each lock a pair for themselves, see
+ * dsl_clonedup_batch_verify() and dsl_clonedup_batch_finish(), so a
+ * batch that fills keeps nobody off its blocks.  The checks made here
+ * leave out early the pairs that would not get that far.
+ */
+static int
+dsl_clonedup_batch_add(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    zfs_clonedup_dst_t *dst, uint64_t dsobj, uint64_t srcobj,
+    objset_t *sos, uint64_t object, uint64_t blkid, uint64_t blksz,
+    const blkptr_t *dexp, const blkptr_t *sexp, uint64_t sobject,
+    uint64_t sblkid, uint64_t dasize, boolean_t trusted,
+    boolean_t dryrun, const dva_t *odva, zfs_clonedup_result_t *resp)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	dsl_clonedup_pend_t *pd;
+	boolean_t window = B_FALSE;
+	void *sref = NULL;
+	int err;
+
+again:
+	if (b->dcb_count == 0 && w->dcw_spin == NULL) {
+		err = zfs_clonedup_src_pin(sos, dst, &w->dcw_spin);
+		if (err != 0 && ((err != EBUSY && err != EALREADY) ||
+		    !trusted))
+			return (err);
+	}
+	err = zfs_clonedup_dst_clone_check(dst, sos);
+	if (err == 0 && !dsl_clonedup_copies_kept(dcl, sexp, dexp))
+		err = SET_ERROR(EXDEV);
+	if (err != 0)
+		return (err);
+	err = zfs_clonedup_dst_check(dst, blkid, dexp, B_FALSE, resp);
+	if (err != 0 || *resp != ZCR_QUEUED)
+		return (err);
+	if (!trusted) {
+		err = zfs_clonedup_src_ref(w->dcw_spin, dst, sos,
+		    sobject, sblkid, sexp, &sref, &window, resp);
+		/*
+		 * The batch began with no pin on its source, and the
+		 * source has been mounted or opened since.  The pin
+		 * that locks such a source is taken for a whole
+		 * batch, so send this one and start another.
+		 */
+		if (err == EBUSY && b->dcb_count > 0 &&
+		    w->dcw_spin == NULL) {
+			dsl_clonedup_batch_flush(dcl, w);
+			goto again;
+		}
+		if (err != 0 || *resp != ZCR_QUEUED)
+			return (err);
+		if (window && w->dcw_queued_src != srcobj &&
+		    !dsl_clonedup_read_begin(dcl, w, srcobj))
+			return (SET_ERROR(EALREADY));
+	}
+
+	if (b->dcb_count == 0) {
+		b->dcb_dsobj = dsobj;
+		b->dcb_srcobj = srcobj;
+		b->dcb_os = zfs_clonedup_dst_objset(dst);
+		b->dcb_sos = sos;
+		b->dcb_dryrun = dryrun;
+		b->dcb_window = B_FALSE;
+	}
+	b->dcb_window |= window;
+	pd = &b->dcb_pend[b->dcb_count++];
+	pd->dcp_dst = dst;
+	pd->dcp_lock = NULL;
+	pd->dcp_sref = sref;
+	pd->dcp_blkid = blkid;
+	pd->dcp_blksz = blksz;
+	pd->dcp_dobject = object;
+	pd->dcp_dbp = *dexp;
+	if (odva != NULL)
+		pd->dcp_odva = *odva;
+	else
+		memset(&pd->dcp_odva, 0, sizeof (pd->dcp_odva));
+	pd->dcp_sobject = sobject;
+	pd->dcp_sblkid = sblkid;
+	pd->dcp_sbp = *sexp;
+	pd->dcp_dasize = dasize;
+	pd->dcp_trusted = trusted;
+	pd->dcp_drop = B_FALSE;
+	pd->dcp_locked = B_FALSE;
+	pd->dcp_retry = B_FALSE;
+	pd->dcp_waits = 0;
+	pd->dcp_sabd = pd->dcp_dabd = NULL;
+	*resp = ZCR_QUEUED;
+
+	if (b->dcb_count >= b->dcb_max)
+		dsl_clonedup_batch_flush(dcl, w);
+	return (0);
+}
+
+/*
+ * The scan saw this block, but the object may have been truncated or
+ * rewritten smaller since.  dmu_read_l0_bps() does not tolerate an
+ * offset past the end of an object: it reaches zfs_panic_recover(),
+ * which panics on a default system.  Bound every read by what the
+ * object holds now, sources and destinations alike: a file rewritten
+ * smaller keeps a length the destination checks pass, while its one
+ * block is no longer the size the scan recorded.
+ */
+int
+dsl_clonedup_src_in_range(objset_t *os, uint64_t object,
+    uint64_t blkid, uint64_t blksz)
+{
+	dmu_object_info_t doi;
+	int err;
+
+	err = dmu_object_info(os, object, &doi);
+	if (err != 0)
+		return (err);
+	if (doi.doi_data_block_size != blksz ||
+	    (blkid + 1) * blksz > doi.doi_max_offset)
+		return (SET_ERROR(ESTALE));
+	return (0);
+}
+
+/* Whether a worker other than w holds dsobj as a destination. */
+static boolean_t
+dsl_clonedup_sibling_dst(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t dsobj)
+{
+	boolean_t held = B_FALSE;
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+		dsl_clonedup_worker_t *o = dcl->dcl_workers[i];
+
+		if (o != NULL && o != w && o->dcw_held_dst == dsobj)
+			held = B_TRUE;
+	}
+	mutex_exit(&dcl->dcl_yield_lock);
+	return (held);
+}
+
+/*
+ * Wait until no other worker holds dsobj as a destination, a nap at
+ * a time, or until the worker must let go or the run stops.
+ */
+static void
+dsl_clonedup_sibling_wait(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint64_t dsobj)
+{
+	while (dsl_clonedup_sibling_dst(dcl, w, dsobj) &&
+	    !dsl_clonedup_let_go(dcl, w) &&
+	    !dsl_clonedup_stop(dcl, dcl->dcl_zthr))
+		delay(MAX(1, MSEC_TO_TICK(DCL_BUDGET_NAP_MS)));
+}
+
+/*
+ * The sleep of zfs_clonedup_apply_txg_delay, in naps of
+ * DCL_BUDGET_NAP_MS to DCL_DELAY_NAP_MS, so that a test that lowers
+ * the tunable lets the worker go within a nap.
+ */
+#define	DCL_DELAY_NAP_MS	100
+
+static void
+dsl_clonedup_txg_delay(void)
+{
+	hrtime_t start = gethrtime();
+	hrtime_t want = MSEC2NSEC(zfs_clonedup_apply_txg_delay);
+	hrtime_t left;
+
+	for (;;) {
+		uint_t ms = zfs_clonedup_apply_txg_delay;
+
+		want = MIN(want, MSEC2NSEC(ms));
+		left = want - (gethrtime() - start);
+		if (left <= 0)
+			break;
+		left = MIN(MAX(left, MSEC2NSEC(DCL_BUDGET_NAP_MS)),
+		    MSEC2NSEC(DCL_DELAY_NAP_MS));
+		delay(MAX(1, MSEC_TO_TICK(NSEC2MSEC(left))));
+	}
+}
+
+/* Count a source that failed, under the reason it failed for. */
+static void
+dsl_clonedup_count_lost(dsl_clonedup_stats_t *st, int err)
+{
+	if (err == EAGAIN)
+		st->s_dirty++;
+	else if (err == EINTR || err == EBUSY)
+		st->s_busy++;
+	else if (dsl_clonedup_err_moved(err))
+		st->s_stale++;
+	else
+		st->s_other++;
+}
+
+static void
+dsl_clonedup_group_process(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dsl_clonedup_group_t *g,
+    boolean_t dryrun, dsl_clonedup_stats_t *acc, zthr_t *zthr)
+{
+	dsl_clonedup_stats_t st = { 0 };
+	dsl_clonedup_src_t src;
+	objset_t *sos;
+	blkptr_t sbp;
+	blkptr_t dbp;
+	uint64_t sblksz;
+	boolean_t counted = g->g_counted;
+	boolean_t trusted;
+	boolean_t moved = B_FALSE;
+	uint_t start = 0;
+	int tier = 0;
+	int used;
+	size_t nb;
+	int lost = 0;
+	int err;
+
+again:
+	if (start >= g->g_count)
+		goto out;
+	used = dsl_clonedup_group_choose_src(w, g, start, tier, &src);
+	sblksz = (uint64_t)src.dcs_blkszsec << SPA_MINBLOCKSHIFT;
+
+	if (w->dcw_batch.dcb_count > 0 &&
+	    w->dcw_batch.dcb_srcobj != src.dcs_objset)
+		dsl_clonedup_batch_flush(dcl, w);
+	err = dsl_clonedup_src_hold(dcl, w, src.dcs_objset, &sos);
+	if (err == ERESTART) {
+		dsl_clonedup_yield_release(dcl, w);
+		goto again;
+	}
+	if (err == 0)
+		err = dsl_clonedup_src_in_range(sos, src.dcs_object,
+		    src.dcs_blkid, sblksz);
+	if (err == 0) {
+		nb = 1;
+		err = dmu_read_l0_bps(sos, src.dcs_object,
+		    src.dcs_blkid * sblksz, sblksz, &sbp, &nb);
+		if (err == 0 && (nb != 1 ||
+		    !dsl_clonedup_bp_matches(&sbp, &src.dcs_dva,
+		    src.dcs_birth)))
+			err = SET_ERROR(ESTALE);
+	}
+	if (err != 0) {
+		/* try the next tier, then the next entry */
+		w->dcw_group_src_valid = B_FALSE;
+		if (used < 3) {
+			lost = err;
+			tier = used + 1;
+			goto again;
+		}
+		dsl_clonedup_group_drop_src(g, start, &src);
+		dsl_clonedup_count_lost(&st, err);
+		if (++start < g->g_count)
+			goto again;
+		goto out;
+	}
+
+	for (uint_t i = start; i < g->g_count &&
+	    !dsl_clonedup_stale(dcl, w);
+	    i++) {
+		dsl_clonedup_entry_t *e = g->g_entries[i];
+		uint64_t dasize = 0;
+		uint64_t dblksz =
+		    (uint64_t)e->dce_blkszsec << SPA_MINBLOCKSHIFT;
+		uint64_t dsobj = e->dce_objset;
+		dsl_clonedup_dsinfo_t di;
+		zfs_clonedup_dst_t *dst;
+		zfs_clonedup_result_t res;
+
+redo:
+		/* count what a stop leaves as skipped */
+		if (dsl_clonedup_stop(dcl, zthr)) {
+			if (!DVA_EQUAL(&e->dce_dva, &src.dcs_dva) ||
+			    e->dce_birth != src.dcs_birth)
+				st.s_busy++;
+			else if (lost != 0)
+				g->g_lost = lost;
+			continue;
+		}
+		if (dsl_clonedup_let_go(dcl, w) ||
+		    w->dcw_src_ds == NULL) {
+			dsl_clonedup_batch_flush(dcl, w);
+			dsl_clonedup_yield_release(dcl, w);
+			err = dsl_clonedup_src_hold(dcl, w,
+			    src.dcs_objset, &sos);
+			if (err == ERESTART) {
+				dsl_clonedup_yield_release(dcl, w);
+				goto redo;
+			}
+			if (err != 0) {
+				/* source dataset gone: re-pick */
+				w->dcw_group_src_valid = B_FALSE;
+				lost = err;
+				start = i;
+				tier = 2;
+				goto again;
+			}
+		}
+		if (DVA_EQUAL(&e->dce_dva, &src.dcs_dva) &&
+		    e->dce_birth == src.dcs_birth) {
+			if (lost != 0)
+				g->g_lost = lost;
+			continue;
+		}
+		/*
+		 * The order pass keeps such a copy out of the apply
+		 * tree.  So src replaced a stale source, and e counts
+		 * as a copy whose source failed.
+		 */
+		if (dsl_clonedup_src_keeps(&src, e)) {
+			g->g_lost = SET_ERROR(ESTALE);
+			continue;
+		}
+		if (dsl_clonedup_ds_info(dcl, w, dsobj, &di) != 0) {
+			st.s_stale++;
+			continue;
+		}
+		if (di.di_snapshot || di.di_mode != ZFS_CLONEDUP_ON ||
+		    di.di_inconsistent) {
+			st.s_policy++;
+			continue;
+		}
+
+		err = dsl_clonedup_dst_hold(dcl, w, dsobj,
+		    e->dce_object, &dst);
+		if (err == ERESTART) {
+			dsl_clonedup_yield_release(dcl, w);
+			goto redo;
+		}
+		/* EINTR is a stop, counted as busy as at redo */
+		if (err == EBUSY || err == EINTR || err == EAGAIN ||
+		    err == EDEADLK) {
+			st.s_busy++;
+			continue;
+		}
+		if (err == EROFS || err == EPERM) {
+			st.s_policy++;
+			continue;
+		}
+		if (err != 0 && !dsl_clonedup_err_moved(err)) {
+			st.s_other++;
+			continue;
+		}
+		if (err != 0) {
+			st.s_stale++;
+			continue;
+		}
+		if (!zfs_clonedup_dst_exclusive(dst)) {
+			mutex_enter(&dcl->dcl_lock);
+			w->dcw_claim_dst = 0;
+			mutex_exit(&dcl->dcl_lock);
+		}
+		if (w->dcw_src_ds == NULL) {
+			err = dsl_clonedup_src_hold(dcl, w,
+			    src.dcs_objset, &sos);
+			if (err == ERESTART) {
+				dsl_clonedup_yield_release(dcl, w);
+				goto redo;
+			}
+			if (err != 0) {
+				w->dcw_group_src_valid = B_FALSE;
+				lost = err;
+				start = i;
+				tier = 2;
+				goto again;
+			}
+		}
+
+		nb = 1;
+		err = dsl_clonedup_src_in_range(
+		    zfs_clonedup_dst_objset(dst), e->dce_object,
+		    e->dce_blkid, dblksz);
+		if (err != 0) {
+			if (!dsl_clonedup_err_moved(err))
+				st.s_other++;
+			else
+				st.s_stale++;
+			continue;
+		}
+		err = dmu_read_l0_bps(zfs_clonedup_dst_objset(dst),
+		    e->dce_object, e->dce_blkid * dblksz, dblksz,
+		    &dbp, &nb);
+		if (err == EAGAIN) {
+			st.s_dirty++;
+			continue;
+		}
+		if (err != 0 && !dsl_clonedup_err_moved(err)) {
+			st.s_other++;
+			continue;
+		}
+		if (err != 0 || nb != 1 ||
+		    !dsl_clonedup_dst_is(dcl, e, &dbp, &moved)) {
+			st.s_stale++;
+			continue;
+		}
+		if (zfs_dedupe_bp_same_block(&dbp, &sbp))
+			continue;
+		/* the first destination with work counts the group */
+		g->g_live = B_TRUE;
+		if (!counted) {
+			st.s_groups++;
+			counted = B_TRUE;
+		}
+		/*
+		 * The clone installs the source bp whole.  Both
+		 * pointers are the blocks the walk saw, and the group
+		 * key holds their DVA count, so the counts match.
+		 */
+		ASSERT3U(BP_GET_NDVAS(&sbp), ==, BP_GET_NDVAS(&dbp));
+		/*
+		 * A redirect frees what the destination block
+		 * occupies on disk across all its copies, not the
+		 * record size it presents.  On a compressed dataset
+		 * the two differ by the compression ratio.  A block
+		 * that several references share counts once, at the
+		 * first of them.
+		 */
+		if (!(e->dce_flags & DCE_F_REPEAT))
+			dasize = BP_GET_ASIZE(&dbp);
+		trusted = zfs_dedupe_bp_provably_equal(&sbp, &dbp);
+
+		if (zfs_clonedup_apply_txg_delay != 0)
+			dsl_clonedup_txg_delay();
+
+		err = dsl_clonedup_batch_add(dcl, w, dst, dsobj,
+		    src.dcs_objset, sos, e->dce_object,
+		    e->dce_blkid, dblksz,
+		    &dbp, &sbp, src.dcs_object, src.dcs_blkid, dasize,
+		    trusted, dryrun, moved ? &e->dce_dva : NULL,
+		    &res);
+		if (err == EDEADLK) {
+			dsl_clonedup_dst_rele(dcl, w);
+			err = zfs_clonedup_src_pin(sos, NULL,
+			    &w->dcw_spin);
+			if (err == 0) {
+				w->dcw_spin_for = dsobj;
+				goto redo;
+			}
+			if (err != EALREADY) {
+				st.s_busy++;
+				continue;
+			}
+		}
+		/*
+		 * A source that another worker owns as a destination,
+		 * or that a batch would read with no owner while
+		 * another worker takes it, answers EALREADY.  That
+		 * worker is no outside operation, so wait for it to
+		 * let go of the source, and take the pair again.  Two
+		 * workers can each want the other's destination, so a
+		 * worker keeps its own during the wait only when the
+		 * source's dataset has the higher object number, and
+		 * lets go of it first otherwise.  A wait that keeps a
+		 * destination waits for a higher number, so such
+		 * waits form no cycle.
+		 */
+		if (err == EALREADY) {
+			dsl_clonedup_batch_flush(dcl, w);
+			if (src.dcs_objset <= dsobj)
+				dsl_clonedup_dst_rele(dcl, w);
+			DCL_BUMP(dcl, DCK_SIBLING_WAITS, 1);
+			dsl_clonedup_sibling_wait(dcl, w,
+			    src.dcs_objset);
+			goto redo;
+		}
+		if (err == EBUSY) {
+			st.s_busy++;
+			continue;
+		}
+		if (err == EPERM || err == EROFS || err == EDQUOT ||
+		    err == EXDEV) {
+			st.s_policy++;
+			continue;
+		}
+		if (err != 0) {
+			st.s_other++;
+			continue;
+		}
+		switch (res) {
+		case ZCR_QUEUED:
+			break;
+		case ZCR_SRC_STALE:
+		case ZCR_DST_STALE:
+			st.s_stale++;
+			break;
+		case ZCR_SRC_DIRTY:
+		case ZCR_DST_DIRTY:
+			st.s_dirty++;
+			break;
+		default:
+			ASSERT(0);
+			st.s_other++;
+			break;
+		}
+		if (res != ZCR_QUEUED) {
+			dsl_clonedup_loc_t sl = { src.dcs_objset,
+			    src.dcs_object, src.dcs_blkid };
+
+			dsl_clonedup_dbg(dcl, "apply", dsobj,
+			    e->dce_object, e->dce_blkid, &sl, err,
+			    res);
+		}
+	}
+
+out:
+	if (w->dcw_batch.dcb_count == 0) {
+		dsl_clonedup_dst_rele(dcl, w);
+		dsl_clonedup_src_unpin(w);
+	}
+	dsl_clonedup_stats_sum(acc, &st);
+}
+
+/* Does a neighbor of e in the apply tree have e's locator? */
+static boolean_t
+dsl_clonedup_loc_shared(avl_tree_t *t, dsl_clonedup_entry_t *e)
+{
+	dsl_clonedup_entry_t *n;
+
+	for (int i = 0; i < 2; i++) {
+		n = i == 0 ? AVL_PREV(t, e) : AVL_NEXT(t, e);
+		if (n != NULL && n->dce_objset == e->dce_objset &&
+		    n->dce_object == e->dce_object &&
+		    n->dce_blkid == e->dce_blkid)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+#define	DCL_KIND_GANG		0x01
+#define	DCL_KIND_SPECIAL	0x02
+#define	DCL_KIND_REMOVED	0x04
+#define	DCL_KIND_SEEN		0x08
+
+/*
+ * Note the best copy of g after src, across the takes of one group.
+ * The apply tries it for a copy whose source failed, before the copy
+ * itself, see dsl_clonedup_group_choose_src().
+ */
+static void
+dsl_clonedup_group_next(dsl_clonedup_worker_t *w,
+    const dsl_clonedup_group_t *g, const dsl_clonedup_src_t *src)
+{
+	dsl_clonedup_src_t *next = &w->dcw_group_next;
+	dsl_clonedup_src_t cand;
+
+	for (uint_t i = 0; i < g->g_count; i++) {
+		const dsl_clonedup_entry_t *e = g->g_entries[i];
+
+		if (DVA_EQUAL(&e->dce_dva, &src->dcs_dva) &&
+		    e->dce_birth == src->dcs_birth)
+			continue;
+		dsl_clonedup_entry_to_src(e, &cand);
+		if (next->dcs_birth == 0 ||
+		    dsl_clonedup_src_better(&cand, next))
+			*next = cand;
+	}
+}
+
+/*
+ * Note the kind of a copy that goes into the apply tree.  Copies of
+ * one kind serve each other, unless they are on a removing or
+ * indirect vdev.
+ */
+static void
+dsl_clonedup_group_kind(dsl_clonedup_worker_t *w,
+    const dsl_clonedup_entry_t *e)
+{
+	uint8_t kind = DCL_KIND_SEEN;
+
+	if (DVA_GET_GANG(&e->dce_dva))
+		kind |= DCL_KIND_GANG;
+	if (e->dce_flags & DCE_F_SPECIAL)
+		kind |= DCL_KIND_SPECIAL;
+	if (e->dce_flags & DCE_F_REMOVED)
+		kind |= DCL_KIND_REMOVED;
+	if (w->dcw_group_kind != 0 && (w->dcw_group_kind != kind ||
+	    (kind & DCL_KIND_REMOVED)))
+		w->dcw_group_mixed = B_TRUE;
+	w->dcw_group_kind = kind;
+}
+
+/*
+ * Whether the source of g's takes is still an entry in the index, as
+ * one that dsl_clonedup_group_live_src() picks is until its own take.
+ */
+static boolean_t
+dsl_clonedup_src_indexed(dsl_clonedup_t *dcl,
+    const dsl_clonedup_worker_t *w, const dsl_clonedup_group_t *g)
+{
+	const dsl_clonedup_src_t *s = &w->dcw_group_src;
+	dsl_clonedup_entry_t probe;
+	boolean_t in;
+
+	memset(&probe, 0, sizeof (probe));
+	probe.dce_key = g->g_key;
+	probe.dce_prop = g->g_prop;
+	probe.dce_dva = s->dcs_dva;
+	probe.dce_birth = s->dcs_birth;
+	probe.dce_objset = s->dcs_objset;
+	probe.dce_object = s->dcs_object;
+	probe.dce_blkid = s->dcs_blkid;
+	mutex_enter(&dcl->dcl_lock);
+	in = dcl->dcl_index_active &&
+	    avl_find(&dcl->dcl_index, &probe, NULL) != NULL;
+	mutex_exit(&dcl->dcl_lock);
+	return (in);
+}
+
+/*
+ * A copy whose source fails serves fewer copies than that source did
+ * when it is off the special class, a gang block or on a removing or
+ * indirect vdev.  If such a copy came first and became the source,
+ * the copies it cannot serve would keep blocks of their own.  So for
+ * a group whose copies in the apply tree differ so, keep the best
+ * copy after the decided source in the group's record.
+ */
+static void
+dsl_clonedup_group_keep_next(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, const dsl_clonedup_group_t *g)
+{
+	dsl_clonedup_gsrc_t *ngs;
+	dsl_clonedup_src_t *nn;
+	dsl_clonedup_gsrc_t probe;
+	dsl_clonedup_gsrc_t *gs;
+	avl_index_t where;
+
+	if (!w->dcw_group_mixed || w->dcw_group_next.dcs_birth == 0)
+		return;
+	if (dsl_clonedup_src_indexed(dcl, w, g))
+		return;
+	ngs = kmem_zalloc(sizeof (*ngs), KM_SLEEP);
+	ngs->dcg_key = g->g_key;
+	ngs->dcg_prop = g->g_prop;
+	nn = kmem_alloc(sizeof (*nn), KM_SLEEP);
+	probe.dcg_key = g->g_key;
+	probe.dcg_prop = g->g_prop;
+	mutex_enter(&dcl->dcl_lock);
+	if (w->dcw_gen == dcl->dcl_gen) {
+		gs = avl_find(&dcl->dcl_gsrc, &probe, &where);
+		if (gs == NULL) {
+			avl_insert(&dcl->dcl_gsrc, ngs, where);
+			dcl->dcl_mem_used += sizeof (*ngs);
+			gs = ngs;
+			ngs = NULL;
+		}
+		if (gs->dcg_next == NULL) {
+			gs->dcg_next = nn;
+			dcl->dcl_mem_used += sizeof (*nn);
+			nn = NULL;
+		}
+		*gs->dcg_next = w->dcw_group_next;
+		dsl_clonedup_mem_note(dcl);
+	}
+	mutex_exit(&dcl->dcl_lock);
+	if (ngs != NULL)
+		kmem_free(ngs, sizeof (*ngs));
+	if (nn != NULL)
+		kmem_free(nn, sizeof (*nn));
+}
+
+/*
+ * Every copy in a take is on a removing or indirect vdev, and no
+ * older block serves the take.  The index sorts a group by vdev, so
+ * the takes still to come can hold a live copy.  Make the best one
+ * the source, as tier 3 would if it shared this take.  The takes
+ * after this one find it cached.  B_FALSE says that the group has no
+ * such copy left, and the worker keeps that for its later takes.
+ */
+static boolean_t
+dsl_clonedup_group_live_src(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, const dsl_clonedup_group_t *g,
+    dsl_clonedup_src_t *src)
+{
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_entry_t *best = NULL;
+	dsl_clonedup_src_t cand;
+	dsl_clonedup_src_t live;
+
+	if (w->dcw_group_nolive)
+		return (B_FALSE);
+	memset(&live, 0, sizeof (live));
+	mutex_enter(&dcl->dcl_lock);
+	e = dcl->dcl_index_active && w->dcw_gen == dcl->dcl_gen ?
+	    avl_first(&dcl->dcl_index) : NULL;
+	for (; e != NULL && e->dce_key == g->g_key &&
+	    e->dce_prop == g->g_prop;
+	    e = AVL_NEXT(&dcl->dcl_index, e)) {
+		if (e->dce_flags & DCE_F_REMOVED)
+			continue;
+		dsl_clonedup_entry_to_src(e, &cand);
+		if (best == NULL ||
+		    dsl_clonedup_src_better(&cand, &live)) {
+			best = e;
+			live = cand;
+		}
+	}
+	mutex_exit(&dcl->dcl_lock);
+	if (best == NULL) {
+		w->dcw_group_nolive = B_TRUE;
+		return (B_FALSE);
+	}
+	*src = live;
+	w->dcw_group_src = live;
+	return (B_TRUE);
+}
+
+/*
+ * Note s in w->dcw_group_spec if it is a live copy on the special
+ * class that outranks the one noted, see dsl_clonedup_group_spec().
+ * DCE_F_KEPT there says that removed copies went onto it.
+ */
+static void
+dsl_clonedup_spec_note(dsl_clonedup_worker_t *w,
+    const dsl_clonedup_src_t *s)
+{
+	dsl_clonedup_src_t *c = &w->dcw_group_spec;
+
+	if ((s->dcs_flags & (DCE_F_SPECIAL | DCE_F_REMOVED)) !=
+	    DCE_F_SPECIAL)
+		return;
+	if (c->dcs_birth == 0 || dsl_clonedup_src_better(s, c)) {
+		*c = *s;
+		c->dcs_flags &= ~DCE_F_KEPT;
+	}
+}
+
+/*
+ * A copy on a removing or indirect vdev never survives, and
+ * dsl_clonedup_src_keeps() leaves one on the special class out of a
+ * take whose src is off that class.  It goes instead onto the best
+ * live copy of the group on the special class that survives: one an
+ * earlier take kept or took as src, one this take keeps, or one
+ * still in the index, which dsl_clonedup_group_decide() then leaves
+ * in place.  The index is walked once a group.  That copy keeps its
+ * own block, so DCE_F_KEPT keeps the apply from punching it, and a
+ * later take goes onto it too, see dsl_clonedup_group_choose_src().
+ * B_FALSE says that the group has no such copy.
+ */
+static boolean_t
+dsl_clonedup_group_spec(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    const dsl_clonedup_group_t *g)
+{
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_src_t s;
+
+	if (!w->dcw_group_spec_walked) {
+		w->dcw_group_spec_walked = B_TRUE;
+		mutex_enter(&dcl->dcl_lock);
+		e = dcl->dcl_index_active &&
+		    w->dcw_gen == dcl->dcl_gen ?
+		    avl_first(&dcl->dcl_index) : NULL;
+		for (; e != NULL && e->dce_key == g->g_key &&
+		    e->dce_prop == g->g_prop;
+		    e = AVL_NEXT(&dcl->dcl_index, e)) {
+			dsl_clonedup_entry_to_src(e, &s);
+			dsl_clonedup_spec_note(w, &s);
+		}
+		mutex_exit(&dcl->dcl_lock);
+	}
+	if (w->dcw_group_spec.dcs_birth == 0)
+		return (B_FALSE);
+	w->dcw_group_spec.dcs_flags |= DCE_F_KEPT;
+	return (B_TRUE);
+}
+
+/*
+ * Decide one group's source and move its destinations into the apply
+ * tree.  The choice costs no I/O: the older block from phase two if
+ * the group has one and dsl_clonedup_src_serves() accepts it,
+ * otherwise the best of the group's own copies.  A copy that
+ * dsl_clonedup_src_keeps() names stays out of the apply tree.
+ * It is not validated here.  The apply reads its bp, and a group
+ * whose source has gone stale falls back to a live copy of its own,
+ * see dsl_clonedup_apply_one().
+ */
+static void
+dsl_clonedup_group_decide(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dsl_clonedup_group_t *g)
+{
+	dsl_clonedup_src_t src;
+	const dsl_clonedup_src_t *es;
+	boolean_t more = w->dcw_group_src_valid &&
+	    w->dcw_group_key == g->g_key &&
+	    w->dcw_group_prop == g->g_prop;
+
+	if (!more) {
+		memset(&w->dcw_group_next, 0,
+		    sizeof (w->dcw_group_next));
+		w->dcw_group_kind = 0;
+		w->dcw_group_mixed = B_FALSE;
+		w->dcw_group_nolive = B_FALSE;
+		memset(&w->dcw_group_spec, 0,
+		    sizeof (w->dcw_group_spec));
+		w->dcw_group_spec_walked = B_FALSE;
+	}
+	/*
+	 * A group larger than one take arrives once per take, and
+	 * every take must reach the same source or each keeps a
+	 * survivor of its own.  dsl_clonedup_group_choose_src()
+	 * caches the last source by key and prop for that.  The cache
+	 * is dropped at the end of the pass, not here.
+	 */
+	(void) dsl_clonedup_group_choose_src(w, g, 0, 0, &src);
+	if ((src.dcs_flags & DCE_F_REMOVED) &&
+	    !dsl_clonedup_group_live_src(dcl, w, g, &src))
+		return;
+	dsl_clonedup_group_next(w, g, &src);
+	dsl_clonedup_spec_note(w, &src);
+	for (uint_t i = 0; i < g->g_count; i++) {
+		dsl_clonedup_src_t s;
+
+		if (!dsl_clonedup_src_keeps(&src, g->g_entries[i]))
+			continue;
+		dsl_clonedup_entry_to_src(g->g_entries[i], &s);
+		dsl_clonedup_spec_note(w, &s);
+	}
+
+	for (uint_t i = 0; i < g->g_count; i++) {
+		dsl_clonedup_entry_t *e = g->g_entries[i];
+
+		if (DVA_EQUAL(&e->dce_dva, &src.dcs_dva) &&
+		    e->dce_birth == src.dcs_birth)
+			continue;
+		if (DVA_EQUAL(&e->dce_dva,
+		    &w->dcw_group_spec.dcs_dva) &&
+		    e->dce_birth == w->dcw_group_spec.dcs_birth)
+			continue;
+		es = &src;
+		if (dsl_clonedup_src_keeps(&src, e)) {
+			if (!(e->dce_flags & DCE_F_REMOVED) ||
+			    !dsl_clonedup_group_spec(dcl, w, g))
+				continue;
+			es = &w->dcw_group_spec;
+		}
+		dsl_clonedup_group_kind(w, e);
+		e->dce_src = kmem_alloc(sizeof (src), KM_SLEEP);
+		*e->dce_src = *es;
+		mutex_enter(&dcl->dcl_lock);
+		if (w->dcw_gen != dcl->dcl_gen) {
+			mutex_exit(&dcl->dcl_lock);
+			kmem_free(e->dce_src, sizeof (src));
+			e->dce_src = NULL;
+			break;
+		}
+		avl_add(&dcl->dcl_apply, e);
+		if (dsl_clonedup_loc_shared(&dcl->dcl_apply, e))
+			dcl->dcl_apply_shared++;
+		dcl->dcl_nentries++;
+		dcl->dcl_nsrc++;
+		dcl->dcl_mem_used += sizeof (*e) + sizeof (src);
+		dsl_clonedup_mem_note(dcl);
+		mutex_exit(&dcl->dcl_lock);
+		g->g_entries[i] = NULL;
+	}
+	dsl_clonedup_group_keep_next(dcl, w, g);
+}
+
+/*
+ * Empty the checksum-ordered index into the apply tree.  Runs once,
+ * before the first clone of the partition, and issues no I/O.
+ */
+static void
+dsl_clonedup_order_index(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, zthr_t *zthr)
+{
+	dsl_clonedup_group_t g;
+	dsl_clonedup_entry_t **buf;
+	uint_t bufmax = dsl_clonedup_group_max();
+
+	/*
+	 * One array serves every group this pass takes, instead of an
+	 * 8 KiB allocation per group across the whole index.  Nothing
+	 * here outlives the iteration.
+	 */
+	buf = kmem_alloc(bufmax * sizeof (*buf), KM_SLEEP);
+	/* the pass sets the total when it is done */
+	mutex_enter(&dcl->dcl_lock);
+	if (w->dcw_gen == dcl->dcl_gen)
+		dcl->dcl_apply_total = 0;
+	mutex_exit(&dcl->dcl_lock);
+	while (!dsl_clonedup_stop(dcl, zthr) &&
+	    dsl_clonedup_group_take(dcl, w, &g, buf, bufmax)) {
+		dsl_clonedup_group_decide(dcl, w, &g);
+		dsl_clonedup_group_free(&g);
+		mutex_enter(&dcl->dcl_lock);
+		if (dcl->dcl_apply_busy > 0)
+			dcl->dcl_apply_busy--;
+		if (w->dcw_gen != dcl->dcl_gen) {
+			mutex_exit(&dcl->dcl_lock);
+			break;
+		}
+		mutex_exit(&dcl->dcl_lock);
+	}
+	/*
+	 * A cancelled pass leaves the rest of the index where it is,
+	 * and the next run of the thread resumes it.  Marking it done
+	 * would strand every entry it has not reached.
+	 */
+	mutex_enter(&dcl->dcl_lock);
+	if (w->dcw_gen == dcl->dcl_gen) {
+		dcl->dcl_apply_ready = dcl->dcl_index_active &&
+		    avl_numnodes(&dcl->dcl_index) == 0;
+		/* only destinations are left, and none has applied */
+		if (dcl->dcl_apply_ready)
+			dcl->dcl_apply_total = dcl->dcl_nentries;
+		if (dcl->dcl_apply_ready &&
+		    dcl->dcl_apply_shared != 0) {
+			zfs_dbgmsg("clonedup: %s: %llu apply "
+			    "entries share a locator with another",
+			    spa_name(dcl->dcl_dp->dp_spa),
+			    (u_longlong_t)dcl->dcl_apply_shared);
+		}
+	}
+	mutex_exit(&dcl->dcl_lock);
+	w->dcw_group_src_valid = B_FALSE;
+	memset(&w->dcw_group_spec, 0, sizeof (w->dcw_group_spec));
+	w->dcw_group_spec_walked = B_FALSE;
+	kmem_free(buf, bufmax * sizeof (*buf));
+}
+
+static boolean_t
+dsl_clonedup_src_is(const dsl_clonedup_src_t *s, const dva_t *dva,
+    uint64_t birth)
+{
+	return (s->dcs_birth == birth && DVA_EQUAL(&s->dcs_dva, dva));
+}
+
+/*
+ * When the apply found e's source stale for an earlier copy of e's
+ * group, hand w the live copy that took its place, as the group
+ * source w tries first.  *tried gets that copy too, or a birth of 0.
+ * *next gets the group's dcg_next, or a birth of 0.
+ */
+static void
+dsl_clonedup_gsrc_get(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    const dsl_clonedup_entry_t *e, dsl_clonedup_src_t *tried,
+    dsl_clonedup_src_t *next)
+{
+	const dsl_clonedup_src_t *s = e->dce_src;
+	dsl_clonedup_gsrc_t probe;
+	dsl_clonedup_gsrc_t *gs;
+	dsl_clonedup_lost_t *lx;
+
+	memset(tried, 0, sizeof (*tried));
+	memset(next, 0, sizeof (*next));
+	w->dcw_group_src_valid = B_FALSE;
+	probe.dcg_key = e->dce_key;
+	probe.dcg_prop = e->dce_prop;
+	mutex_enter(&dcl->dcl_lock);
+	gs = w->dcw_gen == dcl->dcl_gen ?
+	    avl_find(&dcl->dcl_gsrc, &probe, NULL) : NULL;
+	if (gs != NULL && gs->dcg_next != NULL)
+		*next = *gs->dcg_next;
+	if (gs != NULL && (lx = gs->dcg_lost) != NULL &&
+	    dsl_clonedup_src_is(s, &lx->dcx_dva, lx->dcx_birth)) {
+		*tried = lx->dcx_src;
+		w->dcw_group_src = lx->dcx_src;
+		w->dcw_group_key = e->dce_key;
+		w->dcw_group_prop = e->dce_prop;
+		w->dcw_group_src_valid = B_TRUE;
+	}
+	mutex_exit(&dcl->dcl_lock);
+}
+
+/*
+ * Record what one apply of e showed about its group, and say whether
+ * to apply e again.  The first destination with work counts the
+ * group.  A source other than the decided one means the decided one
+ * was stale, and the copy the apply took instead serves the rest of
+ * the group.  That copy is the one dsl_clonedup_gsrc_get() handed
+ * out, the group's dcg_next, or e itself when no other copy worked.
+ * If another worker has since recorded a copy e did not try, e goes
+ * again, once.  So the group still ends up on one block, unless
+ * dcg_next has gone stale too and a copy that fell back to itself
+ * serves fewer copies than the decided source did.  An e on a
+ * removing or indirect vdev serves no other copy, so it is not
+ * recorded.  A record stays until the index goes, and the gen
+ * changes with it.
+ */
+static boolean_t
+dsl_clonedup_gsrc_put(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    const dsl_clonedup_entry_t *e, boolean_t live,
+    const dsl_clonedup_src_t *tried, boolean_t last)
+{
+	const dsl_clonedup_src_t *s = e->dce_src;
+	const dsl_clonedup_src_t *c = &w->dcw_group_src;
+	dsl_clonedup_gsrc_t probe;
+	dsl_clonedup_gsrc_t *gs;
+	dsl_clonedup_gsrc_t *ngs = NULL;
+	dsl_clonedup_lost_t *lx;
+	dsl_clonedup_lost_t *nlx = NULL;
+	avl_index_t where;
+	boolean_t lost;
+	boolean_t self;
+	boolean_t newer;
+	boolean_t again = B_FALSE;
+
+	lost = w->dcw_group_src_valid &&
+	    !dsl_clonedup_src_is(c, &s->dcs_dva, s->dcs_birth);
+	if (!lost && !live)
+		return (B_FALSE);
+	self = lost &&
+	    dsl_clonedup_src_is(c, &e->dce_dva, e->dce_birth);
+	if (lost)
+		nlx = kmem_zalloc(sizeof (*nlx), KM_SLEEP);
+
+	probe.dcg_key = e->dce_key;
+	probe.dcg_prop = e->dce_prop;
+	mutex_enter(&dcl->dcl_lock);
+	if (w->dcw_gen == dcl->dcl_gen &&
+	    avl_find(&dcl->dcl_gsrc, &probe, NULL) == NULL) {
+		mutex_exit(&dcl->dcl_lock);
+		ngs = kmem_zalloc(sizeof (*ngs), KM_SLEEP);
+		ngs->dcg_key = e->dce_key;
+		ngs->dcg_prop = e->dce_prop;
+		mutex_enter(&dcl->dcl_lock);
+	}
+	if (w->dcw_gen == dcl->dcl_gen) {
+		gs = avl_find(&dcl->dcl_gsrc, &probe, &where);
+		if (gs == NULL) {
+			ASSERT3P(ngs, !=, NULL);
+			avl_insert(&dcl->dcl_gsrc, ngs, where);
+			dcl->dcl_mem_used += sizeof (*ngs);
+			gs = ngs;
+			ngs = NULL;
+		}
+		if (live && !gs->dcg_counted) {
+			gs->dcg_counted = B_TRUE;
+			dcl->dcl_phys.dclp_groups++;
+		}
+		lx = gs->dcg_lost;
+		newer = lx != NULL && dsl_clonedup_src_is(s,
+		    &lx->dcx_dva, lx->dcx_birth) &&
+		    !dsl_clonedup_src_is(&lx->dcx_src,
+		    &e->dce_dva, e->dce_birth) &&
+		    !dsl_clonedup_src_is(&lx->dcx_src,
+		    &tried->dcs_dva, tried->dcs_birth);
+		if (self && newer && !last) {
+			again = B_TRUE;
+		} else if (lost && !(c->dcs_flags & DCE_F_REMOVED)) {
+			if (lx == NULL) {
+				lx = gs->dcg_lost = nlx;
+				nlx = NULL;
+				dcl->dcl_mem_used += sizeof (*lx);
+			}
+			lx->dcx_dva = s->dcs_dva;
+			lx->dcx_birth = s->dcs_birth;
+			lx->dcx_src = *c;
+		}
+		dsl_clonedup_mem_note(dcl);
+	}
+	mutex_exit(&dcl->dcl_lock);
+	if (ngs != NULL)
+		kmem_free(ngs, sizeof (*ngs));
+	if (nlx != NULL)
+		kmem_free(nlx, sizeof (*nlx));
+	return (again);
+}
+
+/*
+ * Apply one decided candidate.  It goes through the unordered path
+ * as a group of one whose source is already chosen, so the yield
+ * handshake, the batching and every per-destination check are the
+ * same code in both orders.  What the candidate needs from the rest
+ * of its group comes from dsl_clonedup_gsrc_get(), and what it
+ * learns goes back through dsl_clonedup_gsrc_put().  A candidate
+ * whose source failed, and that became its own source, has no pair
+ * left.  It counts once, after its last pass, under the reason its
+ * source failed for, or as stale when another copy took it in its
+ * source's place.
+ */
+static void
+dsl_clonedup_apply_one(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    dsl_clonedup_entry_t *e, boolean_t dryrun,
+    dsl_clonedup_stats_t *acc, zthr_t *zthr)
+{
+	dsl_clonedup_entry_t *ep = e;
+	dsl_clonedup_group_t g;
+	dsl_clonedup_src_t tried;
+	dsl_clonedup_src_t next;
+
+	for (int pass = 0; ; pass++) {
+		memset(&g, 0, sizeof (g));
+		g.g_entries = &ep;
+		g.g_count = 1;
+		g.g_max = 1;
+		g.g_key = e->dce_key;
+		g.g_prop = e->dce_prop;
+		g.g_src = e->dce_src;
+		g.g_counted = B_TRUE;
+
+		dsl_clonedup_gsrc_get(dcl, w, e, &tried, &next);
+		if (next.dcs_birth != 0)
+			g.g_next = &next;
+		if (tried.dcs_birth != 0 &&
+		    tried.dcs_objset == e->dce_objset &&
+		    tried.dcs_object == e->dce_object &&
+		    tried.dcs_blkid == e->dce_blkid) {
+			g.g_lost = SET_ERROR(ESTALE);
+			break;
+		}
+		dsl_clonedup_group_process(dcl, w, &g, dryrun, acc,
+		    zthr);
+		if (!dsl_clonedup_gsrc_put(dcl, w, e, g.g_live,
+		    &tried, pass > 0))
+			break;
+	}
+	w->dcw_group_src_valid = B_FALSE;
+	if (g.g_lost != 0)
+		dsl_clonedup_count_lost(acc, g.g_lost);
+
+	kmem_free(e->dce_src, sizeof (*e->dce_src));
+	kmem_cache_free(dsl_clonedup_entry_cache, e);
+}
+
+/*
+ * Does another worker hold this dataset?  An unmounted destination is
+ * taken with dmu_objset_own(), which is exclusive, so two workers on
+ * one dataset would collide.  The apply tree sorts on the destination
+ * dataset first, so skipping a claimed one lands the worker on the
+ * next dataset rather than interleaving.
+ */
+static boolean_t
+dsl_clonedup_ds_taken(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *me,
+    uint64_t dsobj)
+{
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	for (uint_t i = 0; i < dcl->dcl_nworkers; i++) {
+		dsl_clonedup_worker_t *o = dcl->dcl_workers[i];
+
+		if (o == NULL || o == me)
+			continue;
+		if (o->dcw_claim_dst == dsobj)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+/*
+ * The first entry of the dataset after dsobj.  The tree sorts on the
+ * destination dataset, so one descent skips every entry of a dataset
+ * another worker holds.  Stepping them one at a time is quadratic in
+ * the candidate count and runs under dcl_lock.
+ */
+static dsl_clonedup_entry_t *
+dsl_clonedup_apply_next_ds(dsl_clonedup_t *dcl, uint64_t dsobj)
+{
+	dsl_clonedup_entry_t probe;
+	dsl_clonedup_src_t psrc;
+	avl_index_t where;
+	dsl_clonedup_entry_t *e;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (dsobj == UINT64_MAX)
+		return (NULL);
+	memset(&probe, 0, sizeof (probe));
+	memset(&psrc, 0, sizeof (psrc));
+	probe.dce_src = &psrc;
+	probe.dce_objset = dsobj + 1;
+	e = avl_find(&dcl->dcl_apply, &probe, &where);
+	if (e == NULL)
+		e = avl_nearest(&dcl->dcl_apply, where, AVL_AFTER);
+	return (e);
+}
+
+static dsl_clonedup_entry_t *
+dsl_clonedup_apply_pop(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    boolean_t *taken)
+{
+	dsl_clonedup_entry_t *e;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	*taken = B_FALSE;
+	e = avl_first(&dcl->dcl_apply);
+	while (e != NULL) {
+		if (!dsl_clonedup_ds_taken(dcl, w, e->dce_objset)) {
+			avl_remove(&dcl->dcl_apply, e);
+			dcl->dcl_nentries--;
+			dcl->dcl_nsrc--;
+			dcl->dcl_mem_used -= sizeof (*e) +
+			    sizeof (*e->dce_src);
+			w->dcw_claim_dst = e->dce_objset;
+			return (e);
+		}
+		*taken = B_TRUE;
+		e = dsl_clonedup_apply_next_ds(dcl, e->dce_objset);
+	}
+	w->dcw_claim_dst = 0;
+	return (NULL);
+}
+
+/*
+ * Fold in what the worker counted and drop its busy mark under one
+ * hold of dcl_lock, so a partition cannot end with counts left out.
+ */
+static void
+dsl_clonedup_apply_idle(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    boolean_t *busyp, dsl_clonedup_stats_t *st)
+{
+	if (!*busyp)
+		return;
+	mutex_enter(&dcl->dcl_lock);
+	dsl_clonedup_stats_add(dcl, w, st);
+	if (dcl->dcl_apply_busy > 0)
+		dcl->dcl_apply_busy--;
+	mutex_exit(&dcl->dcl_lock);
+	memset(st, 0, sizeof (*st));
+	*busyp = B_FALSE;
+}
+
+static void
+dsl_clonedup_apply_ordered(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, zthr_t *zthr)
+{
+	dsl_pool_t *dp = dcl->dcl_dp;
+	spa_t *spa = dp->dp_spa;
+	dsl_clonedup_stats_t st = { 0 };
+	dsl_clonedup_entry_t *e;
+	boolean_t busy = B_FALSE;
+	boolean_t dryrun;
+	boolean_t last;
+	boolean_t taken;
+
+	/* dcl_w outlives an apply, so forget its busy dataset */
+	w->dcw_busy_dst = 0;
+	while (!dsl_clonedup_stop(dcl, zthr)) {
+		if (dsl_scan_is_paused_scrub(dp->dp_scan) ||
+		    !zfs_clonedup_apply_enabled ||
+		    !zfs_clonedup_bclone_enabled())
+			break;
+		dsl_clonedup_yield_release(dcl, w);
+		mutex_enter(&dcl->dcl_lock);
+		e = NULL;
+		taken = B_FALSE;
+		if (dcl->dcl_index_active &&
+		    w->dcw_gen == dcl->dcl_gen)
+			e = dsl_clonedup_apply_pop(dcl, w, &taken);
+		if (e == NULL) {
+			mutex_exit(&dcl->dcl_lock);
+			if (!taken)
+				break;
+			/*
+			 * Only datasets another worker owns are left.
+			 * Give up what this one holds so it is not
+			 * the one they wait on, and look again.
+			 */
+			dsl_clonedup_batch_flush(dcl, w);
+			dsl_clonedup_apply_idle(dcl, w, &busy, &st);
+			dsl_clonedup_dst_rele(dcl, w);
+			dsl_clonedup_src_rele(dcl, w);
+			delay(1);
+			continue;
+		}
+		if (!busy)
+			dcl->dcl_apply_busy++;
+		busy = B_TRUE;
+		/*
+		 * Both stay true for the gen.  The flags are the
+		 * run's, and only the order pass adds to the tree.
+		 */
+		dryrun = (dcl->dcl_phys.dclp_flags &
+		    DSF_CLONEDUP_DRYRUN) != 0;
+		last = avl_numnodes(&dcl->dcl_apply) == 0;
+		mutex_exit(&dcl->dcl_lock);
+
+		dsl_clonedup_apply_one(dcl, w, e, dryrun, &st, zthr);
+
+		if (last || dsl_clonedup_stale(dcl, w) ||
+		    vdev_queue_pool_busy(spa))
+			dsl_clonedup_batch_flush(dcl, w);
+		if (w->dcw_batch.dcb_count == 0)
+			dsl_clonedup_apply_idle(dcl, w, &busy, &st);
+	}
+	dsl_clonedup_batch_flush(dcl, w);
+	dsl_clonedup_apply_idle(dcl, w, &busy, &st);
+	mutex_enter(&dcl->dcl_lock);
+	w->dcw_claim_dst = 0;
+	mutex_exit(&dcl->dcl_lock);
+}
+
+boolean_t
+dsl_clonedup_apply_check(void *arg, zthr_t *zthr)
+{
+	(void) zthr;
+	spa_t *spa = arg;
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	dsl_clonedup_t *dcl;
+	boolean_t work;
+
+	if (dp == NULL || (dcl = dp->dp_clonedup) == NULL)
+		return (B_FALSE);
+	if (!zfs_clonedup_apply_enabled ||
+	    !zfs_clonedup_bclone_enabled() ||
+	    !spa_writeable(spa) ||
+	    spa_shutting_down(spa) ||
+	    spa_load_state(spa) != SPA_LOAD_NONE)
+		return (B_FALSE);
+	if (dsl_scan_is_paused_scrub(dp->dp_scan))
+		return (B_FALSE);
+
+	mutex_enter(&dcl->dcl_lock);
+	work = dcl->dcl_phys.dclp_state == DSS_SCANNING &&
+	    dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_APPLY &&
+	    dcl->dcl_index_active && dcl->dcl_nentries > 0;
+	mutex_exit(&dcl->dcl_lock);
+	return (work);
+}
+
+typedef struct dsl_clonedup_wtask {
+	dsl_clonedup_t		*wt_dcl;
+	dsl_clonedup_worker_t	*wt_w;
+	zthr_t			*wt_zthr;
+} dsl_clonedup_wtask_t;
+
+static uint_t
+dsl_clonedup_worker_count(void)
+{
+	uint_t n = zfs_clonedup_apply_threads;
+
+	if (n == 0)
+		n = MAX(1, (max_ncpus + 3) / 4);
+	return (MIN(MAX(1, n), DCL_MAX_WORKERS));
+}
+
+static void
+dsl_clonedup_worker_run(void *arg)
+{
+	dsl_clonedup_wtask_t *wt = arg;
+	dsl_clonedup_t *dcl = wt->wt_dcl;
+	dsl_clonedup_worker_t *w = wt->wt_w;
+
+	dsl_clonedup_batch_init(dcl, w);
+	dsl_clonedup_dscache_init(w);
+	dsl_clonedup_apply_ordered(dcl, w, wt->wt_zthr);
+	dsl_clonedup_batch_flush(dcl, w);
+	dsl_clonedup_dscache_fini(w);
+	dsl_clonedup_batch_fini(w);
+	dsl_clonedup_dst_rele(dcl, w);
+	dsl_clonedup_src_rele(dcl, w);
+	mutex_enter(&dcl->dcl_lock);
+	dcl->dcl_apply_running--;
+	cv_broadcast(&dcl->dcl_apply_cv);
+	mutex_exit(&dcl->dcl_lock);
+}
+
+/*
+ * Run the apply on several workers.  The caller's worker is one of
+ * them and runs here, so a single worker costs no taskq at all.
+ */
+static void
+dsl_clonedup_apply_parallel(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, zthr_t *zthr)
+{
+	uint_t n = dsl_clonedup_worker_count();
+	uint_t i;
+	dsl_clonedup_wtask_t *wt = NULL;
+	taskq_t *tq = NULL;
+
+	for (i = 1; i < n; i++) {
+		dcl->dcl_workers[i] = kmem_zalloc(sizeof (*w),
+		    KM_SLEEP);
+		dcl->dcl_workers[i]->dcw_gen = w->dcw_gen;
+	}
+	/* no yield reads a slot the count does not cover yet */
+	mutex_enter(&dcl->dcl_yield_lock);
+	dcl->dcl_workers[0] = w;
+	dcl->dcl_nworkers = n;
+	mutex_exit(&dcl->dcl_yield_lock);
+
+	if (n > 1) {
+		tq = taskq_create("clonedup_apply", n - 1,
+		    minclsyspri, n - 1, n - 1, TASKQ_PREPOPULATE);
+		wt = kmem_zalloc((n - 1) * sizeof (*wt), KM_SLEEP);
+		mutex_enter(&dcl->dcl_lock);
+		dcl->dcl_apply_running = n - 1;
+		mutex_exit(&dcl->dcl_lock);
+		for (i = 1; i < n; i++) {
+			wt[i - 1].wt_dcl = dcl;
+			wt[i - 1].wt_w = dcl->dcl_workers[i];
+			wt[i - 1].wt_zthr = zthr;
+			VERIFY(taskq_dispatch(tq,
+			    dsl_clonedup_worker_run, &wt[i - 1],
+			    TQ_SLEEP) != TASKQID_INVALID);
+		}
+	}
+
+	dsl_clonedup_apply_ordered(dcl, w, zthr);
+
+	if (tq != NULL) {
+		/*
+		 * A worker still running may be waiting for the
+		 * dataset this thread holds, and nothing would
+		 * release it until after the wait.
+		 */
+		dsl_clonedup_batch_flush(dcl, w);
+		dsl_clonedup_dst_rele(dcl, w);
+		dsl_clonedup_src_rele(dcl, w);
+		for (;;) {
+			(void) dsl_clonedup_stop(dcl, zthr);
+			mutex_enter(&dcl->dcl_lock);
+			if (dcl->dcl_apply_running == 0) {
+				mutex_exit(&dcl->dcl_lock);
+				break;
+			}
+			(void) cv_timedwait(&dcl->dcl_apply_cv,
+			    &dcl->dcl_lock,
+			    ddi_get_lbolt() + MSEC_TO_TICK(100));
+			mutex_exit(&dcl->dcl_lock);
+		}
+		taskq_wait(tq);
+		taskq_destroy(tq);
+		kmem_free(wt, (n - 1) * sizeof (*wt));
+	}
+	/*
+	 * A yield walks this array under dcl_yield_lock.  Shrink the
+	 * count under it, so no walk still holds a pointer to a
+	 * worker when the loop below frees it.
+	 */
+	mutex_enter(&dcl->dcl_yield_lock);
+	dcl->dcl_nworkers = 1;
+	mutex_exit(&dcl->dcl_yield_lock);
+	for (i = 1; i < n; i++) {
+		dsl_clonedup_worker_t *o = dcl->dcl_workers[i];
+
+		dcl->dcl_workers[i] = NULL;
+		kmem_free(o, sizeof (*w));
+	}
+}
+
+static void
+dsl_clonedup_apply_groups(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, zthr_t *zthr)
+{
+	/* see dsl_clonedup_yield_idle() */
+	atomic_inc_64(&dsl_clonedup_appliers);
+	membar_sync();
+	dsl_clonedup_batch_init(dcl, w);
+	dsl_clonedup_dscache_init(w);
+	if (!dcl->dcl_apply_ready)
+		dsl_clonedup_order_index(dcl, w, zthr);
+	dsl_clonedup_apply_parallel(dcl, w, zthr);
+	dsl_clonedup_batch_flush(dcl, w);
+	dsl_clonedup_dscache_fini(w);
+	dsl_clonedup_batch_fini(w);
+	dsl_clonedup_dst_rele(dcl, w);
+	dsl_clonedup_src_rele(dcl, w);
+	atomic_dec_64(&dsl_clonedup_appliers);
+}
+
+void
+dsl_clonedup_apply_thread(void *arg, zthr_t *zthr)
+{
+	spa_t *spa = arg;
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+
+	mutex_enter(&dcl->dcl_lock);
+	if (!dcl->dcl_index_active ||
+	    dcl->dcl_phys.dclp_phase != POOL_CLONEDUP_APPLY) {
+		mutex_exit(&dcl->dcl_lock);
+		return;
+	}
+	dcl->dcl_w.dcw_gen = dcl->dcl_gen;
+	dcl->dcl_w.dcw_group_src_valid = B_FALSE;
+	dcl->dcl_zthr = zthr;
+	atomic_store_32(&dcl->dcl_apply_stop, B_FALSE);
+	mutex_exit(&dcl->dcl_lock);
+	dsl_clonedup_apply_groups(dcl, &dcl->dcl_w, zthr);
+	mutex_enter(&dcl->dcl_lock);
+	dcl->dcl_zthr = NULL;
+	mutex_exit(&dcl->dcl_lock);
+}
+
+void
+dsl_clonedup_apply_wakeup(spa_t *spa)
+{
+	if (spa->spa_clonedup_apply_zthr != NULL)
+		zthr_wakeup(spa->spa_clonedup_apply_zthr);
+}
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, scan_mem_max, U64,
+	ZMOD_RW,
+	"Bytes the clonedup index may use (0 = RAM / lim_fact)");
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, apply_enabled, INT,
+	ZMOD_RW, "Run the clonedup apply thread");
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, apply_threads, UINT,
+	ZMOD_RW, "Apply workers, 0 for one per four cores");
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, apply_blocks_per_txg,
+	UINT, ZMOD_RW,
+	"Most blocks the apply workers put in one txg");
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, apply_txg_delay, UINT,
+	ZMOD_RW, "Debug: ms to sleep before queueing each block");
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, apply_verify_delay,
+	UINT, ZMOD_RW, "Debug: ms to sleep under a verify's locks");
+
+ZFS_MODULE_PARAM(zfs_clonedup, zfs_clonedup_, yield_timeout_ms, UINT,
+	ZMOD_RW, "ms an admin operation waits for the apply thread");

@@ -584,7 +584,7 @@
     <elf-symbol name='fletcher_4_superscalar4_ops' size='128' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='fletcher_4_superscalar_ops' size='128' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='libzfs_config_ops' size='16' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
-    <elf-symbol name='spa_feature_table' size='2744' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='spa_feature_table' size='2800' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zfeature_checks_disable' size='4' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zfs_deleg_perm_tab' size='560' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zfs_history_event_names' size='328' type='object-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -1433,14 +1433,6 @@
       <parameter type-id='31d265b7'/>
       <return type-id='95e97e5e'/>
     </function-decl>
-    <function-decl name='statx' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='95e97e5e'/>
-      <parameter type-id='9d26089a'/>
-      <parameter type-id='95e97e5e'/>
-      <parameter type-id='f0981eeb'/>
-      <parameter type-id='31d265b7'/>
-      <return type-id='95e97e5e'/>
-    </function-decl>
   </abi-instr>
   <abi-instr address-size='64' path='lib/libspl/procfs_list.c' language='LANG_C99'>
     <class-decl name='procfs_list' size-in-bits='768' is-struct='yes' visibility='default' id='0f4d3b87'>
@@ -2072,7 +2064,8 @@
       <enumerator name='ZFS_PROP_DEFAULTPROJECTOBJQUOTA' value='105'/>
       <enumerator name='ZFS_PROP_SNAPSHOTS_CHANGED_NSECS' value='106'/>
       <enumerator name='ZFS_PROP_ZONED_UID' value='107'/>
-      <enumerator name='ZFS_NUM_PROPS' value='108'/>
+      <enumerator name='ZFS_PROP_CLONEDUP' value='108'/>
+      <enumerator name='ZFS_NUM_PROPS' value='109'/>
     </enum-decl>
     <typedef-decl name='zfs_prop_t' type-id='4b000d60' id='58603c44'/>
     <enum-decl name='zprop_source_t' naming-typedef-id='a2256d42' id='5903f80e'>
@@ -3197,7 +3190,8 @@
       <enumerator name='ZPOOL_PROP_SELOG_USED' value='96'/>
       <enumerator name='ZPOOL_PROP_SELOG_EXPANDSZ' value='97'/>
       <enumerator name='ZPOOL_PROP_SELOG_FRAGMENTATION' value='98'/>
-      <enumerator name='ZPOOL_NUM_PROPS' value='99'/>
+      <enumerator name='ZPOOL_PROP_LAST_CLONEDUP_TXG' value='99'/>
+      <enumerator name='ZPOOL_NUM_PROPS' value='100'/>
     </enum-decl>
     <typedef-decl name='zpool_prop_t' type-id='af1ba157' id='5d0c23fb'/>
     <typedef-decl name='regoff_t' type-id='95e97e5e' id='54a2a2a8'/>
@@ -3868,6 +3862,7 @@
   </abi-instr>
   <abi-instr address-size='64' path='lib/libzfs/libzfs_dataset.c' language='LANG_C99'>
     <class-decl name='prop_changelist' is-struct='yes' visibility='default' is-declaration-only='yes' id='d86edc51'/>
+    <type-decl name='long long unsigned int' size-in-bits='64' id='3a47d82b'/>
     <class-decl name='zprop_list' size-in-bits='448' is-struct='yes' visibility='default' id='bd9b4291'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='pl_prop' type-id='95e97e5e' visibility='default'/>
@@ -4510,11 +4505,11 @@
       <parameter type-id='95e97e5e'/>
       <return type-id='bd54fe1a'/>
     </function-decl>
-    <function-decl name='strtoul' visibility='default' binding='global' size-in-bits='64'>
+    <function-decl name='strtoull' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='9d26089a'/>
       <parameter type-id='8c85230f'/>
       <parameter type-id='95e97e5e'/>
-      <return type-id='7359adad'/>
+      <return type-id='3a47d82b'/>
     </function-decl>
     <function-decl name='abort' visibility='default' binding='global' size-in-bits='64'>
       <return type-id='48b5725f'/>
@@ -5445,7 +5440,6 @@
     <array-type-def dimensions='1' type-id='95e97e5e' size-in-bits='64' id='e4266c7e'>
       <subrange length='2' type-id='7359adad' id='52efc4ef'/>
     </array-type-def>
-    <type-decl name='long long unsigned int' size-in-bits='64' id='3a47d82b'/>
     <array-type-def dimensions='1' type-id='002ac4a6' size-in-bits='56' id='08f7ce77'>
       <subrange length='7' type-id='7359adad' id='16fc326e'/>
     </array-type-def>
@@ -6259,7 +6253,8 @@
       <enumerator name='POOL_SCAN_SCRUB' value='1'/>
       <enumerator name='POOL_SCAN_RESILVER' value='2'/>
       <enumerator name='POOL_SCAN_ERRORSCRUB' value='3'/>
-      <enumerator name='POOL_SCAN_FUNCS' value='4'/>
+      <enumerator name='POOL_SCAN_CLONEDUP' value='4'/>
+      <enumerator name='POOL_SCAN_FUNCS' value='5'/>
     </enum-decl>
     <typedef-decl name='pool_scan_func_t' type-id='1b092565' id='7313fbe2'/>
     <enum-decl name='pool_scrub_cmd' id='a1474cbd'>
@@ -6273,6 +6268,10 @@
     <enum-decl name='pool_scrub_flags' id='f0a27026'>
       <underlying-type type-id='9cac1fee'/>
       <enumerator name='POOL_SCRUB_THOROUGH' value='1'/>
+      <enumerator name='POOL_SCRUB_CLONEDUP_FULL' value='2'/>
+      <enumerator name='POOL_SCRUB_CLONEDUP_QUICK' value='4'/>
+      <enumerator name='POOL_SCRUB_CLONEDUP_DRYRUN' value='8'/>
+      <enumerator name='POOL_SCRUB_CLONEDUP_STOP' value='16'/>
     </enum-decl>
     <typedef-decl name='pool_scrub_flags_t' type-id='f0a27026' id='97b4a691'/>
     <enum-decl name='zpool_errata' id='d9abbf54'>
@@ -6422,7 +6421,8 @@
       <enumerator name='ZPOOL_WAIT_TRIM' value='7'/>
       <enumerator name='ZPOOL_WAIT_RAIDZ_EXPAND' value='8'/>
       <enumerator name='ZPOOL_WAIT_CONDENSE' value='9'/>
-      <enumerator name='ZPOOL_WAIT_NUM_ACTIVITIES' value='10'/>
+      <enumerator name='ZPOOL_WAIT_CLONEDUP' value='10'/>
+      <enumerator name='ZPOOL_WAIT_NUM_ACTIVITIES' value='11'/>
     </enum-decl>
     <typedef-decl name='zpool_wait_activity_t' type-id='849338e3' id='73446457'/>
     <enum-decl name='zpool_prefetch_type_t' naming-typedef-id='e55ff6bc' id='0299ab50'>
@@ -6554,9 +6554,11 @@
       <enumerator name='SPA_FEATURE_PHYSICAL_REWRITE' value='46'/>
       <enumerator name='SPA_FEATURE_DRAID_FAIL_DOMAINS' value='47'/>
       <enumerator name='SPA_FEATURE_ANYRAID' value='48'/>
-      <enumerator name='SPA_FEATURES' value='49'/>
+      <enumerator name='SPA_FEATURE_CLONEDUP' value='49'/>
+      <enumerator name='SPA_FEATURES' value='50'/>
     </enum-decl>
     <typedef-decl name='spa_feature_t' type-id='33ecb627' id='d6618c78'/>
+    <pointer-type-def type-id='9b23c9ad' size-in-bits='64' id='c0563f85'/>
     <qualified-type-def type-id='80f4b756' const='yes' id='b99c00c9'/>
     <pointer-type-def type-id='b99c00c9' size-in-bits='64' id='13956559'/>
     <qualified-type-def type-id='22cce67b' const='yes' id='d2816df0'/>
@@ -6822,6 +6824,13 @@
       <parameter type-id='90421557'/>
       <return type-id='95e97e5e'/>
     </function-decl>
+    <function-decl name='nvlist_lookup_string_array' visibility='default' binding='global' size-in-bits='64'>
+      <parameter type-id='5ce45b60'/>
+      <parameter type-id='80f4b756'/>
+      <parameter type-id='c0563f85'/>
+      <parameter type-id='4dd26a40'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
     <function-decl name='nvpair_value_nvlist' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='3fa542f0'/>
       <parameter type-id='857bb57e'/>
@@ -6947,12 +6956,6 @@
     </function-decl>
     <function-decl name='get_system_hostid' mangled-name='get_system_hostid' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='get_system_hostid'>
       <return type-id='7359adad'/>
-    </function-decl>
-    <function-decl name='strtoull' visibility='default' binding='global' size-in-bits='64'>
-      <parameter type-id='9d26089a'/>
-      <parameter type-id='8c85230f'/>
-      <parameter type-id='95e97e5e'/>
-      <return type-id='3a47d82b'/>
     </function-decl>
     <function-decl name='memcmp' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='eaa32e2f'/>
@@ -8723,7 +8726,6 @@
     <pointer-type-def type-id='d5027220' size-in-bits='64' id='b7f2d5e6'/>
     <qualified-type-def type-id='26a90f95' const='yes' id='57de658a'/>
     <pointer-type-def type-id='57de658a' size-in-bits='64' id='f319fae0'/>
-    <pointer-type-def type-id='9b23c9ad' size-in-bits='64' id='c0563f85'/>
     <qualified-type-def type-id='33f57a65' const='yes' id='21fd6035'/>
     <pointer-type-def type-id='21fd6035' size-in-bits='64' id='a0de50cd'/>
     <pointer-type-def type-id='a0de50cd' size-in-bits='64' id='24f95ba5'/>
@@ -8864,6 +8866,12 @@
       <parameter type-id='9d26089a'/>
       <parameter type-id='8c85230f'/>
       <return type-id='a0eb0f08'/>
+    </function-decl>
+    <function-decl name='strtoul' visibility='default' binding='global' size-in-bits='64'>
+      <parameter type-id='9d26089a'/>
+      <parameter type-id='8c85230f'/>
+      <parameter type-id='95e97e5e'/>
+      <return type-id='7359adad'/>
     </function-decl>
     <function-decl name='realloc' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='eaa32e2f'/>
@@ -9549,6 +9557,7 @@
     <class-decl name='blkid_struct_dev' is-struct='yes' visibility='default' is-declaration-only='yes' id='86223623'/>
     <class-decl name='blkid_struct_dev_iterate' is-struct='yes' visibility='default' is-declaration-only='yes' id='d88420d6'/>
     <class-decl name='udev_list_entry' is-struct='yes' visibility='default' is-declaration-only='yes' id='e7dbdca3'/>
+    <class-decl name='udev_queue' is-struct='yes' visibility='default' is-declaration-only='yes' id='54df860f'/>
     <typedef-decl name='pool_vdev_iter_f' type-id='6c16a6c8' id='dff793e0'/>
     <typedef-decl name='blkid_dev' type-id='8433f053' id='f47b023a'/>
     <typedef-decl name='blkid_cache' type-id='940e3afc' id='0882dfdf'/>
@@ -9561,10 +9570,12 @@
     <pointer-type-def type-id='d88420d6' size-in-bits='64' id='b8fa2efc'/>
     <pointer-type-def type-id='2ec2411e' size-in-bits='64' id='6c16a6c8'/>
     <pointer-type-def type-id='e7dbdca3' size-in-bits='64' id='deabd0d3'/>
+    <pointer-type-def type-id='54df860f' size-in-bits='64' id='839727a7'/>
     <class-decl name='blkid_struct_cache' is-struct='yes' visibility='default' is-declaration-only='yes' id='09286066'/>
     <class-decl name='blkid_struct_dev' is-struct='yes' visibility='default' is-declaration-only='yes' id='86223623'/>
     <class-decl name='blkid_struct_dev_iterate' is-struct='yes' visibility='default' is-declaration-only='yes' id='d88420d6'/>
     <class-decl name='udev_list_entry' is-struct='yes' visibility='default' is-declaration-only='yes' id='e7dbdca3'/>
+    <class-decl name='udev_queue' is-struct='yes' visibility='default' is-declaration-only='yes' id='54df860f'/>
     <function-decl name='for_each_vdev_in_nvlist' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='5ce45b60'/>
       <parameter type-id='dff793e0'/>
@@ -9654,6 +9665,18 @@
     <function-decl name='udev_device_get_devlinks_list_entry' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='b32bae08'/>
       <return type-id='deabd0d3'/>
+    </function-decl>
+    <function-decl name='udev_queue_unref' visibility='default' binding='global' size-in-bits='64'>
+      <parameter type-id='839727a7'/>
+      <return type-id='839727a7'/>
+    </function-decl>
+    <function-decl name='udev_queue_new' visibility='default' binding='global' size-in-bits='64'>
+      <parameter type-id='025eefe7'/>
+      <return type-id='839727a7'/>
+    </function-decl>
+    <function-decl name='udev_queue_get_udev_is_active' visibility='default' binding='global' size-in-bits='64'>
+      <parameter type-id='839727a7'/>
+      <return type-id='95e97e5e'/>
     </function-decl>
     <function-decl name='sched_yield' visibility='default' binding='global' size-in-bits='64'>
       <return type-id='95e97e5e'/>
@@ -10094,8 +10117,8 @@
     </function-decl>
   </abi-instr>
   <abi-instr address-size='64' path='module/zcommon/zfeature_common.c' language='LANG_C99'>
-    <array-type-def dimensions='1' type-id='83f29ca2' size-in-bits='21952' id='f92b2a1c'>
-      <subrange length='49' type-id='7359adad' id='8b6f62cc'/>
+    <array-type-def dimensions='1' type-id='83f29ca2' size-in-bits='22400' id='69d3c35e'>
+      <subrange length='50' type-id='7359adad' id='3c1860ce'/>
     </array-type-def>
     <enum-decl name='zfeature_flags' id='6db816a4'>
       <underlying-type type-id='9cac1fee'/>
@@ -10156,7 +10179,7 @@
     <pointer-type-def type-id='c5c76c9c' size-in-bits='64' id='b7f9d8e6'/>
     <qualified-type-def type-id='eaa32e2f' const='yes' id='83be723c'/>
     <pointer-type-def type-id='83be723c' size-in-bits='64' id='7acd98a2'/>
-    <var-decl name='spa_feature_table' type-id='f92b2a1c' mangled-name='spa_feature_table' visibility='default' elf-symbol-id='spa_feature_table'/>
+    <var-decl name='spa_feature_table' type-id='69d3c35e' mangled-name='spa_feature_table' visibility='default' elf-symbol-id='spa_feature_table'/>
     <var-decl name='zfeature_checks_disable' type-id='c19b74c3' mangled-name='zfeature_checks_disable' visibility='default' elf-symbol-id='zfeature_checks_disable'/>
     <function-decl name='tsearch' visibility='default' binding='global' size-in-bits='64'>
       <parameter type-id='eaa32e2f'/>
@@ -10263,29 +10286,30 @@
       <enumerator name='ZFS_DELEG_NOTE_SEND_RAW' value='8'/>
       <enumerator name='ZFS_DELEG_NOTE_SEND_ENCRYPTED' value='9'/>
       <enumerator name='ZFS_DELEG_NOTE_RECEIVE' value='10'/>
-      <enumerator name='ZFS_DELEG_NOTE_ALLOW' value='11'/>
-      <enumerator name='ZFS_DELEG_NOTE_USERPROP' value='12'/>
-      <enumerator name='ZFS_DELEG_NOTE_MOUNT' value='13'/>
-      <enumerator name='ZFS_DELEG_NOTE_SHARE' value='14'/>
-      <enumerator name='ZFS_DELEG_NOTE_USERQUOTA' value='15'/>
-      <enumerator name='ZFS_DELEG_NOTE_GROUPQUOTA' value='16'/>
-      <enumerator name='ZFS_DELEG_NOTE_USERUSED' value='17'/>
-      <enumerator name='ZFS_DELEG_NOTE_GROUPUSED' value='18'/>
-      <enumerator name='ZFS_DELEG_NOTE_USEROBJQUOTA' value='19'/>
-      <enumerator name='ZFS_DELEG_NOTE_GROUPOBJQUOTA' value='20'/>
-      <enumerator name='ZFS_DELEG_NOTE_USEROBJUSED' value='21'/>
-      <enumerator name='ZFS_DELEG_NOTE_GROUPOBJUSED' value='22'/>
-      <enumerator name='ZFS_DELEG_NOTE_HOLD' value='23'/>
-      <enumerator name='ZFS_DELEG_NOTE_RELEASE' value='24'/>
-      <enumerator name='ZFS_DELEG_NOTE_DIFF' value='25'/>
-      <enumerator name='ZFS_DELEG_NOTE_BOOKMARK' value='26'/>
-      <enumerator name='ZFS_DELEG_NOTE_LOAD_KEY' value='27'/>
-      <enumerator name='ZFS_DELEG_NOTE_CHANGE_KEY' value='28'/>
-      <enumerator name='ZFS_DELEG_NOTE_PROJECTUSED' value='29'/>
-      <enumerator name='ZFS_DELEG_NOTE_PROJECTQUOTA' value='30'/>
-      <enumerator name='ZFS_DELEG_NOTE_PROJECTOBJUSED' value='31'/>
-      <enumerator name='ZFS_DELEG_NOTE_PROJECTOBJQUOTA' value='32'/>
-      <enumerator name='ZFS_DELEG_NOTE_NONE' value='33'/>
+      <enumerator name='ZFS_DELEG_NOTE_RECEIVE_APPEND' value='11'/>
+      <enumerator name='ZFS_DELEG_NOTE_ALLOW' value='12'/>
+      <enumerator name='ZFS_DELEG_NOTE_USERPROP' value='13'/>
+      <enumerator name='ZFS_DELEG_NOTE_MOUNT' value='14'/>
+      <enumerator name='ZFS_DELEG_NOTE_SHARE' value='15'/>
+      <enumerator name='ZFS_DELEG_NOTE_USERQUOTA' value='16'/>
+      <enumerator name='ZFS_DELEG_NOTE_GROUPQUOTA' value='17'/>
+      <enumerator name='ZFS_DELEG_NOTE_USERUSED' value='18'/>
+      <enumerator name='ZFS_DELEG_NOTE_GROUPUSED' value='19'/>
+      <enumerator name='ZFS_DELEG_NOTE_USEROBJQUOTA' value='20'/>
+      <enumerator name='ZFS_DELEG_NOTE_GROUPOBJQUOTA' value='21'/>
+      <enumerator name='ZFS_DELEG_NOTE_USEROBJUSED' value='22'/>
+      <enumerator name='ZFS_DELEG_NOTE_GROUPOBJUSED' value='23'/>
+      <enumerator name='ZFS_DELEG_NOTE_HOLD' value='24'/>
+      <enumerator name='ZFS_DELEG_NOTE_RELEASE' value='25'/>
+      <enumerator name='ZFS_DELEG_NOTE_DIFF' value='26'/>
+      <enumerator name='ZFS_DELEG_NOTE_BOOKMARK' value='27'/>
+      <enumerator name='ZFS_DELEG_NOTE_LOAD_KEY' value='28'/>
+      <enumerator name='ZFS_DELEG_NOTE_CHANGE_KEY' value='29'/>
+      <enumerator name='ZFS_DELEG_NOTE_PROJECTUSED' value='30'/>
+      <enumerator name='ZFS_DELEG_NOTE_PROJECTQUOTA' value='31'/>
+      <enumerator name='ZFS_DELEG_NOTE_PROJECTOBJUSED' value='32'/>
+      <enumerator name='ZFS_DELEG_NOTE_PROJECTOBJQUOTA' value='33'/>
+      <enumerator name='ZFS_DELEG_NOTE_NONE' value='34'/>
     </enum-decl>
     <typedef-decl name='zfs_deleg_note_t' type-id='729d4547' id='4613c173'/>
     <class-decl name='zfs_deleg_perm_tab' size-in-bits='128' is-struct='yes' visibility='default' id='5aa05c1f'>

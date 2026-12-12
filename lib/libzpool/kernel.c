@@ -39,6 +39,7 @@
 #include <libspl.h>
 #include <libzpool.h>
 #include <sys/zfs_context.h>
+#include <sys/dsl_clonedup.h>
 #include <sys/zfs_onexit.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zstd/zstd.h>
@@ -474,6 +475,243 @@ void
 zfsvfs_update_fromname(const char *oldname, const char *newname)
 {
 	(void) oldname, (void) newname;
+}
+
+int
+zfs_clonedup_dst_open(spa_t *spa, uint64_t dsobj, uint64_t object,
+    zfs_clonedup_dst_t **dstp)
+{
+	(void) spa, (void) dsobj, (void) object;
+	*dstp = NULL;
+	return (SET_ERROR(ENOTSUP));
+}
+
+int
+zfs_clonedup_dst_share(zfs_clonedup_dst_t *dst, uint64_t object,
+    zfs_clonedup_dst_t **dstp)
+{
+	(void) dst, (void) object;
+	*dstp = NULL;
+	return (SET_ERROR(ENOTSUP));
+}
+
+boolean_t
+zfs_clonedup_bclone_enabled(void)
+{
+	return (B_TRUE);
+}
+
+void
+zfs_clonedup_dst_close(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+}
+
+objset_t *
+zfs_clonedup_dst_objset(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+	return (NULL);
+}
+
+uint64_t
+zfs_clonedup_dst_object(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+	return (0);
+}
+
+dsl_clonedup_kstat_id_t
+zfs_clonedup_dst_kind(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+	return (DCK_DST_MOUNTED);
+}
+
+boolean_t
+zfs_clonedup_dst_exclusive(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+	return (B_TRUE);
+}
+
+int
+zfs_clonedup_dst_check(zfs_clonedup_dst_t *dst, uint64_t blkid,
+    const blkptr_t *dexp, boolean_t bpcheck,
+    zfs_clonedup_result_t *resp)
+{
+	(void) dst, (void) blkid, (void) dexp, (void) bpcheck;
+	*resp = ZCR_ERROR;
+	return (SET_ERROR(ENOTSUP));
+}
+
+int
+zfs_clonedup_dst_lock(zfs_clonedup_dst_t *dst, uint64_t blkid,
+    uint64_t blksz, boolean_t writer, void **lockp)
+{
+	(void) dst, (void) blkid, (void) blksz, (void) writer;
+	*lockp = NULL;
+	return (0);
+}
+
+int
+zfs_clonedup_dst_lock_tries(zfs_clonedup_dst_t *dst, uint64_t blkid,
+    uint64_t blksz, boolean_t writer, uint_t *napsp, void **lockp)
+{
+	(void) napsp;
+	return (zfs_clonedup_dst_lock(dst, blkid, blksz, writer,
+	    lockp));
+}
+
+boolean_t
+zfs_clonedup_dst_lock_free(zfs_clonedup_dst_t *dst, uint64_t blkid,
+    uint64_t blksz, boolean_t writer)
+{
+	(void) dst, (void) blkid, (void) blksz, (void) writer;
+	return (B_TRUE);
+}
+
+boolean_t
+zfs_clonedup_dst_write_waiting(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+	return (B_FALSE);
+}
+
+int
+zfs_clonedup_dst_clone_check(zfs_clonedup_dst_t *dst, objset_t *sos)
+{
+	(void) dst, (void) sos;
+	return (SET_ERROR(ENOTSUP));
+}
+
+uint_t
+zfs_clonedup_dst_epbs(zfs_clonedup_dst_t *dst)
+{
+	(void) dst;
+	return (0);
+}
+
+void
+zfs_clonedup_dst_tx_hold(dmu_tx_t *tx, zfs_clonedup_dst_t *dst,
+    uint64_t blkid, uint64_t nb, uint64_t nclone, uint64_t blksz)
+{
+	(void) tx, (void) dst, (void) blkid, (void) nb, (void) nclone,
+	    (void) blksz;
+}
+
+int
+zfs_clonedup_src_validate(objset_t *sos, uint64_t sobj,
+    uint64_t sblkid, const blkptr_t *sexp, blkptr_t *bp,
+    zfs_clonedup_result_t *resp)
+{
+	(void) sos, (void) sobj, (void) sblkid, (void) sexp,
+	    (void) bp;
+	*resp = ZCR_ERROR;
+	return (SET_ERROR(ENOTSUP));
+}
+
+int
+zfs_clonedup_dst_finish(zfs_clonedup_dst_t *dst, uint64_t blkid,
+    const blkptr_t *dexp, objset_t *sos, uint64_t sobj,
+    uint64_t sblkid, const blkptr_t *sexp, const blkptr_t *sval,
+    dmu_tx_t *tx, zfs_clonedup_result_t *resp)
+{
+	(void) dst, (void) blkid, (void) dexp, (void) sos,
+	    (void) sobj;
+	(void) sblkid, (void) sexp, (void) sval, (void) tx;
+	*resp = ZCR_ERROR;
+	return (SET_ERROR(ENOTSUP));
+}
+
+void
+zfs_clonedup_dst_unlock(void *lock)
+{
+	(void) lock;
+}
+
+int
+zfs_clonedup_src_pin(objset_t *sos, zfs_clonedup_dst_t *dst,
+    struct zfs_clonedup_spin **pinp)
+{
+	(void) sos, (void) dst;
+	*pinp = NULL;
+	return (SET_ERROR(ENOTSUP));
+}
+
+void
+zfs_clonedup_src_unpin(struct zfs_clonedup_spin *pin)
+{
+	(void) pin;
+}
+
+int
+zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
+    zfs_clonedup_dst_t *dst, objset_t *sos, uint64_t sobj,
+    uint64_t sblkid, const blkptr_t *sexp, void **refp,
+    boolean_t *windowp, zfs_clonedup_result_t *resp)
+{
+	(void) pin, (void) dst, (void) sos, (void) sobj;
+	(void) sblkid, (void) sexp;
+	*refp = NULL;
+	*windowp = B_FALSE;
+	*resp = ZCR_ERROR;
+	return (SET_ERROR(ENOTSUP));
+}
+
+int
+zfs_clonedup_src_lock(void *ref)
+{
+	(void) ref;
+	return (0);
+}
+
+boolean_t
+zfs_clonedup_src_lock_free(void *ref)
+{
+	(void) ref;
+	return (B_TRUE);
+}
+
+boolean_t
+zfs_clonedup_src_write_waiting(void *ref)
+{
+	(void) ref;
+	return (B_FALSE);
+}
+
+boolean_t
+zfs_clonedup_src_unlock_wanted(void *ref)
+{
+	(void) ref;
+	return (B_FALSE);
+}
+
+void
+zfs_clonedup_src_unlock(void *ref)
+{
+	(void) ref;
+}
+
+void
+zfs_clonedup_src_rele(void *ref)
+{
+	(void) ref;
+}
+
+boolean_t
+zfs_clonedup_src_unowned(objset_t *sos)
+{
+	(void) sos;
+	return (B_TRUE);
+}
+
+boolean_t
+zfs_clonedup_held_wanted(zfs_clonedup_dst_t *dst,
+    struct zfs_clonedup_spin *pin)
+{
+	(void) dst, (void) pin;
+	return (B_FALSE);
 }
 
 void

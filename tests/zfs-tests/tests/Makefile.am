@@ -176,6 +176,7 @@ zfs_tests_data = \
 	functional/checksum/default.cfg \
 	functional/clean_mirror/clean_mirror_common.kshlib \
 	functional/clean_mirror/default.cfg \
+	functional/clonedup/clonedup.kshlib \
 	functional/crypto/aes_ccm_test.json \
 	functional/crypto/aes_ccm_test.txt \
 	functional/crypto/aes_gcm_test.json \
@@ -1713,6 +1714,49 @@ zfs_tests_scripts = \
 	functional/deadman/deadman_ratelimit.ksh \
 	functional/deadman/deadman_sync.ksh \
 	functional/deadman/deadman_zio.ksh \
+	functional/clonedup/clonedup_all_pools.ksh \
+	functional/clonedup/clonedup_bad_options.ksh \
+	functional/clonedup/clonedup_basic.ksh \
+	functional/clonedup/clonedup_bclone_disabled.ksh \
+	functional/clonedup/clonedup_cksum_collision.ksh \
+	functional/clonedup/clonedup_cross_dataset.ksh \
+	functional/clonedup/clonedup_destroy_during_apply.ksh \
+	functional/clonedup/clonedup_dry_run.ksh \
+	functional/clonedup/clonedup_dry_run_refusals.ksh \
+	functional/clonedup/clonedup_events.ksh \
+	functional/clonedup/clonedup_export_import.ksh \
+	functional/clonedup/clonedup_feature_disabled.ksh \
+	functional/clonedup/clonedup_full.ksh \
+	functional/clonedup/clonedup_full_pool.ksh \
+	functional/clonedup/clonedup_incremental.ksh \
+	functional/clonedup/clonedup_mount_during_apply.ksh \
+	functional/clonedup/clonedup_pause_resume.ksh \
+	functional/clonedup/clonedup_pin_order.ksh \
+	functional/clonedup/clonedup_policy_owned.ksh \
+	functional/clonedup/clonedup_precedence.ksh \
+	functional/clonedup/clonedup_promote_rollback_during_apply.ksh \
+	functional/clonedup/clonedup_quick.ksh \
+	functional/clonedup/clonedup_raidz_expand.ksh \
+	functional/clonedup/clonedup_readonly_pool.ksh \
+	functional/clonedup/clonedup_rebuild_stops.ksh \
+	functional/clonedup/clonedup_removed_head_source.ksh \
+	functional/clonedup/clonedup_removed_unmapped.ksh \
+	functional/clonedup/clonedup_removing_vdev.ksh \
+	functional/clonedup/clonedup_resilver_cancels.ksh \
+	functional/clonedup/clonedup_scrub_clearing.ksh \
+	functional/clonedup/clonedup_scrub_interplay.ksh \
+	functional/clonedup/clonedup_scrub_paused_busy.ksh \
+	functional/clonedup/clonedup_skipped_data.ksh \
+	functional/clonedup/clonedup_skips_reasons.ksh \
+	functional/clonedup/clonedup_special_small.ksh \
+	functional/clonedup/clonedup_stale_dst.ksh \
+	functional/clonedup/clonedup_status.ksh \
+	functional/clonedup/clonedup_stop_guard.ksh \
+	functional/clonedup/clonedup_unmounted_dst.ksh \
+	functional/clonedup/clonedup_verify_error.ksh \
+	functional/clonedup/clonedup_verify_self_heal.ksh \
+	functional/clonedup/clonedup_yield_send.ksh \
+	functional/clonedup/clonedup_yield_timeout.ksh \
 	functional/dedup/cleanup.ksh \
 	functional/dedup/setup.ksh \
 	functional/dedup/dedup_bclone.ksh \

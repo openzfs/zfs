@@ -360,10 +360,16 @@ zvol_set_volsize(const char *name, uint64_t volsize)
 	}
 
 	if (zv == NULL || zv->zv_objset == NULL) {
-		if (zv != NULL)
+		if (zv != NULL) {
 			rw_exit(&zv->zv_suspend_lock);
-		if ((error = dmu_objset_own(name, DMU_OST_ZVOL, B_FALSE, B_TRUE,
-		    FTAG, &os)) != 0) {
+			/* see zvol_first_open() */
+			error = dmu_objset_own_nowait(name,
+			    DMU_OST_ZVOL, B_FALSE, B_TRUE, FTAG, &os);
+		} else {
+			error = dmu_objset_own(name, DMU_OST_ZVOL,
+			    B_FALSE, B_TRUE, FTAG, &os);
+		}
+		if (error != 0) {
 			if (zv != NULL)
 				mutex_exit(&zv->zv_state_lock);
 			return (error);
@@ -1343,14 +1349,13 @@ zvol_first_open(zvol_state_t *zv, boolean_t readonly)
 	 * another one, until then.  User accounting, which dmu_objset_own()
 	 * would also upgrade, does not apply to volumes.
 	 */
-	dsl_pool_t *dp;
-	error = dsl_pool_hold(zv->zv_name, FTAG, &dp);
-	if (error)
-		return (error);
 	boolean_t ro = (readonly || (strchr(zv->zv_name, '@') != NULL));
-	error = dmu_objset_own_obj(dp, zv->zv_dsobj, DMU_OST_ZVOL, ro, B_TRUE,
-	    zv, &os);
-	dsl_pool_rele(dp, FTAG);
+	/*
+	 * Waiting here for the clonedup apply would hold the locks
+	 * above, and every pool open waits for spa_namespace_lock.
+	 */
+	error = dmu_objset_own_obj_nowait(zv->zv_name, zv->zv_dsobj,
+	    DMU_OST_ZVOL, ro, B_TRUE, zv, &os);
 	if (error)
 		return (error);
 

@@ -49,6 +49,7 @@
 #include <sys/sa.h>
 #include <sys/zfs_onexit.h>
 #include <sys/dsl_destroy.h>
+#include <sys/dsl_clonedup.h>
 #include <sys/vdev.h>
 #include <sys/zfeature.h>
 #include <sys/policy.h>
@@ -860,32 +861,123 @@ dmu_objset_own_impl(dsl_dataset_t *ds, dmu_objset_type_t type,
 }
 
 /*
- * dsl_pool must not be held when this is called.
- * Upon successful return, there will be a longhold on the dataset,
- * and the dsl_pool will not be held.
+ * Whether the dataset an own is after has a type other than type.
+ * Such an own fails once the dataset is owned, so it has no reason
+ * to ask the clonedup apply to let go.  The zvol prefetch at import
+ * owns every dataset of the pool as a volume.
  */
-int
-dmu_objset_own(const char *name, dmu_objset_type_t type,
-    boolean_t readonly, boolean_t decrypt, const void *tag, objset_t **osp)
+static boolean_t
+dmu_objset_own_type_differs(dsl_pool_t *dp, const char *name,
+    uint64_t obj, dmu_objset_type_t type)
+{
+	dsl_dataset_t *ds;
+	objset_t *os;
+	boolean_t differs = B_FALSE;
+	int err;
+
+	if (type == DMU_OST_ANY)
+		return (B_FALSE);
+	if (obj != 0)
+		err = dsl_dataset_hold_obj(dp, obj, FTAG, &ds);
+	else
+		err = dsl_dataset_hold(dp, name, FTAG, &ds);
+	if (err != 0)
+		return (B_FALSE);
+	if (dmu_objset_from_ds(ds, &os) == 0 &&
+	    os->os_phys->os_type != type)
+		differs = B_TRUE;
+	dsl_dataset_rele(ds, FTAG);
+	return (differs);
+}
+
+/*
+ * The clonedup apply may own the dataset, or be reading it to verify
+ * a clone source.  With may_wait set the caller holds no lock the
+ * apply needs to let go, and the own waits for such reads to land
+ * and for the apply to let go once.  Without, the own does not wait.
+ * With obj set the own finds the dataset by its object number, and
+ * name only finds the pool.
+ */
+static int
+dmu_objset_own_common(const char *name, uint64_t obj,
+    dmu_objset_type_t type, boolean_t readonly, boolean_t decrypt,
+    boolean_t may_wait, const void *tag, objset_t **osp)
 {
 	dsl_pool_t *dp;
 	dsl_dataset_t *ds;
+	dsl_clonedup_t *dy = NULL;
 	int err;
+	boolean_t yielded = B_FALSE;
 	ds_hold_flags_t flags;
 
+	ASSERT(obj == 0 || !may_wait);
 	flags = (decrypt) ? DS_HOLD_FLAG_DECRYPT : DS_HOLD_FLAG_NONE;
-	err = dsl_pool_hold(name, FTAG, &dp);
-	if (err != 0)
-		return (err);
-	err = dsl_dataset_own(dp, name, flags, tag, &ds);
-	if (err != 0) {
+	for (;;) {
+		err = dsl_pool_hold(name, FTAG, &dp);
+		if (err != 0) {
+			dsl_clonedup_yield_end(dy);
+			return (err);
+		}
+		if (obj != 0) {
+			err = dsl_dataset_own_obj(dp, obj, flags, tag,
+			    &ds);
+		} else {
+			err = dsl_dataset_own(dp, name, flags, tag,
+			    &ds);
+		}
+		/* the wrong type fails below, and asks nobody */
+		if (err == 0 && type != DMU_OST_ANY) {
+			objset_t *os;
+
+			if (dmu_objset_from_ds(ds, &os) == 0 &&
+			    os->os_phys->os_type != type) {
+				dsl_dataset_disown(ds, flags, tag);
+				err = SET_ERROR(EINVAL);
+			}
+		}
+		if (err == 0 && !ds->ds_is_snapshot) {
+			err = dsl_clonedup_src_held(dp,
+			    ds->ds_object);
+			if (err != 0)
+				dsl_dataset_disown(ds, flags, tag);
+		}
+		if (err == 0)
+			break;
+		if ((err == EBUSY || err == ERESTART) &&
+		    dmu_objset_own_type_differs(dp, name, obj, type))
+			err = SET_ERROR(EINVAL);
 		dsl_pool_rele(dp, FTAG);
-		return (err);
+		/*
+		 * A clonedup verify is reading the dataset, which
+		 * ends on its own.  Wait unless the caller cannot.
+		 */
+		if (err == ERESTART && may_wait &&
+		    !spa_namespace_held()) {
+			delay(MSEC_TO_TICK(10));
+			continue;
+		}
+		if (err == ERESTART)
+			err = SET_ERROR(EBUSY);
+		if (err == EBUSY && !may_wait)
+			return (err);
+		/* never wait with spa_namespace_lock held */
+		if (err != EBUSY || yielded || spa_namespace_held()) {
+			dsl_clonedup_yield_end(dy);
+			return (err);
+		}
+		/* the clonedup apply thread may be the owner */
+		dy = dsl_clonedup_yield_begin_name(name);
+		yielded = B_TRUE;
+		if (dy == NULL || DSL_CLONEDUP_IS_IDLE(dy)) {
+			dsl_clonedup_yield_end(dy);
+			return (err);
+		}
 	}
 	err = dmu_objset_own_impl(ds, type, readonly, decrypt, tag, osp);
 	if (err != 0) {
 		dsl_dataset_disown(ds, flags, tag);
 		dsl_pool_rele(dp, FTAG);
+		dsl_clonedup_yield_end(dy);
 		return (err);
 	}
 
@@ -895,7 +987,7 @@ dmu_objset_own(const char *name, dmu_objset_type_t type,
 	 * speed up pool import times and to keep this txg reserved
 	 * completely for recovery work.
 	 */
-	if (!readonly && !dp->dp_spa->spa_claiming &&
+	if (obj == 0 && !readonly && !dp->dp_spa->spa_claiming &&
 	    (ds->ds_dir->dd_crypto_obj == 0 || decrypt)) {
 		if (dmu_objset_userobjspace_upgradable(*osp) ||
 		    dmu_objset_projectquota_upgradable(*osp)) {
@@ -906,7 +998,48 @@ dmu_objset_own(const char *name, dmu_objset_type_t type,
 	}
 
 	dsl_pool_rele(dp, FTAG);
+	dsl_clonedup_yield_end(dy);
 	return (0);
+}
+
+/*
+ * dsl_pool must not be held when this is called.
+ * Upon successful return, there will be a longhold on the dataset,
+ * and the dsl_pool will not be held.
+ */
+int
+dmu_objset_own(const char *name, dmu_objset_type_t type,
+    boolean_t readonly, boolean_t decrypt, const void *tag,
+    objset_t **osp)
+{
+	return (dmu_objset_own_common(name, 0, type, readonly,
+	    decrypt, B_TRUE, tag, osp));
+}
+
+/*
+ * dmu_objset_own() without the wait for the clonedup apply, for a
+ * caller that holds a volume's zv_state_lock or spa_namespace_lock.
+ */
+int
+dmu_objset_own_nowait(const char *name, dmu_objset_type_t type,
+    boolean_t readonly, boolean_t decrypt, const void *tag,
+    objset_t **osp)
+{
+	return (dmu_objset_own_common(name, 0, type, readonly,
+	    decrypt, B_FALSE, tag, osp));
+}
+
+/*
+ * dmu_objset_own_nowait() of the dataset with object number obj in
+ * the pool that name is in.
+ */
+int
+dmu_objset_own_obj_nowait(const char *name, uint64_t obj,
+    dmu_objset_type_t type, boolean_t readonly, boolean_t decrypt,
+    const void *tag, objset_t **osp)
+{
+	return (dmu_objset_own_common(name, obj, type, readonly,
+	    decrypt, B_FALSE, tag, osp));
 }
 
 int
