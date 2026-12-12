@@ -65,7 +65,7 @@ log_onexit cleanup
 typeset -i COUNT=21
 typeset OP=create
 
-[ -n $TESTDIR1 ] && rm -rf $TESTDIR1/*
+[ -n "$TESTDIR1" ] && rm -rf $TESTDIR1/*
 
 log_note "Create files in the zfs dataset ..."
 

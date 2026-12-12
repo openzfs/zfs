@@ -57,7 +57,7 @@ snapctrfs=$ctrfs@$TESTSNAP
 fsdir=/$ctrfs
 snapdir=$fsdir/.zfs/snapshot/$TESTSNAP
 
-[ -n $TESTDIR ] && log_must rm -rf $TESTDIR/*
+[ -n "$TESTDIR" ] && log_must rm -rf $TESTDIR/*
 
 typeset -i COUNT=10
 

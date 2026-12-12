@@ -55,7 +55,7 @@ log_assert "Verify rollback is with respect to latest snapshot."
 
 log_onexit cleanup
 
-[ -n $TESTDIR ] && log_must rm -rf $TESTDIR/*
+[ -n "$TESTDIR" ] && log_must rm -rf $TESTDIR/*
 
 typeset -i COUNT=10
 
@@ -96,7 +96,7 @@ while [[ $i -le $COUNT ]]; do
         (( i = i + 1 ))
 done
 
-[ -n $TESTDIR ] && log_must rm -f $TESTDIR/original_file*
+[ -n "$TESTDIR" ] && log_must rm -f $TESTDIR/original_file*
 
 #
 # Now rollback to latest snapshot
