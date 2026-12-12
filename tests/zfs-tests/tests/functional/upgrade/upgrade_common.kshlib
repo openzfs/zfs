@@ -30,3 +30,20 @@ function cleanup_upgrade
 	destroy_dataset "$TESTPOOL/fs3"
 	destroy_pool "$TESTPOOL"
 }
+
+function project_quota_active # pool
+{
+	[[ "$(zpool get -H -o value feature@project_quota $1)" == "active" ]]
+}
+
+#
+# Mounting a dataset of a pool that has just enabled feature@project_quota
+# starts its upgrade in the background, which activates the feature.
+#
+function wait_project_quota_active # pool
+{
+	wait_for 60 project_quota_active $1 ||
+	    log_fail "feature@project_quota is" \
+	    "$(zpool get -H -o value feature@project_quota $1), not active"
+	sync_pool $1 true
+}
