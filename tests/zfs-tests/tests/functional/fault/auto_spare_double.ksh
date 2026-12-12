@@ -44,7 +44,7 @@ function cleanup
 	done
 
 	# Restore ZED if it was running before this test
-	if [ -n $ZED_PID ] ; then
+	if [ -n "$ZED_PID" ] ; then
 		log_must zed_start
 	fi
 }
@@ -53,7 +53,7 @@ log_assert "Cannot attach two spares to same failed vdev"
 log_onexit cleanup
 
 # Stop ZED if it's running
-if [ -n $ZED_PID ] ; then
+if [ -n "$ZED_PID" ] ; then
 	log_must zed_stop
 fi
 

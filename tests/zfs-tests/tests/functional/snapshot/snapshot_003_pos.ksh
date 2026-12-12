@@ -53,7 +53,7 @@ log_assert "Verify many snapshots of a file system can be taken."
 
 log_onexit cleanup
 
-[ -n $TESTDIR ] && log_must rm -rf $TESTDIR/*
+[ -n "$TESTDIR" ] && log_must rm -rf $TESTDIR/*
 
 typeset -i COUNT=10
 
@@ -68,7 +68,7 @@ while [[ $i -lt $COUNT ]]; do
 done
 
 log_note "Remove all of the original files"
-[ -n $TESTDIR ] && log_must rm -rf $TESTDIR/file*
+[ -n "$TESTDIR" ] && log_must rm -rf $TESTDIR/file*
 
 i=1
 while [[ $i -lt $COUNT ]]; do

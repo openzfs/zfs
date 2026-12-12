@@ -52,7 +52,7 @@ log_assert "Verify that destroying snapshots returns space to the pool."
 
 log_onexit cleanup
 
-[ -n $TESTDIR ] && log_must rm -rf $TESTDIR/*
+[ -n "$TESTDIR" ] && log_must rm -rf $TESTDIR/*
 
 typeset -i COUNT=10
 

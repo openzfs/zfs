@@ -48,7 +48,7 @@ log_assert "Verify that a snapshot of an empty file system remains empty."
 
 log_onexit cleanup
 
-[ -n $TESTDIR ] && log_must rm -rf $TESTDIR/*
+[ -n "$TESTDIR" ] && log_must rm -rf $TESTDIR/*
 
 log_must zfs snapshot $SNAPFS
 FILE_COUNT=$(ls -A $SNAPDIR | wc -l)
