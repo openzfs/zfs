@@ -217,6 +217,7 @@ zvol_geom_open(struct g_provider *pp, int flag, int count)
 	}
 
 retry:
+	err = 0;
 	zv = pp->private;
 	if (zv == NULL)
 		return (SET_ERROR(ENXIO));
@@ -288,6 +289,23 @@ retry:
 		err = zvol_first_open(zv, !(flag & FWRITE));
 		if (drop_namespace)
 			spa_namespace_exit(FTAG);
+		if (err == ERESTART) {
+			/*
+			 * The clonedup apply was asked to let go.
+			 * This open also serves the tastes of the
+			 * GEOM event thread, which must not fail, so
+			 * the wait takes no signal.  The apply's
+			 * nudge stops sending the open back after
+			 * zfs_clonedup_yield_timeout_ms, see
+			 * dsl_clonedup_yield_nudge().
+			 */
+			mutex_exit(&zv->zv_state_lock);
+			rw_exit(&zv->zv_suspend_lock);
+			drop_suspend = B_FALSE;
+			pause("zvolcd", MAX(1, MSEC_TO_TICK(10)));
+			g_topology_lock();
+			goto retry;
+		}
 		if (err)
 			goto out_locked;
 		pp->mediasize = zv->zv_volsize;
@@ -418,6 +436,7 @@ zvol_wait_close(zvol_state_t *zv)
 		return;
 	mutex_enter(&zv->zv_state_lock);
 	zv->zv_zso->zso_dying = B_TRUE;
+	atomic_store_32(&zv->zv_remove_wanted, 1);
 
 	if (zv->zv_open_count)
 		msleep(zv, &zv->zv_state_lock,
@@ -914,6 +933,7 @@ zvol_cdev_open(struct cdev *dev, int flags, int fmt, struct thread *td)
 	boolean_t drop_suspend = B_FALSE;
 
 retry:
+	err = 0;
 	zv = atomic_load_ptr(&dev->si_drv2);
 	if (zv == NULL)
 		return (SET_ERROR(ENXIO));
@@ -976,6 +996,19 @@ retry:
 		err = zvol_first_open(zv, !(flags & FWRITE));
 		if (drop_namespace)
 			spa_namespace_exit(FTAG);
+		if (err == ERESTART) {
+			/*
+			 * The clonedup apply was asked to let go.
+			 * A signal ends the wait.
+			 */
+			mutex_exit(&zv->zv_state_lock);
+			rw_exit(&zv->zv_suspend_lock);
+			drop_suspend = B_FALSE;
+			if (pause_sig("zvolcd",
+			    MAX(1, MSEC_TO_TICK(10))) != EWOULDBLOCK)
+				return (SET_ERROR(EINTR));
+			goto retry;
+		}
 		if (err)
 			goto out_locked;
 	}
@@ -991,7 +1024,7 @@ retry:
 		goto out_opened;
 	}
 	if (flags & O_EXCL) {
-		if (zv->zv_open_count != 0) {
+		if (zv->zv_open_count != zv->zv_clonedup_opens) {
 			err = SET_ERROR(EBUSY);
 			goto out_opened;
 		}
@@ -1023,7 +1056,8 @@ zvol_cdev_close(struct cdev *dev, int flags, int fmt, struct thread *td)
 
 	mutex_enter(&zv->zv_state_lock);
 	if (zv->zv_flags & ZVOL_EXCL) {
-		ASSERT3U(zv->zv_open_count, ==, 1);
+		ASSERT3U(zv->zv_open_count - zv->zv_clonedup_opens,
+		    ==, 1);
 		zv->zv_flags &= ~ZVOL_EXCL;
 	}
 
@@ -1225,7 +1259,7 @@ zvol_ensure_zilog(zvol_state_t *zv)
 	if (zv->zv_zilog == NULL) {
 		if (!rw_tryupgrade(&zv->zv_suspend_lock)) {
 			rw_exit(&zv->zv_suspend_lock);
-			rw_enter(&zv->zv_suspend_lock, RW_WRITER);
+			zvol_suspend_lock_writer(zv);
 		}
 		if (zv->zv_zilog == NULL) {
 			zv->zv_zilog = zil_open(zv->zv_objset,
@@ -1296,11 +1330,14 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 		if (dev != NULL) {
 			destroy_dev(dev);
 			dev = zsd->zsd_cdev = NULL;
-			if (zv->zv_open_count > 0) {
+			if (zv->zv_open_count >
+			    zv->zv_clonedup_opens) {
 				zv->zv_flags &= ~ZVOL_EXCL;
-				zv->zv_open_count = 0;
+				zv->zv_open_count =
+				    zv->zv_clonedup_opens;
 				/* XXX  need suspend lock but lock order */
-				zvol_last_close(zv);
+				if (zv->zv_open_count == 0)
+					zvol_last_close(zv);
 			}
 		}
 

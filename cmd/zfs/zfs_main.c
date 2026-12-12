@@ -300,10 +300,11 @@ get_usage(zfs_help_t idx)
 	case HELP_PROMOTE:
 		return ("\tpromote <clone-filesystem>\n");
 	case HELP_RECEIVE:
-		return ("\treceive [-vMnsFhu] "
+		return ("\treceive [-vMnsFhu] [-k|-K] "
 		    "[-o <property>=<value>] ... [-x <property>] ...\n"
 		    "\t    <filesystem|volume|snapshot>\n"
-		    "\treceive [-vMnsFhu] [-o <property>=<value>] ... "
+		    "\treceive [-vMnsFhu] [-k|-K] "
+		    "[-o <property>=<value>] ... "
 		    "[-x <property>] ... \n"
 		    "\t    [-d | -e] <filesystem>\n"
 		    "\treceive -A <filesystem|volume>\n");
@@ -317,12 +318,12 @@ get_usage(zfs_help_t idx)
 	case HELP_ROLLBACK:
 		return ("\trollback [-rRf] <snapshot>\n");
 	case HELP_SEND:
-		return ("\tsend [-DLPbcehnpsUVvw] "
+		return ("\tsend [-DLPbcehknpsUVvw] "
 		    "[-i|-I snapshot]\n"
 		    "\t     [-R [-X dataset[,dataset]...]]     <snapshot>\n"
-		    "\tsend [-DnVvPLecwU] [-i snapshot|bookmark] "
+		    "\tsend [-DnVvPLecwUk] [-i snapshot|bookmark] "
 		    "<filesystem|volume|snapshot>\n"
-		    "\tsend [-DnPpVvLec] [-i bookmark|snapshot] "
+		    "\tsend [-DnPpVvLeck] [-i bookmark|snapshot] "
 		    "--redact <bookmark> <snapshot>\n"
 		    "\tsend [-nVvPe] -t <receive_resume_token>\n"
 		    "\tsend [-PnVv] --saved filesystem\n");
@@ -4783,11 +4784,12 @@ zfs_do_send(int argc, char **argv)
 		{"saved",	no_argument,		NULL, 'S'},
 		{"exclude",	required_argument,	NULL, 'X'},
 		{"no-preserve-encryption",	no_argument,	NULL, 'U'},
+		{"clone-refs",	no_argument,		NULL, 'k'},
 		{0, 0, 0, 0}
 	};
 
 	/* check options */
-	while ((c = getopt_long(argc, argv, ":i:I:RsDpVvnPLeht:cwbd:SX:U",
+	while ((c = getopt_long(argc, argv, ":i:I:RsDpVvnPLeht:cwbd:SX:Uk",
 	    long_options, NULL)) != -1) {
 		switch (c) {
 		case 'X':
@@ -4863,6 +4865,9 @@ zfs_do_send(int argc, char **argv)
 			break;
 		case 'c':
 			flags.compress = B_TRUE;
+			break;
+		case 'k':
+			flags.clone_refs = B_TRUE;
 			break;
 		case 'w':
 			flags.raw = B_TRUE;
@@ -4964,7 +4969,8 @@ zfs_do_send(int argc, char **argv)
 		if (fromname != NULL || flags.replicate || flags.props ||
 		    flags.doall || flags.backup ||
 		    flags.holds || flags.largeblock || flags.embed_data ||
-		    flags.compress || flags.raw || redactbook != NULL) {
+		    flags.compress || flags.raw || flags.clone_refs ||
+		    redactbook != NULL) {
 			free(excludes.list);
 
 			(void) fprintf(stderr, "incompatible flags "
@@ -5173,7 +5179,7 @@ zfs_do_receive(int argc, char **argv)
 		nomem();
 
 	/* check options */
-	while ((c = getopt(argc, argv, ":o:x:dehMnuvFsAc")) != -1) {
+	while ((c = getopt(argc, argv, ":o:x:dehMnuvFsAckK")) != -1) {
 		switch (c) {
 		case 'o':
 			if (!parseprop(props, optarg)) {
@@ -5232,6 +5238,25 @@ zfs_do_receive(int argc, char **argv)
 		case 'c':
 			flags.heal = B_TRUE;
 			break;
+		case 'k':
+			if (flags.clonedup_match) {
+				(void) fprintf(stderr, "invalid "
+				    "option combination: -k and -K "
+				    "are mutually exclusive\n");
+				usage(B_FALSE);
+			}
+			flags.clonedup = B_TRUE;
+			break;
+		case 'K':
+			if (flags.clonedup && !flags.clonedup_match) {
+				(void) fprintf(stderr, "invalid "
+				    "option combination: -k and -K "
+				    "are mutually exclusive\n");
+				usage(B_FALSE);
+			}
+			flags.clonedup = B_TRUE;
+			flags.clonedup_match = B_TRUE;
+			break;
 		case ':':
 			(void) fprintf(stderr, "missing argument for "
 			    "'%c' option\n", optopt);
@@ -5251,6 +5276,13 @@ zfs_do_receive(int argc, char **argv)
 	if (flags.istail)
 		flags.isprefix = B_TRUE;
 
+	if (flags.clonedup && flags.heal) {
+		(void) fprintf(stderr, "invalid option combination: "
+		    "-%c cannot be used with -c\n",
+		    flags.clonedup_match ? 'K' : 'k');
+		usage(B_FALSE);
+	}
+
 	/* check number of arguments */
 	if (argc < 1) {
 		(void) fprintf(stderr, "missing snapshot argument\n");
@@ -5263,7 +5295,8 @@ zfs_do_receive(int argc, char **argv)
 
 	if (abort_resumable) {
 		if (flags.isprefix || flags.istail || flags.dryrun ||
-		    flags.resumable || flags.nomount) {
+		    flags.resumable || flags.nomount ||
+		    flags.clonedup) {
 			(void) fprintf(stderr, "invalid option\n");
 			usage(B_FALSE);
 		}

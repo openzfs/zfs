@@ -649,6 +649,7 @@ test_send_new(const char *snapshot, int fd)
 	fnvlist_add_boolean(optional, "embedok");
 	fnvlist_add_boolean(optional, "compressok");
 	fnvlist_add_boolean(optional, "rawok");
+	fnvlist_add_boolean(optional, "clonesok");
 
 	/*
 	 * TODO - Resumable send is harder to set up. So we currently
@@ -701,6 +702,8 @@ test_recv_new(const char *dataset, int fd)
 	fnvlist_add_nvlist(optional, "localprops", props);
 	fnvlist_add_boolean(optional, "force");
 	fnvlist_add_boolean(optional, "heal");
+	fnvlist_add_boolean(optional, "clonedup");
+	fnvlist_add_boolean(optional, "clonedup_match");
 	fnvlist_add_int32(optional, "cleanup_fd", cleanup_fd);
 
 	/*
@@ -733,6 +736,7 @@ test_send_space(const char *snapshot1, const char *snapshot2)
 	fnvlist_add_boolean(optional, "embedok");
 	fnvlist_add_boolean(optional, "compressok");
 	fnvlist_add_boolean(optional, "rawok");
+	fnvlist_add_boolean(optional, "clonesok");
 
 	IOC_INPUT_TEST(ZFS_IOC_SEND_SPACE, snapshot2, NULL, optional, 0);
 
@@ -858,7 +862,61 @@ test_scrub(const char *pool)
 	required = fnvlist_alloc();
 	fnvlist_add_uint64(required, "scan_type", POOL_SCAN_SCRUB);
 	fnvlist_add_uint64(required, "scan_command", POOL_SCRUB_NORMAL);
-	fnvlist_add_uint64(optional, "scan_flags", POOL_SCRUB_THOROUGH << 1);
+	fnvlist_add_uint64(optional, "scan_flags",
+	    POOL_SCRUB_FLAGS_MASK + 1);
+	IOC_INPUT_TEST(ZFS_IOC_POOL_SCRUB, pool, required, optional,
+	    EINVAL);
+	nvlist_free(optional);
+	nvlist_free(required);
+
+	/* clonedup flags on a scrub */
+	required = fnvlist_alloc();
+	optional = fnvlist_alloc();
+	fnvlist_add_uint64(required, "scan_type", POOL_SCAN_SCRUB);
+	fnvlist_add_uint64(required, "scan_command",
+	    POOL_SCRUB_NORMAL);
+	fnvlist_add_uint64(optional, "scan_flags",
+	    POOL_SCRUB_CLONEDUP_FULL);
+	IOC_INPUT_TEST(ZFS_IOC_POOL_SCRUB, pool, required, optional,
+	    EINVAL);
+	nvlist_free(optional);
+	nvlist_free(required);
+
+	/* thorough, dates, and from-last-txg on a clonedup */
+	required = fnvlist_alloc();
+	optional = fnvlist_alloc();
+	fnvlist_add_uint64(required, "scan_type", POOL_SCAN_CLONEDUP);
+	fnvlist_add_uint64(required, "scan_command",
+	    POOL_SCRUB_NORMAL);
+	fnvlist_add_uint64(optional, "scan_flags",
+	    POOL_SCRUB_THOROUGH);
+	IOC_INPUT_TEST(ZFS_IOC_POOL_SCRUB, pool, required, optional,
+	    EINVAL);
+	nvlist_free(optional);
+
+	optional = fnvlist_alloc();
+	fnvlist_add_uint64(optional, "scan_date_start", 1);
+	IOC_INPUT_TEST(ZFS_IOC_POOL_SCRUB, pool, required, optional,
+	    EINVAL);
+	nvlist_free(optional);
+	nvlist_free(required);
+
+	required = fnvlist_alloc();
+	fnvlist_add_uint64(required, "scan_type", POOL_SCAN_CLONEDUP);
+	fnvlist_add_uint64(required, "scan_command",
+	    POOL_SCRUB_FROM_LAST_TXG);
+	IOC_INPUT_TEST(ZFS_IOC_POOL_SCRUB, pool, required, NULL,
+	    EINVAL);
+	nvlist_free(required);
+
+	/* full and quick together */
+	required = fnvlist_alloc();
+	optional = fnvlist_alloc();
+	fnvlist_add_uint64(required, "scan_type", POOL_SCAN_CLONEDUP);
+	fnvlist_add_uint64(required, "scan_command",
+	    POOL_SCRUB_NORMAL);
+	fnvlist_add_uint64(optional, "scan_flags",
+	    POOL_SCRUB_CLONEDUP_FULL | POOL_SCRUB_CLONEDUP_QUICK);
 	IOC_INPUT_TEST(ZFS_IOC_POOL_SCRUB, pool, required, optional, EINVAL);
 	nvlist_free(optional);
 	nvlist_free(required);

@@ -73,6 +73,8 @@ typedef struct dmu_recv_cookie {
 	zio_cksum_t drc_prev_cksum;
 	/* Sorted list of objects not to issue prefetches for. */
 	objlist_t *drc_ignore_objlist;
+	/* clone hints the stream brings, for receive -k and -K */
+	struct dsl_clonedup_rctx *drc_cd;
 } dmu_recv_cookie_t;
 
 int dmu_recv_begin(const char *, const char *, dmu_replay_record_t *,
@@ -98,6 +100,8 @@ int recv_check_drr_object(const struct drr_object *, spa_t *, boolean_t raw,
     boolean_t spill, uint64_t featureflags, char *errbuf, size_t errbuflen);
 int recv_check_drr_free(const struct drr_free *, char *errbuf,
     size_t errbuflen);
+int recv_check_drr_clone(const struct drr_clone *, char *errbuf,
+    size_t errbuflen);
 int recv_check_drr_freeobjects(const struct drr_freeobjects *, char *errbuf,
     size_t errbuflen);
 int recv_check_drr_object_range(const struct drr_object_range *, boolean_t raw,
@@ -106,6 +110,8 @@ int recv_check_drr_spill(const struct drr_spill *, spa_t *, boolean_t raw,
     uint64_t featureflags, char *errbuf, size_t errbuflen);
 int recv_check_drr_write(const struct drr_write *, spa_t *, boolean_t raw,
     uint64_t featureflags, char *errbuf, size_t errbuflen);
+int recv_check_drr_write_hint(const struct drr_write *, char *errbuf,
+    size_t errbuflen);
 int recv_check_drr_write_embedded(const struct drr_write_embedded *, spa_t *,
     boolean_t raw, uint64_t featureflags, char *errbuf, size_t errbuflen);
 

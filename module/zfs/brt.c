@@ -1233,6 +1233,40 @@ brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp)
 	return (refcnt);
 }
 
+/*
+ * The reference count of bp's block as the BRT's ZAP holds it.  It
+ * reads only the ZAP, under bv_mos_entries_lock as brt_prefetch()
+ * does, and never bv_tree or bv_entcount, so open context and the
+ * sync thread can both call it.  In the sync thread after brt_sync()
+ * the ZAP holds every change through the syncing txg; in open
+ * context it gives the last synced count.  A vdev with no BRT, one
+ * not initiated and a block with no entry give 0.  Any other error
+ * is returned, and *refcntp is then 0.
+ */
+int
+brt_entry_refcount(spa_t *spa, const blkptr_t *bp, uint64_t *refcntp)
+{
+	brt_entry_t bre;
+	uint64_t vdevid;
+	int error;
+
+	*refcntp = 0;
+	if (spa->spa_brt_nvdevs == 0)
+		return (0);
+	brt_entry_fill(bp, &bre, &vdevid);
+	brt_vdev_t *brtvd = brt_vdev(spa, vdevid, B_FALSE);
+	if (brtvd == NULL || !brtvd->bv_initiated)
+		return (0);
+	rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
+	error = brt_entry_lookup(spa, brtvd, &bre);
+	rw_exit(&brtvd->bv_mos_entries_lock);
+	if (error == ENOENT)
+		return (0);
+	if (error == 0)
+		*refcntp = bre.bre_count;
+	return (error);
+}
+
 static void
 brt_prefetch(brt_vdev_t *brtvd, const blkptr_t *bp)
 {
@@ -1394,6 +1428,43 @@ brt_pending_remove(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx)
 
 	if (bre)
 		kmem_cache_free(brt_entry_cache, bre);
+}
+
+/*
+ * Whether a clone in txg added a reference to bp's block that
+ * brt_pending_apply() has not counted yet.  The caller keeps txg
+ * from syncing, and txg - TXG_SIZE has synced.  So the trees it
+ * reads hold only txg's clones, and syncing context, which changes
+ * the syncing txg's trees without their locks, does not touch them.
+ */
+boolean_t
+brt_pending_in_txg(spa_t *spa, const blkptr_t *bp, uint64_t txg)
+{
+	brt_entry_t bre_search;
+	kmutex_t *lock;
+	avl_tree_t *tree;
+	boolean_t found;
+
+	bre_search.bre_bp = *bp;
+	if (BP_GET_DEDUP(bp)) {
+		brt_dedup_shard_t *bds =
+		    &spa->spa_brt_dedup[BRT_DEDUP_SHARD(bp)];
+
+		lock = &bds->bds_lock;
+		tree = &bds->bds_tree[txg & TXG_MASK];
+	} else {
+		brt_vdev_t *brtvd = brt_vdev(spa,
+		    DVA_GET_VDEV(&bp->blk_dva[0]), B_FALSE);
+
+		if (brtvd == NULL)
+			return (B_FALSE);
+		lock = &brtvd->bv_pending_lock;
+		tree = &brtvd->bv_pending_tree[txg & TXG_MASK];
+	}
+	mutex_enter(lock);
+	found = avl_find(tree, &bre_search, NULL) != NULL;
+	mutex_exit(lock);
+	return (found);
 }
 
 typedef struct brt_pending_vdev_arg {

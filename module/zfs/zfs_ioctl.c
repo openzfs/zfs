@@ -160,6 +160,7 @@
 #include <sys/zfs_quota.h>
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_znode.h>
+#include <sys/zfs_vnops.h>
 #include <sys/zap.h>
 #include <sys/spa.h>
 #include <sys/spa_impl.h>
@@ -195,6 +196,8 @@
 #include <sys/dmu_send.h>
 #include <sys/dmu_recv.h>
 #include <sys/dsl_destroy.h>
+#include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_hint.h>
 #include <sys/dsl_bookmark.h>
 #include <sys/dsl_userhold.h>
 #include <sys/zfeature.h>
@@ -1938,7 +1941,7 @@ zfs_scan_ioc_validate(uint64_t scan_type, uint64_t scan_cmd,
 
 	/* Reject undefined bits in scan_flags. */
 	if (scan_flags != 0 &&
-	    (scan_flags & ~POOL_SCRUB_THOROUGH) != 0)
+	    (scan_flags & ~POOL_SCRUB_FLAGS_MASK) != 0)
 		return (SET_ERROR(EINVAL));
 
 	/* PAUSE must not be combined with any other scrub command. */
@@ -1950,8 +1953,22 @@ zfs_scan_ioc_validate(uint64_t scan_type, uint64_t scan_cmd,
 	    (date_start != 0 || date_end != 0))
 		return (SET_ERROR(EINVAL));
 
-	/* Scan flags only apply to scrubs. */
-	if (scan_flags != 0 && scan_type != POOL_SCAN_SCRUB)
+	/* Thorough is for scrubs, the clonedup flags for clonedup. */
+	if ((scan_flags & POOL_SCRUB_THOROUGH) &&
+	    scan_type != POOL_SCAN_SCRUB)
+		return (SET_ERROR(EINVAL));
+	if ((scan_flags & (POOL_SCRUB_CLONEDUP_FULL |
+	    POOL_SCRUB_CLONEDUP_QUICK |
+	    POOL_SCRUB_CLONEDUP_DRYRUN |
+	    POOL_SCRUB_CLONEDUP_STOP)) &&
+	    scan_type != POOL_SCAN_CLONEDUP)
+		return (SET_ERROR(EINVAL));
+	/* A clonedup stop carries nothing else. */
+	if ((scan_flags & POOL_SCRUB_CLONEDUP_STOP) &&
+	    (scan_flags != POOL_SCRUB_CLONEDUP_STOP || scan_cmd != 0))
+		return (SET_ERROR(EINVAL));
+	if ((scan_flags & POOL_SCRUB_CLONEDUP_FULL) &&
+	    (scan_flags & POOL_SCRUB_CLONEDUP_QUICK))
 		return (SET_ERROR(EINVAL));
 
 	/* Pause and stop must not carry scrub flags. */
@@ -2006,9 +2023,13 @@ zfs_ioc_pool_scan(zfs_cmd_t *zc)
 	if ((error = spa_open(zc->zc_name, &spa, FTAG)) != 0)
 		return (error);
 
-	if (zc->zc_flags == POOL_SCRUB_PAUSE) {
+	if (zc->zc_flags == POOL_SCRUB_PAUSE &&
+	    zc->zc_cookie == POOL_SCAN_CLONEDUP)
+		error = dsl_scan_clonedup_pause_resume(
+		    spa_get_dsl(spa), POOL_SCRUB_PAUSE, 0);
+	else if (zc->zc_flags == POOL_SCRUB_PAUSE)
 		error = spa_scrub_pause_resume(spa, POOL_SCRUB_PAUSE);
-	} else if (zc->zc_cookie == POOL_SCAN_NONE)
+	else if (zc->zc_cookie == POOL_SCAN_NONE)
 		error = spa_scan_stop(spa);
 	else if (zc->zc_flags & POOL_SCRUB_FROM_LAST_TXG)
 		error = spa_scan_range(spa, zc->zc_cookie,
@@ -2063,10 +2084,16 @@ zfs_ioc_pool_scrub(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 	if ((error = spa_open(poolname, &spa, FTAG)) != 0)
 		return (error);
 
-	if (scan_cmd == POOL_SCRUB_PAUSE) {
+	if (scan_cmd == POOL_SCRUB_PAUSE &&
+	    scan_type == POOL_SCAN_CLONEDUP) {
+		error = dsl_scan_clonedup_pause_resume(
+		    spa_get_dsl(spa), POOL_SCRUB_PAUSE, 0);
+	} else if (scan_cmd == POOL_SCRUB_PAUSE) {
 		error = spa_scrub_pause_resume(spa, POOL_SCRUB_PAUSE);
 	} else if (scan_type == POOL_SCAN_NONE) {
 		error = spa_scan_stop(spa);
+	} else if (scan_flags & POOL_SCRUB_CLONEDUP_STOP) {
+		error = dsl_scan_cancel_clonedup(spa_get_dsl(spa));
 	} else {
 		uint64_t txg_start = 0, txg_end = 0;
 
@@ -4585,6 +4612,8 @@ zfs_ioc_channel_program(const char *poolname, nvlist_t *innvl,
 	uint64_t instrlimit, memlimit;
 	boolean_t sync_flag;
 	nvpair_t *nvarg = NULL;
+	dsl_clonedup_t *dy;
+	int err;
 
 	program = fnvlist_lookup_string(innvl, ZCP_ARG_PROGRAM);
 	if (0 != nvlist_lookup_boolean_value(innvl, ZCP_ARG_SYNC, &sync_flag)) {
@@ -4617,8 +4646,21 @@ zfs_ioc_channel_program(const char *poolname, nvlist_t *innvl,
 			return (error);
 	}
 
-	return (zcp_eval(poolname, program, sync_flag, instrlimit, memlimit,
-	    nvarg, outnvl));
+	if (!sync_flag) {
+		return (zcp_eval(poolname, program, sync_flag,
+		    instrlimit, memlimit, nvarg, outnvl));
+	}
+	/*
+	 * A program run in syncing context can destroy, roll back
+	 * and promote, and cannot wait there for the clonedup apply
+	 * to let go of a dataset, so ask it to before the program
+	 * starts.
+	 */
+	dy = dsl_clonedup_yield_begin_name(poolname);
+	err = zcp_eval(poolname, program, sync_flag, instrlimit,
+	    memlimit, nvarg, outnvl);
+	dsl_clonedup_yield_end(dy);
+	return (err);
 }
 #endif
 
@@ -5133,6 +5175,7 @@ static const zfs_ioc_key_t zfs_keys_rollback[] = {
 static int
 zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 {
+	dsl_clonedup_t *dy;
 	zfsvfs_t *zfsvfs;
 	zvol_state_handle_t *zv;
 	const char *target = NULL;
@@ -5151,6 +5194,7 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 			return (SET_ERROR(EINVAL));
 	}
 
+	dy = dsl_clonedup_yield_begin_name(fsname);
 	if (getzfsvfs(fsname, &zfsvfs) == 0) {
 		dsl_dataset_t *ds;
 
@@ -5172,6 +5216,7 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	} else {
 		error = dsl_dataset_rollback(fsname, target, NULL, outnvl);
 	}
+	dsl_clonedup_yield_end(dy);
 	return (error);
 }
 
@@ -5753,9 +5798,11 @@ static boolean_t zfs_ioc_recv_inject_err;
 static int
 zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
     nvlist_t *recvprops, nvlist_t *localprops, nvlist_t *hidden_args,
-    boolean_t force, boolean_t heal, boolean_t resumable, int input_fd,
+    boolean_t force, boolean_t heal, boolean_t resumable,
+    boolean_t clonedup, boolean_t cd_match, int input_fd,
     dmu_replay_record_t *begin_record, uint64_t *read_bytes,
-    uint64_t *errflags, nvlist_t **errors)
+    uint64_t *errflags, uint64_t *cd_cloned, uint64_t *cd_saved,
+    uint64_t *cd_skip, int *cd_err, nvlist_t **errors)
 {
 	dmu_recv_cookie_t drc;
 	int error = 0;
@@ -5769,6 +5816,9 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	boolean_t first_recvd_props = B_FALSE;
 	boolean_t tofs_was_redacted;
 	zfs_file_t *input_fp;
+	dsl_clonedup_rctx_t *cd_rc = NULL;
+	spa_t *cd_spa = NULL;
+	uint64_t cd_skip_now = ZFS_CLONEDUP_SKIP_ERROR;
 
 	*read_bytes = 0;
 	*errflags = 0;
@@ -5794,6 +5844,18 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	 */
 	if (drc.drc_ivset_diverged)
 		*errflags |= ZPROP_ERR_IVSET_DIVERGED;
+
+	/*
+	 * The pass takes the stream's clone hints, and under -K the
+	 * table's matches.  The pool stays open until what the pass
+	 * adds to the table is handed to sync.
+	 */
+	if (clonedup && !drc.drc_raw && !drc.drc_heal &&
+	    spa_open(tofs, &cd_spa, FTAG) == 0) {
+		cd_rc = dsl_clonedup_rctx_create(spa_get_dsl(cd_spa),
+		    cd_match);
+		drc.drc_cd = cd_rc;
+	}
 
 	/*
 	 * Set properties before we receive the stream so that they are applied
@@ -5900,7 +5962,51 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	if (error == 0) {
 		zfsvfs_t *zfsvfs = NULL;
 		zvol_state_handle_t *zv = NULL;
+		dsl_clonedup_t *dy;
 
+		/*
+		 * The pass runs ahead of the yield below.  Inside it,
+		 * an apply that starts on another pool could wait for
+		 * the whole pass.
+		 */
+		if (clonedup) {
+			uint64_t cloned = 0;
+			uint64_t saved = 0;
+			uint64_t skip = ZFS_CLONEDUP_SKIP_NONE;
+			int cerr = SET_ERROR(ENOTSUP);
+
+			if (drc.drc_heal) {
+				skip = ZFS_CLONEDUP_SKIP_HEAL;
+			} else if (drc.drc_raw) {
+				skip = ZFS_CLONEDUP_SKIP_RAW;
+			} else {
+				cerr = dsl_clonedup_recv(
+				    drc.drc_ds->ds_dir->dd_pool,
+				    drc.drc_ds, cd_rc,
+				    drc.drc_fromsnapobj,
+				    &cloned, &saved, &skip);
+				cd_skip_now = skip;
+			}
+			if (skip != ZFS_CLONEDUP_SKIP_NONE) {
+				zfs_dbgmsg("clonedup: receive into "
+				    "%s: pass skipped, err %d, "
+				    "reason %llu", tofs, cerr,
+				    (u_longlong_t)skip);
+			} else if (cerr != 0) {
+				zfs_dbgmsg("clonedup: receive into "
+				    "%s: pass ended, err %d", tofs,
+				    cerr);
+			}
+			if (cd_cloned != NULL)
+				*cd_cloned = cloned;
+			if (cd_saved != NULL)
+				*cd_saved = saved;
+			if (cd_skip != NULL)
+				*cd_skip = skip;
+			if (cd_err != NULL)
+				*cd_err = cerr;
+		}
+		dy = dsl_clonedup_yield_begin_name(tofs);
 		if (getzfsvfs(tofs, &zfsvfs) == 0) {
 			/* online recv */
 			dsl_dataset_t *ds;
@@ -5934,6 +6040,21 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			zvol_resume(zv);
 		} else {
 			error = dmu_recv_end(&drc, NULL);
+		}
+		dsl_clonedup_yield_end(dy);
+
+		/* the pass's additions name the snapshot's blocks */
+		if (error == 0 && cd_rc != NULL &&
+		    cd_skip_now == ZFS_CLONEDUP_SKIP_NONE) {
+			int aerr = dsl_clonedup_rctx_append(
+			    spa_get_dsl(cd_spa), cd_rc, tofs, tosnap,
+			    begin_record->drr_u.drr_begin.drr_toguid);
+
+			if (aerr != 0 && aerr != ENOTSUP) {
+				zfs_dbgmsg("clonedup: receive into "
+				    "%s: table not updated, err %d",
+				    tofs, aerr);
+			}
 		}
 
 		/* Set delayed properties now, after we're done receiving. */
@@ -6074,6 +6195,10 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 		nvlist_free(inheritprops);
 	}
 out:
+	if (cd_spa != NULL) {
+		dsl_clonedup_rctx_destroy(spa_get_dsl(cd_spa), cd_rc);
+		spa_close(cd_spa, FTAG);
+	}
 	zfs_file_put(input_fp);
 	nvlist_free(origrecvd);
 	nvlist_free(origprops);
@@ -6143,8 +6268,9 @@ zfs_ioc_recv(zfs_cmd_t *zc)
 	begin_record.drr_u.drr_begin = zc->zc_begin_record;
 
 	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvdprops, localprops,
-	    NULL, zc->zc_guid, B_FALSE, B_FALSE, zc->zc_cookie, &begin_record,
-	    &zc->zc_cookie, &zc->zc_obj, &errors);
+	    NULL, zc->zc_guid, B_FALSE, B_FALSE, B_FALSE, B_FALSE,
+	    zc->zc_cookie, &begin_record, &zc->zc_cookie,
+	    &zc->zc_obj, NULL, NULL, NULL, NULL, &errors);
 
 	/*
 	 * Now that all props, initial and delayed, are set, report the prop
@@ -6182,6 +6308,11 @@ out:
  *     (optional) "force" -> force flag (value ignored)
  *     (optional) "heal" -> use send stream to heal data corruption
  *     (optional) "resumable" -> resumable flag (value ignored)
+ *     (optional) "clonedup" -> (value ignored)
+ *         presence runs a clonedup pass on the received blocks
+ *     (optional) "clonedup_match" -> (value ignored)
+ *         presence also looks the blocks up in the clonedup table,
+ *         and needs "clonedup"
  *     (optional) "cleanup_fd" -> unused
  *     (optional) "action_handle" -> unused
  *     (optional) "hidden_args" -> { "wkeydata" -> value }
@@ -6190,6 +6321,13 @@ out:
  * outnvl: {
  *     "read_bytes" -> number of bytes read
  *     "error_flags" -> zprop_errflags_t
+ *     (optional) "clonedup_cloned" -> blocks the pass cloned
+ *     (optional) "clonedup_saved" -> allocated bytes the pass saved
+ *         both present when innvl has "clonedup"
+ *     (optional) "clonedup_skip_reason" -> zfs_clonedup_skip_t
+ *         present when the pass did not run
+ *     (optional) "clonedup_errno" -> errno of a pass that did not
+ *         run or that ended early
  *     "errors" -> error for each unapplied received property (nvlist)
  * }
  */
@@ -6203,6 +6341,8 @@ static const zfs_ioc_key_t zfs_keys_recv_new[] = {
 	{"force",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"heal",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"resumable",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"clonedup",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"clonedup_match",	DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"cleanup_fd",		DATA_TYPE_INT32,	ZK_OPTIONAL},
 	{"action_handle",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{"hidden_args",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
@@ -6223,6 +6363,12 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	char tofs[ZFS_MAX_DATASET_NAME_LEN];
 	boolean_t force;
 	boolean_t heal;
+	boolean_t clonedup;
+	boolean_t cd_match;
+	uint64_t cd_cloned = 0;
+	uint64_t cd_saved = 0;
+	uint64_t cd_skip = 0;
+	int cd_err = 0;
 	boolean_t resumable;
 	uint64_t read_bytes = 0;
 	uint64_t errflags = 0;
@@ -6255,6 +6401,10 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	force = nvlist_exists(innvl, "force");
 	heal = nvlist_exists(innvl, "heal");
 	resumable = nvlist_exists(innvl, "resumable");
+	clonedup = nvlist_exists(innvl, "clonedup");
+	cd_match = nvlist_exists(innvl, "clonedup_match");
+	if (cd_match && !clonedup)
+		return (SET_ERROR(EINVAL));
 
 	/* we still use "props" here for backwards compatibility */
 	error = nvlist_lookup_nvlist(innvl, "props", &recvprops);
@@ -6270,11 +6420,26 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		goto out;
 
 	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvprops, localprops,
-	    hidden_args, force, heal, resumable, input_fd, begin_record,
-	    &read_bytes, &errflags, &errors);
+	    hidden_args, force, heal, resumable, clonedup, cd_match,
+	    input_fd, begin_record, &read_bytes, &errflags,
+	    &cd_cloned, &cd_saved, &cd_skip, &cd_err, &errors);
 
 	fnvlist_add_uint64(outnvl, "read_bytes", read_bytes);
 	fnvlist_add_uint64(outnvl, "error_flags", errflags);
+	if (clonedup) {
+		fnvlist_add_uint64(outnvl, "clonedup_cloned",
+		    cd_cloned);
+		fnvlist_add_uint64(outnvl, "clonedup_saved",
+		    cd_saved);
+		if (cd_skip != 0) {
+			fnvlist_add_uint64(outnvl,
+			    "clonedup_skip_reason", cd_skip);
+		}
+		if (cd_err != 0) {
+			fnvlist_add_uint64(outnvl,
+			    "clonedup_errno", cd_err);
+		}
+	}
 	fnvlist_add_nvlist(outnvl, "errors", errors);
 
 out:
@@ -6401,6 +6566,7 @@ zfs_ioc_send(zfs_cmd_t *zc)
 	boolean_t compressok = (zc->zc_flags & 0x4);
 	boolean_t rawok = (zc->zc_flags & 0x8);
 	boolean_t savedok = (zc->zc_flags & 0x10);
+	boolean_t clonesok = (zc->zc_flags & 0x20);
 
 	if (zc->zc_obj != 0) {
 		dsl_pool_t *dp;
@@ -6466,7 +6632,8 @@ zfs_ioc_send(zfs_cmd_t *zc)
 		off = zfs_file_off(dba.dba_fp);
 		error = dmu_send_obj(zc->zc_name, zc->zc_sendobj,
 		    zc->zc_fromobj, embedok, large_block_ok, compressok,
-		    rawok, savedok, zc->zc_cookie, &off, &out);
+		    rawok, savedok, clonesok, zc->zc_cookie, &off,
+		    &out);
 
 		dump_bytes_fini(&dba);
 	}
@@ -7391,6 +7558,8 @@ zfs_ioc_space_snaps(const char *lastsnap, nvlist_t *innvl, nvlist_t *outnvl)
  *         presence indicates raw encrypted records should be used.
  *     (optional) "savedok" -> (value ignored)
  *         presence indicates we should send a partially received snapshot
+ *     (optional) "clonesok" -> (value ignored)
+ *         presence indicates DRR_CLONE records are permitted
  *     (optional) "resume_object" and "resume_offset" -> (uint64)
  *         if present, resume send stream from specified object and offset.
  *     (optional) "redactbook" -> (string)
@@ -7408,6 +7577,7 @@ static const zfs_ioc_key_t zfs_keys_send_new[] = {
 	{"compressok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"rawok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"savedok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"clonesok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"resume_object",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{"resume_offset",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{"redactbook",		DATA_TYPE_STRING,	ZK_OPTIONAL},
@@ -7426,6 +7596,7 @@ zfs_ioc_send_new(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
 	boolean_t compressok;
 	boolean_t rawok;
 	boolean_t savedok;
+	boolean_t clonesok;
 	uint64_t resumeobj = 0;
 	uint64_t resumeoff = 0;
 	const char *redactbook = NULL;
@@ -7439,6 +7610,7 @@ zfs_ioc_send_new(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
 	compressok = nvlist_exists(innvl, "compressok");
 	rawok = nvlist_exists(innvl, "rawok");
 	savedok = nvlist_exists(innvl, "savedok");
+	clonesok = nvlist_exists(innvl, "clonesok");
 
 	(void) nvlist_lookup_uint64(innvl, "resume_object", &resumeobj);
 	(void) nvlist_lookup_uint64(innvl, "resume_offset", &resumeoff);
@@ -7453,8 +7625,8 @@ zfs_ioc_send_new(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
 
 	off = zfs_file_off(dba.dba_fp);
 	error = dmu_send(snapname, fromname, embedok, largeblockok,
-	    compressok, rawok, savedok, resumeobj, resumeoff,
-	    redactbook, fd, &off, &out);
+	    compressok, rawok, savedok, clonesok, resumeobj,
+	    resumeoff, redactbook, fd, &off, &out);
 
 	dump_bytes_fini(&dba);
 
@@ -7486,6 +7658,8 @@ send_space_sum(objset_t *os, void *buf, int len, void *arg)
  *         presence indicates compressed DRR_WRITE records are permitted
  *     (optional) "rawok" -> (value ignored)
  *         presence indicates raw encrypted records should be used.
+ *     (optional) "clonesok" -> (value ignored)
+ *         presence indicates DRR_CLONE records are permitted
  *     (optional) "resume_object" and "resume_offset" -> (uint64)
  *         if present, resume send stream from specified object and offset.
  *     (optional) "fd" -> file descriptor to use as a cookie for progress
@@ -7503,6 +7677,7 @@ static const zfs_ioc_key_t zfs_keys_send_space[] = {
 	{"embedok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"compressok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"rawok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"clonesok",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"fd",			DATA_TYPE_INT32,	ZK_OPTIONAL},
 	{"redactbook",		DATA_TYPE_STRING,	ZK_OPTIONAL},
 	{"resume_object",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
@@ -7548,6 +7723,7 @@ zfs_ioc_send_space(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
 	compressok = nvlist_exists(innvl, "compressok");
 	rawok = nvlist_exists(innvl, "rawok");
 	savedok = nvlist_exists(innvl, "savedok");
+	boolean_t clonesok = nvlist_exists(innvl, "clonesok");
 	boolean_t from = (nvlist_lookup_string(innvl, "from", &fromname) == 0);
 	boolean_t altbook = (nvlist_lookup_string(innvl, "redactbook",
 	    &redactlist_book) == 0);
@@ -7622,8 +7798,8 @@ zfs_ioc_send_space(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
 		dsl_dataset_rele(tosnap, FTAG);
 		dsl_pool_rele(dp, FTAG);
 		error = dmu_send(snapname, fromname, embedok, largeblockok,
-		    compressok, rawok, savedok, resumeobj, resumeoff,
-		    redactlist_book, fd, &off, &out);
+		    compressok, rawok, savedok, clonesok, resumeobj,
+		    resumeoff, redactlist_book, fd, &off, &out);
 	} else {
 		error = dmu_send_estimate_fast(tosnap, fromsnap,
 		    (from && strchr(fromname, '#') != NULL ? &zbm : NULL),
@@ -8605,6 +8781,28 @@ zfsdev_state_destroy(void *priv)
 	zs->zs_minor = -1;
 }
 
+/*
+ * A clonedup dry run changes nothing, so it records nothing.  cmd is
+ * an index into zfs_ioc_vec, as zfsdev_ioctl_common() has it, not an
+ * ioctl number.
+ */
+static boolean_t
+zfs_ioc_history_skip(int cmd, nvlist_t *innvl)
+{
+	uint64_t type;
+	uint64_t flags;
+
+	if (cmd + ZFS_IOC_FIRST != ZFS_IOC_POOL_SCRUB ||
+	    innvl == NULL)
+		return (B_FALSE);
+	if (nvlist_lookup_uint64(innvl, "scan_type", &type) != 0 ||
+	    type != POOL_SCAN_CLONEDUP)
+		return (B_FALSE);
+	if (nvlist_lookup_uint64(innvl, "scan_flags", &flags) != 0)
+		return (B_FALSE);
+	return ((flags & POOL_SCRUB_CLONEDUP_DRYRUN) != 0);
+}
+
 long
 zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 {
@@ -8744,6 +8942,8 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 		int puterror = 0;
 		spa_t *spa;
 		nvlist_t *lognv = NULL;
+		boolean_t do_log = vec->zvec_allow_log &&
+		    !zfs_ioc_history_skip(cmd, innvl);
 
 		ASSERT0P(vec->zvec_legacy_func);
 
@@ -8751,7 +8951,7 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 		 * Add the innvl to the lognv before calling the func,
 		 * in case the func changes the innvl.
 		 */
-		if (vec->zvec_allow_log) {
+		if (do_log) {
 			lognv = fnvlist_alloc();
 			fnvlist_add_string(lognv, ZPOOL_HIST_IOCTL,
 			    vec->zvec_name);
@@ -8773,7 +8973,7 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 		 */
 		if ((error == 0 ||
 		    (cmd == ZFS_IOC_CHANNEL_PROGRAM && error != EINVAL)) &&
-		    vec->zvec_allow_log &&
+		    do_log &&
 		    spa_open(zc->zc_name, &spa, FTAG) == 0) {
 			if (!nvlist_empty(outnvl)) {
 				size_t out_size = fnvlist_size(outnvl);

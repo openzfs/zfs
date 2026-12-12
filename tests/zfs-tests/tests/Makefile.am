@@ -62,11 +62,42 @@ regen:
 	$(find_common)               ! -name '*.in' ! -name '*.c'  | grep  -Fe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 	echo 'endif' >> Makefile.am
 	echo >> Makefile.am
-	echo 'nobase_dist_datadir_zfs_tests_tests_DATA += \' >> Makefile.am
+	echo 'zfs_tests_data = \' >> Makefile.am
 	$(find_common) ! -executable ! -name '*.in' ! -name '*.c'  | grep -vFe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 	echo >> Makefile.am
-	echo 'nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \' >> Makefile.am
+	echo 'zfs_tests_scripts = \' >> Makefile.am
 	$(find_common)   -executable ! -name '*.in' ! -name '*.c'  | grep -vFe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
+
+# automake would pass each whole list in one shell command, which can
+# exceed the kernel's argument size limit, so these hooks use a file.
+dist-hook:
+	$(file >$@.list,$(zfs_tests_data) $(zfs_tests_scripts))
+	read -r files < $@.list && for f in $$files; do \
+		$(MKDIR_P) $(distdir)/$${f%/*} && \
+		cp -p $(srcdir)/$$f $(distdir)/$$f || exit 1; \
+	done
+	$(RM) $@.list
+
+install-data-local:
+	$(file >$@.list,$(zfs_tests_data))
+	$(file >>$@.list,$(zfs_tests_scripts))
+	{ read -r data && read -r scripts; } < $@.list && \
+	dir="$(DESTDIR)$(datadir_zfs_tests_testsdir)" && \
+	for f in $$data; do \
+		$(MKDIR_P) "$$dir/$${f%/*}" && \
+		$(INSTALL_DATA) $(srcdir)/$$f "$$dir/$$f" || exit 1; \
+	done && \
+	for f in $$scripts; do \
+		$(MKDIR_P) "$$dir/$${f%/*}" && \
+		$(INSTALL_SCRIPT) $(srcdir)/$$f "$$dir/$$f" || exit 1; \
+	done
+	$(RM) $@.list
+
+uninstall-local:
+	$(file >$@.list,$(zfs_tests_data) $(zfs_tests_scripts))
+	dir="$(DESTDIR)$(datadir_zfs_tests_testsdir)" && \
+	{ test ! -d "$$dir" || (cd "$$dir" && xargs rm -f) < $@.list; }
+	$(RM) $@.list
 
 # -- >8 --
 
@@ -85,7 +116,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/luks/luks_sanity.ksh
 endif
 
-nobase_dist_datadir_zfs_tests_tests_DATA += \
+zfs_tests_data = \
 	functional/acl/acl.cfg \
 	functional/acl/acl_common.kshlib \
 	functional/alloc_class/alloc_class.cfg \
@@ -145,6 +176,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/checksum/default.cfg \
 	functional/clean_mirror/clean_mirror_common.kshlib \
 	functional/clean_mirror/default.cfg \
+	functional/clonedup/clonedup.kshlib \
 	functional/crypto/aes_ccm_test.json \
 	functional/crypto/aes_ccm_test.txt \
 	functional/crypto/aes_gcm_test.json \
@@ -467,7 +499,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/idmap_mount/idmap_mount.cfg \
 	functional/idmap_mount/idmap_mount_common.kshlib
 
-nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
+zfs_tests_scripts = \
 	functional/acl/off/cleanup.ksh \
 	functional/acl/off/dosmode.ksh \
 	functional/acl/off/posixmode.ksh \
@@ -599,6 +631,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/block_cloning/block_cloning_replay_indirect.ksh \
 	functional/block_cloning/block_cloning_lwb_buffer_overflow.ksh \
 	functional/block_cloning/block_cloning_rlimit_fsize.ksh \
+	functional/block_cloning/block_cloning_strict_properties.ksh \
 	functional/block_cloning/block_cloning_large_offset.ksh \
 	functional/block_cloning/block_cloning_after_device_removal.ksh \
 	functional/block_cloning/block_cloning_after_trunc.ksh \
@@ -1681,6 +1714,97 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/deadman/deadman_ratelimit.ksh \
 	functional/deadman/deadman_sync.ksh \
 	functional/deadman/deadman_zio.ksh \
+	functional/clonedup/clonedup_all_pools.ksh \
+	functional/clonedup/clonedup_bad_options.ksh \
+	functional/clonedup/clonedup_basic.ksh \
+	functional/clonedup/clonedup_bclone_disabled.ksh \
+	functional/clonedup/clonedup_cksum_collision.ksh \
+	functional/clonedup/clonedup_clone_destroy.ksh \
+	functional/clonedup/clonedup_cross_dataset.ksh \
+	functional/clonedup/clonedup_destroy_during_apply.ksh \
+	functional/clonedup/clonedup_dry_run.ksh \
+	functional/clonedup/clonedup_dry_run_punches.ksh \
+	functional/clonedup/clonedup_dry_run_refusals.ksh \
+	functional/clonedup/clonedup_events.ksh \
+	functional/clonedup/clonedup_export_import.ksh \
+	functional/clonedup/clonedup_feature_disabled.ksh \
+	functional/clonedup/clonedup_filter_shift.ksh \
+	functional/clonedup/clonedup_full.ksh \
+	functional/clonedup/clonedup_full_limit.ksh \
+	functional/clonedup/clonedup_full_pool.ksh \
+	functional/clonedup/clonedup_full_tx_quota.ksh \
+	functional/clonedup/clonedup_incremental.ksh \
+	functional/clonedup/clonedup_index_filter.ksh \
+	functional/clonedup/clonedup_index_filter_incremental.ksh \
+	functional/clonedup/clonedup_mount_during_apply.ksh \
+	functional/clonedup/clonedup_pause_resume.ksh \
+	functional/clonedup/clonedup_pin_order.ksh \
+	functional/clonedup/clonedup_policy_owned.ksh \
+	functional/clonedup/clonedup_precedence.ksh \
+	functional/clonedup/clonedup_promote_rollback_during_apply.ksh \
+	functional/clonedup/clonedup_property.ksh \
+	functional/clonedup/clonedup_quick.ksh \
+	functional/clonedup/clonedup_quota_snapheld.ksh \
+	functional/clonedup/clonedup_raidz_expand.ksh \
+	functional/clonedup/clonedup_readonly_pool.ksh \
+	functional/clonedup/clonedup_rebuild_stops.ksh \
+	functional/clonedup/clonedup_receiving_skipped.ksh \
+	functional/clonedup/clonedup_recv.ksh \
+	functional/clonedup/clonedup_recv_ended_early.ksh \
+	functional/clonedup/clonedup_recv_hints.ksh \
+	functional/clonedup/clonedup_recv_interrupt.ksh \
+	functional/clonedup/clonedup_recv_only_pool.ksh \
+	functional/clonedup/clonedup_recv_policy.ksh \
+	functional/clonedup/clonedup_recv_refs_encrypted.ksh \
+	functional/clonedup/clonedup_recv_refs_removed.ksh \
+	functional/clonedup/clonedup_recv_scan_ebusy.ksh \
+	functional/clonedup/clonedup_recv_scrub.ksh \
+	functional/clonedup/clonedup_recv_skips.ksh \
+	functional/clonedup/clonedup_recv_src_removed.ksh \
+	functional/clonedup/clonedup_recv_table_none.ksh \
+	functional/clonedup/clonedup_recv_table_rstream.ksh \
+	functional/clonedup/clonedup_recv_table_txg_bytes.ksh \
+	functional/clonedup/clonedup_recv_zero.ksh \
+	functional/clonedup/clonedup_removed_head_source.ksh \
+	functional/clonedup/clonedup_removed_snap_source.ksh \
+	functional/clonedup/clonedup_removed_unmapped.ksh \
+	functional/clonedup/clonedup_removing_vdev.ksh \
+	functional/clonedup/clonedup_resilver_cancels.ksh \
+	functional/clonedup/clonedup_scrub_clearing.ksh \
+	functional/clonedup/clonedup_scrub_interplay.ksh \
+	functional/clonedup/clonedup_scrub_paused_busy.ksh \
+	functional/clonedup/clonedup_send_hints_failed.ksh \
+	functional/clonedup/clonedup_skipped_data.ksh \
+	functional/clonedup/clonedup_skips_reasons.ksh \
+	functional/clonedup/clonedup_snapheld.ksh \
+	functional/clonedup/clonedup_special_small.ksh \
+	functional/clonedup/clonedup_stale_dst.ksh \
+	functional/clonedup/clonedup_status.ksh \
+	functional/clonedup/clonedup_stop_guard.ksh \
+	functional/clonedup/clonedup_table_corrupt.ksh \
+	functional/clonedup/clonedup_table_dry_run.ksh \
+	functional/clonedup/clonedup_table_index_from.ksh \
+	functional/clonedup/clonedup_table_match.ksh \
+	functional/clonedup/clonedup_table_modes.ksh \
+	functional/clonedup/clonedup_table_no_walk.ksh \
+	functional/clonedup/clonedup_table_off_midpass.ksh \
+	functional/clonedup/clonedup_table_prop.ksh \
+	functional/clonedup/clonedup_table_prune.ksh \
+	functional/clonedup/clonedup_unchanged_head.ksh \
+	functional/clonedup/clonedup_unmounted_dst.ksh \
+	functional/clonedup/clonedup_verify_error.ksh \
+	functional/clonedup/clonedup_verify_self_heal.ksh \
+	functional/clonedup/clonedup_yield_send.ksh \
+	functional/clonedup/clonedup_yield_timeout.ksh \
+	functional/clonedup/clonedup_zero_blocks.ksh \
+	functional/clonedup/clonedup_zero_source.ksh \
+	functional/clonedup/clonedup_zero_trusted.ksh \
+	functional/clonedup/clonedup_zvol_dst.ksh \
+	functional/clonedup/clonedup_zvol_excl.ksh \
+	functional/clonedup/clonedup_zvol_open_yield.ksh \
+	functional/clonedup/clonedup_zvol_property.ksh \
+	functional/clonedup/clonedup_zvol_skips.ksh \
+	functional/clonedup/clonedup_zvol_verify_stale.ksh \
 	functional/dedup/cleanup.ksh \
 	functional/dedup/setup.ksh \
 	functional/dedup/dedup_bclone.ksh \
@@ -2238,6 +2362,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/removal/removal_scrub_after_replace.ksh \
 	functional/removal/removal_spare_damage.ksh \
 	functional/removal/removal_split_resilver.ksh \
+	functional/removal/removal_unmapped_read.ksh \
 	functional/removal/removal_with_add.ksh \
 	functional/removal/removal_with_create_fs.ksh \
 	functional/removal/removal_with_dedup.ksh \
@@ -2377,6 +2502,24 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/rsend/recv_embedded_blksz_neg.ksh \
 	functional/rsend/recv_embedded_compress_neg.ksh \
 	functional/rsend/recv_embedded_uncompressed_neg.ksh \
+	functional/rsend/send_clone_refs_blksz_reverse.ksh \
+	functional/rsend/send_clone_refs_dryrun.ksh \
+	functional/rsend/send_clone_refs_encrypted.ksh \
+	functional/rsend/send_clone_refs_holes.ksh \
+	functional/rsend/send_clone_refs_incremental.ksh \
+	functional/rsend/send_clone_refs_intra.ksh \
+	functional/rsend/send_clone_refs_largeblock.ksh \
+	functional/rsend/send_clone_refs_noflag_neg.ksh \
+	functional/rsend/send_clone_refs_origin.ksh \
+	functional/rsend/send_clone_refs_overwrite.ksh \
+	functional/rsend/send_clone_refs_raw_neg.ksh \
+	functional/rsend/send_clone_refs_rawflag_neg.ksh \
+	functional/rsend/send_clone_refs_realloc.ksh \
+	functional/rsend/send_clone_refs_recv_nofeature_neg.ksh \
+	functional/rsend/send_clone_refs_resume.ksh \
+	functional/rsend/send_clone_refs_rewrite.py \
+	functional/rsend/send_clone_refs_saved_neg.ksh \
+	functional/rsend/send_clone_refs_selfref_neg.ksh \
 	functional/rsend/send_doall.ksh \
 	functional/rsend/send_dryrun_redirect.ksh \
 	functional/rsend/send_embedded_large_block.ksh \
@@ -2723,6 +2866,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/zstream/zstream_recompress_004_pos.ksh \
 	functional/zstream/zstream_recompress_005_pos.ksh \
 	functional/zstream/zstream_redup_001_pos.ksh \
+	functional/zstream/zstream_selftest_records_001_pos.ksh \
 	functional/zstream/zstream_validate_001_neg.ksh \
 	functional/zstream/zstream_validate_002_neg.ksh \
 	functional/zstream/zstream_selftest_queue_001_pos.ksh \

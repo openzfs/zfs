@@ -1,0 +1,902 @@
+#!/bin/ksh -p
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+#
+# Copyright (c) 2026, Patrick Domack. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+typeset -r CD_BS=131072
+typeset -r CD_BLOCKS=8
+
+# Set CD_VDEV to mirror, raidz1 or any other vdev keyword to build
+# the group's pools with that redundancy.  Empty is a stripe.
+typeset CD_VDEV=${CD_VDEV:-""}
+
+# Set CD_NDISKS to build the group's pools from that many of the
+# disks the suite was given.  Zero uses all of them.  The suite has
+# its own minimum, so take a subset here rather than starving it.
+typeset -i CD_NDISKS=${CD_NDISKS:-0}
+
+# Set CD_TABLE to a clonedup_table value to build the group's pools
+# with it.  The tests of the clonedup table set their own value, and
+# every other test runs with the table off.
+typeset CD_TABLE=${CD_TABLE:-off}
+
+# The pid of a command clonedup_bounded gave up on, see there.
+typeset CD_WEDGED_PID=""
+
+function clonedup_disks
+{
+	if (( CD_NDISKS > 0 )); then
+		echo $DISKS | tr ' ' '\n' | head -n $CD_NDISKS |
+		    tr '\n' ' '
+	else
+		echo $DISKS
+	fi
+}
+
+#
+# Create the test pool with clonedup enabled.  Extra arguments are
+# passed to zpool create before the pool name, so dataset properties
+# go in as -O name=value.  CD_VDEV goes in after it, where a vdev
+# keyword belongs.
+#
+function clonedup_pool_create
+{
+	typeset pooldisks=$(clonedup_disks)
+	typeset -i ndisks=$(echo $pooldisks | wc -w)
+
+	case $CD_VDEV in
+	mirror)
+		(( ndisks >= 2 )) ||
+		    log_unsupported "mirror needs two disks"
+		;;
+	raidz*|draid*)
+		(( ndisks >= 3 )) ||
+		    log_unsupported "$CD_VDEV needs three disks"
+		;;
+	esac
+	# The tests size data in 128K records.  Without compression
+	# a block's allocated size is its record size and an all-zero
+	# block is written rather than left a hole.  A test that sets
+	# either property itself passes its own.
+	typeset defaults=""
+	[[ " $* " == *" recordsize="* ]] ||
+	    defaults="-O recordsize=128k"
+	[[ " $* " == *" compression="* ]] ||
+	    defaults="$defaults -O compression=off"
+	[[ " $* " == *" clonedup_table="* ]] ||
+	    defaults="$defaults -o clonedup_table=$CD_TABLE"
+	log_must zpool create -f -o feature@clonedup=enabled \
+	    $defaults "$@" $TESTPOOL $CD_VDEV $pooldisks
+
+	typeset layout=$(zpool list -Hv $TESTPOOL |
+	    awk 'NR > 1 { printf "%s ", $1 }')
+
+	log_note "$TESTPOOL vdevs: $layout"
+	if [[ -n $CD_VDEV ]]; then
+		[[ $layout == $CD_VDEV-0\ * ]] ||
+		    log_fail "asked for $CD_VDEV, built: $layout"
+	fi
+}
+
+#
+# Run a command that must return within secs seconds, and fail the
+# test when it does not.  A command blocked inside the kernel cannot
+# be killed, so it is left where it is, and the cleanup then leaves
+# the pool alone rather than block behind it.
+#
+function clonedup_bounded # secs cmd...
+{
+	typeset -i secs=$1 i status
+	typeset done=$(mktemp) pid
+
+	shift
+	log_note "within $secs seconds: $*"
+	( "$@"; echo $? > $done ) &
+	pid=$!
+	for ((i = 0; i < secs * 10; i++)); do
+		if [[ -s $done ]]; then
+			status=$(<$done)
+			rm -f $done
+			(( status == 0 )) ||
+			    log_fail "$* exited $status"
+			return 0
+		fi
+		sleep 0.1
+	done
+	CD_WEDGED_PID=$pid
+	log_fail "$* did not return within $secs seconds"
+}
+
+#
+# Wait up to secs seconds for background job pid to exit.  A job
+# still running then is killed and waited for as long again, and one
+# that outlives that too is blocked in the kernel, so the cleanup
+# leaves the pool alone, as for clonedup_bounded.  Returns the job's
+# exit status, or 1 for a job that had to be killed.
+#
+function clonedup_reap # pid secs
+{
+	typeset -i pid=$1 secs=$2 i
+
+	for ((i = 0; i < secs * 10; i++)); do
+		kill -0 $pid 2>/dev/null || break
+		sleep 0.1
+	done
+	kill -0 $pid 2>/dev/null || { wait $pid; return; }
+	log_note "pid $pid still runs after $secs seconds, killing it"
+	kill -9 $pid 2>/dev/null
+	for ((i = 0; i < secs * 10; i++)); do
+		kill -0 $pid 2>/dev/null || break
+		sleep 0.1
+	done
+	if kill -0 $pid 2>/dev/null; then
+		CD_WEDGED_PID=$pid
+	else
+		wait $pid
+	fi
+	return 1
+}
+
+#
+# Run a command in the background and fail unless it exits 0 within
+# secs seconds.  A late command is still waited for, up to ten times
+# as long, see clonedup_reap.
+#
+function clonedup_timed # secs cmd...
+{
+	typeset -i secs=$1 rc
+	typeset -F t0=$SECONDS took
+
+	shift
+	"$@" &
+	clonedup_reap $! $((secs * 10))
+	rc=$?
+	(( took = SECONDS - t0 ))
+	log_note "$* exited $rc after $took seconds"
+	(( rc == 0 )) || log_fail "$* exited $rc"
+	(( took < secs )) || log_fail "$* took $took seconds"
+}
+
+function clonedup_cleanup
+{
+	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 0
+	rm -f $TEST_BASE_DIR/clonedup_dbgmsg.*
+	if [[ -n $CD_WEDGED_PID ]]; then
+		log_note "leaving $TESTPOOL: pid $CD_WEDGED_PID" \
+		    "never returned"
+		return 0
+	fi
+	poolexists $TESTPOOL && destroy_pool $TESTPOOL
+	return 0
+}
+
+# Write count random blocks of bs bytes to file.
+function clonedup_write # file [count] [bs]
+{
+	typeset file=$1
+	typeset count=${2:-$CD_BLOCKS}
+	typeset bs=${3:-$CD_BS}
+
+	log_must dd if=/dev/urandom of=$file bs=$bs count=$count \
+	    status=none
+}
+
+# Copy a file byte for byte.  cp would clone it on ZFS.
+function clonedup_dup # src dst
+{
+	log_must dd if=$1 of=$2 bs=$CD_BS status=none
+}
+
+function clonedup_sync
+{
+	log_must sync
+	log_must zpool sync $TESTPOOL
+}
+
+# Run clonedup to completion.
+function clonedup_run # [flags]
+{
+	log_must zpool clonedup "$@" -w $TESTPOOL
+}
+
+# Everything the run recorded, for the log of a failing check.
+function clonedup_dump_stats
+{
+	log_note "scan_stats: $(zpool status -j --json-int $TESTPOOL |
+	    jq -c --arg p $TESTPOOL '.pools[$p].scan_stats')"
+	log_note "kstat: clones $(clonedup_kstat clones)" \
+	    "punched $(clonedup_kstat punched)" \
+	    "dst mounted/zvol/owned $(clonedup_kstat dst_mounted)/" \
+	    "$(clonedup_kstat dst_zvol)/$(clonedup_kstat dst_owned)" \
+	    "yields $(clonedup_kstat yields)"
+	log_note "status: $(zpool status $TESTPOOL | grep -A3 scan:)"
+}
+
+#
+# A field of the clonedup run that zpool status -j reports, by name.
+# A dotted name reads a nested field, as clonedup_flags.full does.
+# Prints nothing unless the scan on record is a clonedup run.
+#
+function clonedup_jstat # key
+{
+	zpool status -j --json-int $TESTPOOL |
+	    jq -r --arg p $TESTPOOL --arg k "$1" \
+	    '.pools[$p].scan_stats | select(.function == "CLONEDUP") |
+	    getpath($k | split(".")) | values'
+}
+
+# Fail unless every argument is a count.  ksh takes an empty or a
+# non-numeric operand of -eq as 0.
+function clonedup_assert_counts # value...
+{
+	typeset v
+
+	for v in "$@"; do
+		[[ $v == +([0-9]) ]] || log_fail "not a count: '$v'"
+	done
+}
+
+# Assert a field of zpool status -j has an exact value: a count, a
+# name such as FINISHED, or true or false.
+function clonedup_jstat_is # key value
+{
+	typeset got=$(clonedup_jstat $1)
+
+	log_note "clonedup $1 = '$got' (want '$2')"
+	[[ -n $got ]] || log_fail "zpool status -j has no clonedup $1"
+	log_must [ "$got" = "$2" ]
+}
+
+# Assert a count that zpool status -j reports is above a value.
+function clonedup_jstat_gt # key value
+{
+	typeset got=$(clonedup_jstat $1)
+
+	log_note "clonedup $1 = '$got' (want > $2)"
+	clonedup_assert_counts "$got" "$2"
+	log_must [ "$got" -gt "$2" ]
+}
+
+#
+# Assert the six skip counts of zpool status -j, in the order busy
+# stale dirty differs policy other, and their total.
+#
+function clonedup_check_skips # busy stale dirty differs policy other
+{
+	typeset r
+	typeset -i sum=0
+
+	for r in busy stale dirty differs policy other; do
+		clonedup_jstat_is clonedup_skipped_$r $1
+		((sum += $1))
+		shift
+	done
+	clonedup_jstat_is clonedup_skipped $sum
+}
+
+#
+# Assert the skips that the scan line of a completed run lists, as
+# they read after "skipped", such as "8 busy, 8 policy", or "" for
+# none.  The line never carries an error count.
+#
+function clonedup_check_skips_line # skips
+{
+	typeset line=$(zpool status $TESTPOOL | grep 'scan:')
+
+	log_note "scan line: '$line'"
+	[[ $line == *" completed: "* ]] ||
+	    log_fail "the scan line is not a completed run's"
+	[[ $line != *error* ]] ||
+	    log_fail "the scan line counts errors"
+	if [[ -z $1 ]]; then
+		[[ $line != *skipped* ]] ||
+		    log_fail "the scan line lists skips"
+	else
+		[[ $line == *", skipped $1 in "* ]] ||
+		    log_fail "the scan line does not list '$1'"
+	fi
+}
+
+#
+# A field of the clonedup record on disk, by the name zdb prints it
+# under.  For a value zpool status -j does not report, or for a check
+# of what reached the disk.
+#
+function clonedup_record # field
+{
+	typeset out i
+
+	# zpool wait returns from inside the txg that writes the final
+	# record, so wait for that txg to reach the disk zdb reads
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	# zdb can miss the pool for a moment after a config change
+	for ((i = 0; i < 5; i++)); do
+		out=$(zdb -dddd $TESTPOOL 1 2>/dev/null) && break
+		sleep 1
+	done
+	print -r -- "$out" | awk -v f="$1" '
+	    /org.openzfs:clonedup_scan = / { rec = 1; next }
+	    rec && /^\t\t\t[a-z_]+ = / {
+		if ($1 == f) { print $3; exit }
+		next
+	    }
+	    rec { exit }'
+}
+
+# Assert a field of the clonedup record on disk has an exact value.
+function clonedup_record_is # field value
+{
+	typeset got=$(clonedup_record $1)
+
+	log_note "clonedup record $1 = '$got' (want $2)"
+	clonedup_assert_counts "$got" "$2"
+	log_must [ "$got" -eq "$2" ]
+}
+
+# The block indices two files share, as get_same_blocks prints them.
+function clonedup_shared # ds1 file1 ds2 file2 [key]
+{
+	get_same_blocks "$1" "$2" "$3" "$4" $5
+}
+
+# Assert two files share exactly the given block list ("" for none).
+function clonedup_check_shared # ds1 file1 ds2 file2 expected [key]
+{
+	typeset got=$(clonedup_shared "$1" "$2" "$3" "$4" $6)
+
+	log_note "shared blocks of $2 and $4: '$got' (want '$5')"
+	[[ "$got" = "$5" ]] || clonedup_dump_stats
+	log_must [ "$got" = "$5" ]
+}
+
+# The L0 block addresses of a volume's data object, one per line,
+# indexed from 0.  zdb takes the dataset name and object 1; naming
+# the pool alone would dump the meta-objset instead.
+function clonedup_vol_blocks # vol
+{
+	typeset out
+
+	out=$(zdb -dddddd $1 1) || return 1
+	print -r -- "$out" | awk '/ L0 / { print l++ " " $3 }'
+}
+
+# The same for a file, found by path within its dataset.
+function clonedup_file_blocks # ds file
+{
+	typeset out
+
+	out=$(zdb -vvvvv $1 -O $2) || return 1
+	print -r -- "$out" | awk '/ L0 / { print l++ " " $3 }'
+}
+
+#
+# Allocated size of one of a file's blocks, the figure the apply's
+# saved-bytes counter accumulates.  On a stripe or a mirror this is
+# the record size; raidz adds parity to it.  Reads DVA[0] only, so
+# it is wrong for copies above 1, which the group does not use.
+#
+function clonedup_blk_asize # ds file
+{
+	typeset dva=$(zdb -vvvvv $1 -O $2 |
+	    awk '/ L0 / { print $3; exit }' | tr -d '<>')
+
+	printf "%d\n" 0x${dva##*:}
+}
+
+# Assert a file and a volume share exactly the given block list.
+function clonedup_check_shared_vol # ds file vol expected
+{
+	typeset out1=$(mktemp) out2=$(mktemp)
+	typeset got
+
+	if ! clonedup_file_blocks $1 $2 > $out1 ||
+	    ! clonedup_vol_blocks $3 > $out2; then
+		rm -f $out1 $out2
+		log_fail "zdb failed on $1/$2 or $3"
+	fi
+	if [[ ! -s $out1 || ! -s $out2 ]]; then
+		rm -f $out1 $out2
+		log_fail "zdb listed no blocks for $1/$2 or $3"
+	fi
+	got=$(echo $(sort -n $out1 $out2 | uniq -d | cut -f1 -d' '))
+	rm -f $out1 $out2
+	log_note "shared blocks of $1/$2 and $3: '$got' (want '$4')"
+	[[ "$got" == "$4" ]] || clonedup_dump_stats
+	log_must [ "$got" = "$4" ]
+}
+
+# Delay every write to the pool's disks, one at a time, so each txg
+# takes long to sync.  zinject -c all removes it.
+function clonedup_delay_writes # ms
+{
+	typeset d
+
+	for d in $(get_disklist $TESTPOOL); do
+		log_must zinject -d $d -D $1:1 -T write $TESTPOOL
+	done
+}
+
+# Create a volume of CD_BLOCKS blocks of CD_BS bytes and wait for its
+# device node.
+function clonedup_zvol_create # name [zfs create options...]
+{
+	typeset name=$1
+
+	shift
+	log_must zfs create -V $((CD_BS * CD_BLOCKS)) -b $CD_BS "$@" \
+	    $name
+	block_device_wait $ZVOL_DEVDIR/$name
+}
+
+#
+# The volmode that lets the apply own a closed volume.  FreeBSD's GEOM
+# tastes a closed volume in volmode=geom whenever it has cause to, and
+# a taste must never wait for the apply, so the apply never owns one.
+#
+function clonedup_ownable_volmode
+{
+	if is_freebsd; then
+		echo "-o volmode=dev"
+	fi
+}
+
+# Read a volume from ZFS, not from the page cache.  On Linux, drop
+# the device's cached pages first.  FreeBSD has no page cache on a
+# volume.
+function clonedup_zvol_read # name
+{
+	if is_linux; then
+		blockdev --flushbufs $ZVOL_DEVDIR/$1 || return
+	fi
+	dd if=$ZVOL_DEVDIR/$1 bs=$CD_BS count=$CD_BLOCKS status=none
+}
+
+# Wait up to 30 seconds for a volume's device to open for writing.
+# On FreeBSD it can still be missing, or refuse the write, after
+# block_device_wait has given up.
+function clonedup_zvol_ready # name
+{
+	typeset -i i
+
+	for ((i = 0; i < 300; i++)); do
+		dd if=/dev/zero of=$ZVOL_DEVDIR/$1 bs=512 count=0 \
+		    conv=notrunc,fsync status=none 2>/dev/null &&
+		    return 0
+		sleep 0.1
+	done
+	log_fail "$ZVOL_DEVDIR/$1 never opened for writing"
+}
+
+# Write a file's content into a volume and flush it to ZFS.
+function clonedup_zvol_fill # file name
+{
+	clonedup_zvol_ready $2
+	log_must dd if=$1 of=$ZVOL_DEVDIR/$2 bs=$CD_BS \
+	    conv=notrunc,fsync status=none
+}
+
+# Wait for a run to reach the apply phase.
+function clonedup_wait_applying # [timeout]
+{
+	typeset timeout=${1:-120}
+	typeset i
+
+	for ((i = 0; i < timeout * 10; i++)); do
+		zpool status $TESTPOOL | grep -q "applying" && \
+		    return 0
+		sleep 0.1
+	done
+	log_fail "clonedup did not reach the apply phase" \
+	    "in $timeout seconds"
+}
+
+# Wait until the apply workers have taken n entries.
+function clonedup_wait_apply_done # n [timeout]
+{
+	typeset -i n=$1 timeout=${2:-120} i got
+
+	for ((i = 0; i < timeout * 10; i++)); do
+		got=$(clonedup_jstat clonedup_apply_done)
+		(( got >= n )) && return 0
+		sleep 0.1
+	done
+	log_fail "the apply did not take $n entries" \
+	    "in $timeout seconds"
+}
+
+# One counter of the pool's clonedup kstat.
+function clonedup_kstat # name
+{
+	kstat_pool $TESTPOOL clonedup.$1
+}
+
+# Assert a kstat counter has an exact value, or above it with the
+# _gt variant.
+function clonedup_kstat_is # name value
+{
+	typeset got=$(clonedup_kstat $1)
+
+	log_note "clonedup kstat $1 = $got (want $2)"
+	[[ $got == +([0-9]) && $2 == +([0-9]) ]] ||
+	    log_fail "clonedup kstat $1: not a count: '$got' '$2'"
+	log_must [ "$got" -eq "$2" ]
+}
+
+function clonedup_kstat_gt # name value
+{
+	typeset got=$(clonedup_kstat $1)
+
+	log_note "clonedup kstat $1 = $got (want > $2)"
+	[[ $got == +([0-9]) && $2 == +([0-9]) ]] ||
+	    log_fail "clonedup kstat $1: not a count: '$got' '$2'"
+	log_must [ "$got" -gt "$2" ]
+}
+
+# The walk counters index_walks, full_walks, match_walks, count_walks
+# and table_walks, in that order, on one line.
+function clonedup_walks
+{
+	typeset n out=""
+
+	for n in index full match count table; do
+		out="$out${out:+ }$(clonedup_kstat ${n}_walks)"
+	done
+	print -r -- "$out"
+}
+
+#
+# Assert how far each walk counter moved since before, a line
+# clonedup_walks printed.  One want for each counter, in its order:
+# a count it moved by, a count with a + after it that it moved by at
+# least, or - for any.
+#
+function clonedup_walks_moved # before index full match count table
+{
+	typeset -a b=($1) now=($(clonedup_walks))
+	typeset -a want=($2 $3 $4 $5 $6)
+	typeset -a name=(index full match count table)
+	typeset -i i d
+
+	(( ${#b[@]} == 5 && ${#now[@]} == 5 && ${#want[@]} == 5 )) ||
+	    log_fail "walk counters: '$1' '${now[*]}' '${want[*]}'"
+	clonedup_assert_counts "${b[@]}" "${now[@]}"
+	for ((i = 0; i < 5; i++)); do
+		d=$((now[i] - b[i]))
+		log_note "${name[i]}_walks moved by $d," \
+		    "want ${want[i]}"
+		case ${want[i]} in
+		-)
+			;;
+		+([0-9])+)
+			log_must [ $d -ge ${want[i]%+} ]
+			;;
+		+([0-9]))
+			log_must [ $d -eq ${want[i]} ]
+			;;
+		*)
+			log_fail "bad want '${want[i]}'"
+			;;
+		esac
+	done
+}
+
+# CD_BLOCKS distinct blocks that compress well, on stdout.
+function clonedup_compressible
+{
+	typeset i s
+
+	for ((i = 0; i < CD_BLOCKS; i++)); do
+		s="block $i"$'\n'
+		while (( ${#s} < CD_BS )); do
+			s=$s$s
+		done
+		printf "%s" "${s:0:CD_BS}"
+	done
+}
+
+# "0 1 2 ... n-1"
+function clonedup_all_blocks # [n]
+{
+	typeset n=${1:-$CD_BLOCKS}
+	typeset out=""
+	typeset -i i
+
+	for ((i = 0; i < n; i++)); do
+		out="$out${out:+ }$i"
+	done
+	echo "$out"
+}
+
+# Hold every scan (including clonedup walks) in place.
+function clonedup_hold
+{
+	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 1
+}
+
+function clonedup_release
+{
+	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 0
+}
+
+function clonedup_is_running
+{
+	zpool status $TESTPOOL | grep -q "clonedup.* in progress"
+}
+
+function clonedup_is_paused
+{
+	zpool status $TESTPOOL | grep -q "clonedup paused"
+}
+
+# The function and the state of the pool's scan record.
+function scan_func_state
+{
+	zpool status -j $TESTPOOL | jq -r --arg p $TESTPOOL \
+	    '.pools[$p].scan_stats | "\(.function) \(.state)"'
+}
+
+# Wait for a clonedup run to appear in zpool status.
+function clonedup_wait_running # [timeout]
+{
+	typeset timeout=${1:-60}
+	typeset i
+
+	for ((i = 0; i < timeout * 10; i++)); do
+		clonedup_is_running && return 0
+		sleep 0.1
+	done
+	log_fail "clonedup did not start within $timeout seconds"
+}
+
+function clonedup_last_txg
+{
+	zpool get -Hpo value last_clonedup_txg $TESTPOOL
+}
+
+# No block may be leaked or double allocated after a run.
+function clonedup_leakcheck
+{
+	typeset out leak
+
+	clonedup_sync
+	out=$(zdb -b $TESTPOOL 2>&1) ||
+	    log_fail "zdb -b $TESTPOOL failed: $out"
+	leak=$(echo "$out" | \
+	    grep -E "leaked space|block traversal size")
+	if [[ -n $leak ]]; then
+		log_fail "zdb -b $TESTPOOL leaked space: $leak"
+	fi
+}
+
+# Copy the ZFS debug log to file.  On Linux a read fails when the log
+# drops the line it stopped at.  On FreeBSD, sysctl prints nothing
+# and exits 0 when its read fails.  A read that fails or has no
+# header is made again.
+function clonedup_dbgmsg_read # file
+{
+	typeset -i i
+
+	for ((i = 0; i < 100; i++)); do
+		if is_linux; then
+			cat /proc/spl/kstat/zfs/dbgmsg > $1
+		else
+			sysctl -n kstat.zfs.misc.dbgmsg > $1
+		fi 2>/dev/null && grep -q '^timestamp  *message' $1 &&
+		    return 0
+	done
+	log_fail "cannot read the debug log"
+}
+
+# Copy the debug log to a new file and print its name, a mark that
+# clonedup_dbgmsg_new, _count and clonedup_wait_dbgmsg count from.
+function clonedup_dbgmsg_mark
+{
+	typeset f
+
+	f=$(mktemp $TEST_BASE_DIR/clonedup_dbgmsg.XXXXXX) ||
+	    log_fail "cannot make a file for a debug log mark"
+	clonedup_dbgmsg_read $f
+	print -r -- $f
+}
+
+#
+# The lines the debug log took in after mark.  The log drops its
+# oldest lines once it is full, so a count of matching lines can stay
+# level while new ones come.  The newest lines of the mark that the
+# log still holds begin it, and the lines after them are new.  sysctl
+# ends the FreeBSD log with an empty line, which would keep the mark
+# from matching once a line comes, so empty lines are skipped.
+#
+function clonedup_dbgmsg_since # mark
+{
+	[[ -f $1 ]] || log_fail "no debug log mark '$1'"
+	clonedup_dbgmsg_read $1.now
+	awk -v mark=$1 '
+	    FNR == 1 { body = 0 }
+	    !body { body = /^timestamp +message/; next }
+	    $0 == "" { next }
+	    FILENAME == mark { old[n++] = $0; next }
+	    { cur[m++] = $0 }
+	    END {
+		for (e = 0; e < n; e++) {
+			if (n - e > m)
+				continue
+			for (i = e; i < n; i++)
+				if (old[i] != cur[i - e])
+					break
+			if (i == n)
+				break
+		}
+		for (i = n - e; i < m; i++)
+			print cur[i]
+	    }' $1 $1.now
+	rm -f $1.now
+}
+
+# The lines matching pattern that the debug log took in after mark.
+function clonedup_dbgmsg_new # pattern mark
+{
+	clonedup_dbgmsg_since $2 | grep -- "$1"
+}
+
+# How many lines matching pattern the debug log took in after mark.
+function clonedup_dbgmsg_count # pattern mark
+{
+	clonedup_dbgmsg_since $2 | grep -c -- "$1"
+}
+
+# Wait up to secs seconds for a line matching pattern that the debug
+# log took in after mark.
+function clonedup_wait_dbgmsg # pattern mark [secs]
+{
+	typeset -i secs=${3:-60} end
+
+	(( end = SECONDS + secs ))
+	until (( $(clonedup_dbgmsg_count "$1" $2) > 0 )); do
+		(( SECONDS < end )) ||
+		    log_fail "no new debug message matching '$1'" \
+		    "in $secs seconds"
+		sleep 0.1
+	done
+}
+
+#
+# A field of the clonedup table's root, by the name zdb prints it
+# under the pool directory's org.openzfs:clonedup_table entry.
+# Prints nothing when the pool has no table.
+#
+function clonedup_table_field # field
+{
+	typeset out i
+
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	for ((i = 0; i < 5; i++)); do
+		out=$(zdb -dddd $TESTPOOL 1 2>/dev/null) && break
+		sleep 1
+	done
+	print -r -- "$out" | awk -v f="$1" '
+	    /org.openzfs:clonedup_table = / { rec = 1; next }
+	    rec && /^\t\t\tlineage / { next }
+	    rec && /^\t\t\t[a-z_]+ = / {
+		if ($1 == f) { print $3; exit }
+		next
+	    }
+	    rec { exit }'
+}
+
+# Assert a field of the clonedup table's root has a value.
+function clonedup_table_is # field value
+{
+	typeset got=$(clonedup_table_field $1)
+
+	log_note "clonedup table $1 = '$got' (want '$2')"
+	[[ -n $got ]] || log_fail "zdb shows no clonedup table $1"
+	log_must [ "$got" = "$2" ]
+}
+
+# Whether the pool directory names a clonedup table.
+function clonedup_table_exists
+{
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	zdb -dddd $TESTPOOL 1 2>/dev/null |
+	    grep -q 'org.openzfs:clonedup_table = '
+}
+
+#
+# The index_from and the flags of a dataset's lineage, as
+# "from flags", from the last dictionary record that names it.
+# Prints nothing when the dictionary has none.
+#
+function clonedup_table_lineage # dataset
+{
+	typeset obj=$(zfs get -Hpo value objsetid $1)
+
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	zdb -dddd $TESTPOOL 1 2>/dev/null | awk -v h="$obj" '
+	    /^\t\t\tlineage [0-9]+ = head / && $5 == h {
+		r = $9 " " $11
+	    }
+	    END { if (r != "") print r }'
+}
+
+#
+# The segment object of a sub-table's base level in the first range,
+# from zdb's range lines.  sub is shared or unshared.
+#
+function clonedup_table_segment # sub
+{
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	zdb -ddddd $TESTPOOL 1 2>/dev/null | awk -v s="$1" '
+	    $1 == s && $3 == "base" {
+		split($4, o, "/"); print o[1]; exit
+	    }'
+}
+
+# Wait up to secs seconds for a field of the table's root to read
+# value, syncing between looks.
+function clonedup_table_wait # field value [secs]
+{
+	typeset -i i secs=${3:-60}
+
+	for ((i = 0; i < secs; i++)); do
+		[[ $(clonedup_table_field $1) == "$2" ]] && return 0
+		sleep 1
+	done
+	log_fail "clonedup table $1 never reached $2"
+}
+
+# Wait up to secs seconds for the running clonedup to reach a phase,
+# by the name zpool status -j gives it.
+function clonedup_wait_phase # phase [secs]
+{
+	typeset -i i secs=${2:-60}
+
+	for ((i = 0; i < secs * 10; i++)); do
+		[[ $(clonedup_jstat clonedup_phase) == "$1" ]] &&
+		    return 0
+		sleep 0.1
+	done
+	log_fail "clonedup never reached phase $1"
+}
+
+#
+# Give the pool a clonedup table that names the blocks of a file in a
+# snapshot.  $TESTPOOL/src holds the file and a byte copy, src@s holds
+# both, and a run records the pair.  A third copy goes into a dataset
+# whose stream ends up in the file stream, and the dataset goes, so
+# the snapshot holds the only other copy on the pool.
+#
+function clonedup_table_seed # stream [count] [bs]
+{
+	typeset stream=$1
+	typeset -i count=${2:-$CD_BLOCKS} bs=${3:-$CD_BS}
+
+	log_must zfs create -o recordsize=$bs $TESTPOOL/src
+	clonedup_write /$TESTPOOL/src/a $count $bs
+	log_must dd if=/$TESTPOOL/src/a of=/$TESTPOOL/src/b bs=$bs \
+	    status=none
+	clonedup_sync
+	log_must zfs snapshot $TESTPOOL/src@s
+	clonedup_run
+	clonedup_table_is shared_entries $count
+	log_must zfs create -o recordsize=$bs $TESTPOOL/out
+	log_must dd if=/$TESTPOOL/src/a of=/$TESTPOOL/out/c bs=$bs \
+	    status=none
+	clonedup_sync
+	log_must zfs snapshot $TESTPOOL/out@1
+	log_must eval "zfs send $TESTPOOL/out@1 > $stream"
+	log_must zfs destroy -r $TESTPOOL/out
+}

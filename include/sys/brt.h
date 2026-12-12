@@ -28,6 +28,8 @@ extern "C" {
 
 extern boolean_t brt_entry_decref(spa_t *spa, const blkptr_t *bp);
 extern uint64_t brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp);
+extern int brt_entry_refcount(spa_t *spa, const blkptr_t *bp,
+    uint64_t *refcntp);
 
 extern uint64_t brt_get_dspace(spa_t *spa);
 extern uint64_t brt_get_used(spa_t *spa);
@@ -41,6 +43,8 @@ extern void brt_fini(void);
 
 extern void brt_pending_add(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx);
 extern void brt_pending_remove(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx);
+extern boolean_t brt_pending_in_txg(spa_t *spa, const blkptr_t *bp,
+    uint64_t txg);
 extern void brt_pending_apply(spa_t *spa, uint64_t txg);
 extern void brt_clone_born(spa_t *spa, const blkptr_t *bp);
 extern void brt_sync_done(spa_t *spa);

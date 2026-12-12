@@ -105,6 +105,7 @@
     <elf-symbol name='lzc_receive' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_receive_one' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_receive_resumable' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='lzc_receive_with_clonedup' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_receive_with_cmdprops' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_receive_with_header' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='lzc_receive_with_heal' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -2205,6 +2206,7 @@
       <enumerator name='LZC_SEND_FLAG_COMPRESS' value='4'/>
       <enumerator name='LZC_SEND_FLAG_RAW' value='8'/>
       <enumerator name='LZC_SEND_FLAG_SAVED' value='16'/>
+      <enumerator name='LZC_SEND_FLAG_CLONES' value='32'/>
     </enum-decl>
     <class-decl name='ddt_key_t' size-in-bits='320' is-struct='yes' naming-typedef-id='67f6d2cf' visibility='default' id='5fae1718'>
       <data-member access='public' layout-offset-in-bits='0'>
@@ -2473,7 +2475,8 @@
       <enumerator name='ZPOOL_WAIT_TRIM' value='7'/>
       <enumerator name='ZPOOL_WAIT_RAIDZ_EXPAND' value='8'/>
       <enumerator name='ZPOOL_WAIT_CONDENSE' value='9'/>
-      <enumerator name='ZPOOL_WAIT_NUM_ACTIVITIES' value='10'/>
+      <enumerator name='ZPOOL_WAIT_CLONEDUP' value='10'/>
+      <enumerator name='ZPOOL_WAIT_NUM_ACTIVITIES' value='11'/>
     </enum-decl>
     <typedef-decl name='zpool_wait_activity_t' type-id='849338e3' id='73446457'/>
     <enum-decl name='zfs_wait_activity_t' naming-typedef-id='3024501a' id='527d5dc6'>
@@ -2624,7 +2627,8 @@
       <enumerator name='DRR_WRITE_EMBEDDED' value='8'/>
       <enumerator name='DRR_OBJECT_RANGE' value='9'/>
       <enumerator name='DRR_REDACT' value='10'/>
-      <enumerator name='DRR_NUMTYPES' value='11'/>
+      <enumerator name='DRR_CLONE' value='11'/>
+      <enumerator name='DRR_NUMTYPES' value='12'/>
     </enum-decl>
     <union-decl name='__anonymous_union__1' size-in-bits='2432' is-anonymous='yes' visibility='default' id='ac5ab595'>
       <data-member access='public'>
@@ -2659,6 +2663,9 @@
       </data-member>
       <data-member access='public'>
         <var-decl name='drr_redact' type-id='50389039' visibility='default'/>
+      </data-member>
+      <data-member access='public'>
+        <var-decl name='drr_clone' type-id='83045e51' visibility='default'/>
       </data-member>
       <data-member access='public'>
         <var-decl name='drr_checksum' type-id='a5fe3647' visibility='default'/>
@@ -2733,7 +2740,7 @@
         <var-decl name='drr_toguid' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='drr_write' size-in-bits='1088' is-struct='yes' visibility='default' id='4cc69e4b'>
+    <class-decl name='drr_write' size-in-bits='1280' is-struct='yes' visibility='default' id='4cc69e4b'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='drr_object' type-id='9c313c2d' visibility='default'/>
       </data-member>
@@ -2778,6 +2785,15 @@
       </data-member>
       <data-member access='public' layout-offset-in-bits='928'>
         <var-decl name='drr_mac' type-id='fa9986a5' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1088'>
+        <var-decl name='drr_hint_refguid' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1152'>
+        <var-decl name='drr_hint_refobject' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1216'>
+        <var-decl name='drr_hint_refoffset' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
     <class-decl name='drr_free' size-in-bits='256' is-struct='yes' visibility='default' id='c836cfd2'>
@@ -2931,6 +2947,29 @@
       </data-member>
       <data-member access='public' layout-offset-in-bits='192'>
         <var-decl name='drr_toguid' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+    </class-decl>
+    <class-decl name='drr_clone' size-in-bits='448' is-struct='yes' visibility='default' id='83045e51'>
+      <data-member access='public' layout-offset-in-bits='0'>
+        <var-decl name='drr_object' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='64'>
+        <var-decl name='drr_offset' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='128'>
+        <var-decl name='drr_length' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='192'>
+        <var-decl name='drr_toguid' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='256'>
+        <var-decl name='drr_refguid' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='320'>
+        <var-decl name='drr_refobject' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='384'>
+        <var-decl name='drr_refoffset' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
     <class-decl name='drr_checksum' size-in-bits='2432' is-struct='yes' visibility='default' id='a5fe3647'>
@@ -3865,6 +3904,30 @@
       <parameter type-id='95e97e5e' name='fd'/>
       <parameter type-id='5d6479ae' name='bytes_written'/>
       <parameter type-id='5d6479ae' name='blocks_visited'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='lzc_receive_with_clonedup' mangled-name='lzc_receive_with_clonedup' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_receive_with_clonedup'>
+      <parameter type-id='80f4b756' name='snapname'/>
+      <parameter type-id='5ce45b60' name='props'/>
+      <parameter type-id='5ce45b60' name='cmdprops'/>
+      <parameter type-id='ae3e8ca6' name='wkeydata'/>
+      <parameter type-id='3502e3ff' name='wkeylen'/>
+      <parameter type-id='80f4b756' name='origin'/>
+      <parameter type-id='c19b74c3' name='force'/>
+      <parameter type-id='c19b74c3' name='resumable'/>
+      <parameter type-id='c19b74c3' name='raw'/>
+      <parameter type-id='c19b74c3' name='clonedup'/>
+      <parameter type-id='c19b74c3' name='clonedup_match'/>
+      <parameter type-id='95e97e5e' name='input_fd'/>
+      <parameter type-id='8341348b' name='begin_record'/>
+      <parameter type-id='5d6479ae' name='read_bytes'/>
+      <parameter type-id='5d6479ae' name='errflags'/>
+      <parameter type-id='5d6479ae' name='cd_cloned'/>
+      <parameter type-id='5d6479ae' name='cd_saved'/>
+      <parameter type-id='7292109c' name='cd_skipped'/>
+      <parameter type-id='5d6479ae' name='cd_skip_reason'/>
+      <parameter type-id='7292109c' name='cd_error'/>
+      <parameter type-id='857bb57e' name='errors'/>
       <return type-id='95e97e5e'/>
     </function-decl>
     <function-decl name='lzc_receive' mangled-name='lzc_receive' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='lzc_receive'>

@@ -19,7 +19,7 @@
 .\" Copyright (c) 2021, Colm Buckley <colm@tuatha.org>
 .\" Copyright (c) 2023, 2026, Klara Inc.
 .\"
-.Dd September 9, 2026
+.Dd September 27, 2026
 .Dt ZPOOLPROPS 7
 .Os
 .
@@ -161,6 +161,13 @@ property in
 The current health of the pool.
 Health can be one of
 .Sy ONLINE , DEGRADED , FAULTED , OFFLINE, REMOVED , UNAVAIL .
+.It Sy last_clonedup_txg
+The transaction group (TXG) that the most recent completed
+.Nm zpool Cm clonedup
+run started in.
+The next default or quick run indexes only blocks written after it.
+A full run indexes every block.
+Dry runs, quick runs and canceled runs do not update this property.
 .It Sy last_scrubbed_txg
 Indicates the transaction group (TXG) up to which the most recent scrub
 operation has checked and repaired the dataset.
@@ -467,6 +474,91 @@ of automatic trimming by running an on-demand (manual) TRIM periodically
 using the
 .Nm zpool Cm trim
 command.
+.It Sy clonedup_table Ns = Ns Sy on Ns | Ns Sy off Ns | Ns Oo Sy data Ns | Ns Sy special Oc Ns Oo , Ns Sy sparse Ns | Ns Sy full Oc Ns Oo , Ns Sy dups Ns | Ns Sy all Oc
+Controls the table of known duplicates that
+.Nm zpool Cm clonedup
+runs keep, see
+.Xr zpool-clonedup 8 .
+A value is
+.Sy on ,
+.Sy off ,
+or up to three parts, class, copies and scope, in that order and joined
+by commas.
+Each part is optional, and one left out takes its default:
+.Sy data ,
+.Sy sparse
+and
+.Sy dups .
+So
+.Sy on
+means
+.Sy data,sparse,dups ,
+.Sy special
+means
+.Sy special,sparse,dups ,
+and
+.Sy all
+means
+.Sy data,sparse,all .
+.Nm zpool Cm get
+prints the shortest form of the value.
+The default is
+.Sy on .
+The property can be set before the
+.Sy clonedup
+feature is enabled, and takes effect once it is.
+.Bl -tag -width "special"
+.It Sy data
+The table's entry blocks stay off special vdevs.
+.It Sy special
+The entry blocks may go to a special vdev, as metadata does, but never to a
+dedup vdev.
+.It Sy sparse
+The entry blocks have one copy.
+A lost one costs the duplicates it named until the next run rebuilds it.
+Mirrors and raidz still protect it.
+On a pool with no redundancy, a bad sector under an entry block lists a
+permanent error under
+.Sy <metadata>
+in
+.Nm zpool Cm status Fl v
+until a run has rebuilt that part of the table and two scrubs have
+completed.
+The data in the pool is not affected.
+Software without the table also lists an entry block with a bad checksum that
+way.
+.It Sy full
+The entry blocks have as many copies as the pool's metadata.
+.It Sy dups
+The table holds known duplicates only.
+A run looks its new blocks up in it and then walks the pool once for
+those it found no entry for.
+.It Sy all
+The table also holds every other block, in a separate part.
+A run finds every older copy of a new block in it and never walks the
+pool to match, and
+.Nm zfs Cm receive Fl K
+can make a received block a clone of a block the pool holds just once.
+It takes 32 bytes for each distinct block in the pool.
+.El
+.Pp
+The indirect blocks and the table's other objects always have the copies
+and the class of the pool's metadata.
+A change of class or copies applies to what later runs write, and a run
+rewrites each part of the table written under another setting.
+Changing the scope to
+.Sy dups
+frees the part that only
+.Sy all
+keeps when the next run starts, and changing it to
+.Sy all
+fills that part in the next run, with one walk of the pool.
+.Sy off
+frees the whole table.
+The frees go on a span at a time in later transaction groups, after an
+export and import too.
+A run in progress stops its table work when the property turns
+.Sy off .
 .It Sy bootfs Ns = Ns Sy (unset) Ns | Ns Ar pool Ns Op / Ns Ar dataset
 Identifies the default bootable dataset for the root pool.
 This property is expected to be set mainly by the installation and upgrade

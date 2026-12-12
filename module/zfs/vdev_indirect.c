@@ -1013,6 +1013,11 @@ rs_alloc(vdev_t *vd, uint64_t offset, uint64_t asize, uint64_t split_offset)
  *
  * Finally, since we are doing an allocation, it is up to the caller to
  * free the array allocated in this function.
+ *
+ * NULL says that the mapping doesn't cover the whole range: no entry
+ * holds offset, the next entry leaves a gap, or the range runs past
+ * the last entry.  A block pointer that points there was never
+ * copied by the removal, so it is stale or damaged.
  */
 static vdev_indirect_mapping_entry_phys_t *
 vdev_indirect_mapping_duplicate_adjacent_entries(vdev_t *vd, uint64_t offset,
@@ -1026,10 +1031,16 @@ vdev_indirect_mapping_duplicate_adjacent_entries(vdev_t *vd, uint64_t offset,
 
 	vdev_indirect_mapping_entry_phys_t *first_mapping =
 	    vdev_indirect_mapping_entry_for_offset(vim, offset);
-	ASSERT3P(first_mapping, !=, NULL);
+	if (first_mapping == NULL)
+		return (NULL);
+	vdev_indirect_mapping_entry_phys_t *end = vim->vim_entries +
+	    vdev_indirect_mapping_num_entries(vim);
 
 	vdev_indirect_mapping_entry_phys_t *m = first_mapping;
 	while (asize > 0) {
+		if (m == end ||
+		    offset < DVA_MAPPING_GET_SRC_OFFSET(m))
+			return (NULL);
 		uint64_t size = DVA_GET_ASIZE(&m->vimep_dst);
 
 		ASSERT3U(offset, >=, DVA_MAPPING_GET_SRC_OFFSET(m));
@@ -1079,8 +1090,8 @@ vdev_indirect_mapping_duplicate_adjacent_entries(vdev_t *vd, uint64_t offset,
  * assume that its callback will be applied from the first indirect vdev
  * encountered to the last one and then the concrete vdev, in that order.
  */
-static void
-vdev_indirect_remap(vdev_t *vd, uint64_t offset, uint64_t asize,
+int
+vdev_indirect_remap_impl(vdev_t *vd, uint64_t offset, uint64_t asize,
     void (*func)(uint64_t, vdev_t *, uint64_t, uint64_t, void *), void *arg)
 {
 	list_t stack;
@@ -1122,9 +1133,18 @@ vdev_indirect_remap(vdev_t *vd, uint64_t offset, uint64_t asize,
 		vdev_indirect_mapping_entry_phys_t *mapping =
 		    vdev_indirect_mapping_duplicate_adjacent_entries(v,
 		    rs->rs_offset, rs->rs_asize, &num_entries);
-		ASSERT3P(mapping, !=, NULL);
-		ASSERT3U(num_entries, >, 0);
 		rw_exit(&v->vdev_indirect_rwlock);
+		if (mapping == NULL) {
+			remap_segment_t *next;
+
+			for (; rs != NULL; rs = next) {
+				next = list_remove_head(&stack);
+				kmem_free(rs, sizeof (*rs));
+			}
+			list_destroy(&stack);
+			return (SET_ERROR(ECKSUM));
+		}
+		ASSERT3U(num_entries, >, 0);
 
 		for (uint64_t i = 0; i < num_entries; i++) {
 			/*
@@ -1199,6 +1219,21 @@ vdev_indirect_remap(vdev_t *vd, uint64_t offset, uint64_t asize,
 		kmem_free(rs, sizeof (remap_segment_t));
 	}
 	list_destroy(&stack);
+	return (0);
+}
+
+/*
+ * The remap of a range that the pool itself has allocated, as for a
+ * free, a claim, a live block pointer's remap and the free check.
+ * That range is always mapped.
+ */
+static void
+vdev_indirect_remap(vdev_t *vd, uint64_t offset, uint64_t asize,
+    void (*func)(uint64_t, vdev_t *, uint64_t, uint64_t, void *),
+    void *arg)
+{
+	VERIFY0(vdev_indirect_remap_impl(vd, offset, asize, func,
+	    arg));
 }
 
 static void
@@ -1411,8 +1446,19 @@ vdev_indirect_io_start(zio_t *zio)
 		    ZIO_FLAG_RESILVER | ZIO_FLAG_INDUCE_DAMAGE)) != 0);
 	}
 
-	vdev_indirect_remap(zio->io_vd, zio->io_offset, zio->io_size,
-	    vdev_indirect_gather_splits, zio);
+	/*
+	 * A read with no holds, such as a clonedup source read, can
+	 * carry a stale block pointer into a range that no mapping
+	 * covers.
+	 * ECKSUM fails it the way a block freed and reused under it
+	 * fails, and a speculative read logs nothing.
+	 */
+	if (vdev_indirect_remap_impl(zio->io_vd, zio->io_offset,
+	    zio->io_size, vdev_indirect_gather_splits, zio) != 0) {
+		zio->io_error = SET_ERROR(ECKSUM);
+		zio_execute(zio);
+		return;
+	}
 
 	indirect_split_t *first = list_head(&iv->iv_splits);
 	ASSERT3P(first, !=, NULL);

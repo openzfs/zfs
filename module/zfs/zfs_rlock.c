@@ -131,6 +131,7 @@ zfs_rangelock_init(zfs_rangelock_t *rl, zfs_rangelock_cb_t *cb, void *arg)
 	    sizeof (zfs_locked_range_t), offsetof(zfs_locked_range_t, lr_node));
 	rl->rl_cb = cb;
 	rl->rl_arg = arg;
+	rl->rl_write_waiters = 0;
 }
 
 void
@@ -205,7 +206,9 @@ wait:
 			cv_init(&lr->lr_write_cv, NULL, CV_DEFAULT, NULL);
 			lr->lr_write_wanted = B_TRUE;
 		}
+		rl->rl_write_waiters++;
 		cv_wait(&lr->lr_write_cv, &rl->rl_lock);
+		rl->rl_write_waiters--;
 
 		/* reset to original */
 		new->lr_offset = orig_off;
@@ -540,11 +543,12 @@ zfs_rangelock_free(zfs_locked_range_t *lr)
 /*
  * Unlock a reader lock
  */
-static void
+static boolean_t
 zfs_rangelock_exit_reader(zfs_rangelock_t *rl, zfs_locked_range_t *remove,
     list_t *free_list)
 {
 	avl_tree_t *tree = &rl->rl_tree;
+	boolean_t wanted = B_FALSE;
 	uint64_t len;
 
 	/*
@@ -556,6 +560,7 @@ zfs_rangelock_exit_reader(zfs_rangelock_t *rl, zfs_locked_range_t *remove,
 	 */
 	if (remove->lr_count == 1) {
 		avl_remove(tree, remove);
+		wanted = remove->lr_write_wanted;
 		if (remove->lr_write_wanted)
 			cv_broadcast(&remove->lr_write_cv);
 		if (remove->lr_read_wanted)
@@ -585,6 +590,7 @@ zfs_rangelock_exit_reader(zfs_rangelock_t *rl, zfs_locked_range_t *remove,
 				ASSERT3U(next->lr_count, !=, 0);
 				ASSERT3U(next->lr_type, ==, RL_READER);
 			}
+			wanted |= lr->lr_write_wanted;
 			lr->lr_count--;
 			if (lr->lr_count == 0) {
 				avl_remove(tree, lr);
@@ -597,17 +603,19 @@ zfs_rangelock_exit_reader(zfs_rangelock_t *rl, zfs_locked_range_t *remove,
 		}
 		kmem_free(remove, sizeof (zfs_locked_range_t));
 	}
+	return (wanted);
 }
 
 /*
  * Unlock range and destroy range lock structure.
  */
-void
-zfs_rangelock_exit(zfs_locked_range_t *lr)
+static boolean_t
+zfs_rangelock_exit_impl(zfs_locked_range_t *lr)
 {
 	zfs_rangelock_t *rl = lr->lr_rangelock;
 	list_t free_list;
 	zfs_locked_range_t *free_lr;
+	boolean_t wanted = B_FALSE;
 
 	ASSERT(lr->lr_type == RL_WRITER || lr->lr_type == RL_READER);
 	ASSERT(lr->lr_count == 1 || lr->lr_count == 0);
@@ -634,7 +642,8 @@ zfs_rangelock_exit(zfs_locked_range_t *lr)
 		 * lock may be shared, let rangelock_exit_reader()
 		 * release the lock and free the zfs_locked_range_t.
 		 */
-		zfs_rangelock_exit_reader(rl, lr, &free_list);
+		wanted = zfs_rangelock_exit_reader(rl, lr,
+		    &free_list);
 	}
 	mutex_exit(&rl->rl_lock);
 
@@ -642,6 +651,42 @@ zfs_rangelock_exit(zfs_locked_range_t *lr)
 		zfs_rangelock_free(free_lr);
 
 	list_destroy(&free_list);
+	return (wanted);
+}
+
+void
+zfs_rangelock_exit(zfs_locked_range_t *lr)
+{
+	(void) zfs_rangelock_exit_impl(lr);
+}
+
+/*
+ * zfs_rangelock_exit() for a reader lock, which also says whether a
+ * writer waited for lr, or for a proxy standing in for part of it,
+ * while lr was held.  A writer that waits marks the one lock in its
+ * range that its lookup finds first, so a writer that waits for
+ * another reader's lock first shows here only once it waits for lr.
+ */
+boolean_t
+zfs_rangelock_exit_wanted(zfs_locked_range_t *lr)
+{
+	ASSERT3U(lr->lr_type, ==, RL_READER);
+	return (zfs_rangelock_exit_impl(lr));
+}
+
+/*
+ * Whether a writer waits for a range of rl.  Asked after a reader
+ * lock is taken, it sees every writer that began to wait before.
+ */
+boolean_t
+zfs_rangelock_write_waiting(zfs_rangelock_t *rl)
+{
+	boolean_t waiting;
+
+	mutex_enter(&rl->rl_lock);
+	waiting = rl->rl_write_waiters != 0;
+	mutex_exit(&rl->rl_lock);
+	return (waiting);
 }
 
 /*
@@ -678,3 +723,5 @@ EXPORT_SYMBOL(zfs_rangelock_enter);
 EXPORT_SYMBOL(zfs_rangelock_tryenter);
 EXPORT_SYMBOL(zfs_rangelock_exit);
 EXPORT_SYMBOL(zfs_rangelock_reduce);
+EXPORT_SYMBOL(zfs_rangelock_exit_wanted);
+EXPORT_SYMBOL(zfs_rangelock_write_waiting);

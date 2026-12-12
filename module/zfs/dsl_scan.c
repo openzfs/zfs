@@ -21,6 +21,8 @@
  */
 
 #include <sys/dsl_scan.h>
+#include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_table.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_prop.h>
@@ -106,9 +108,20 @@
  */
 
 typedef int (scan_cb_t)(dsl_pool_t *, const blkptr_t *,
-    const zbookmark_phys_t *);
+    const zbookmark_phys_t *, const dnode_phys_t *, dsl_dataset_t *);
 
 static scan_cb_t dsl_scan_scrub_cb;
+static scan_cb_t dsl_scan_clonedup_cb;
+static void dsl_scan_done(dsl_scan_t *scn, boolean_t complete,
+    dmu_tx_t *tx);
+static void dsl_scan_cancel_sync(void *arg, dmu_tx_t *tx);
+static int dsl_scan_clonedup_rank(uint64_t flags);
+static uint64_t dsl_scan_clonedup_to_examine(spa_t *spa);
+static void dsl_scan_clonedup_walk_done(dsl_scan_t *scn,
+    dmu_tx_t *tx);
+static void dsl_scan_clonedup_cut(dsl_scan_t *scn, dmu_tx_t *tx);
+static void dsl_scan_clonedup_apply_check(dsl_scan_t *scn,
+    dmu_tx_t *tx);
 
 static int scan_ds_queue_compare(const void *a, const void *b);
 static int scan_prefetch_queue_compare(const void *a, const void *b);
@@ -231,6 +244,16 @@ static uint_t zfs_import_defer_txgs = 5;
 #define	DSL_SCAN_IS_RESILVER(scn) \
 	((scn)->scn_phys.scn_func == POOL_SCAN_RESILVER)
 
+#define	DSL_SCAN_IS_CLONEDUP(scn) \
+	((scn)->scn_phys.scn_func == POOL_SCAN_CLONEDUP)
+
+#define	DSL_SCAN_IS_DRYRUN(scn) \
+	(DSL_SCAN_IS_CLONEDUP(scn) && \
+	((scn)->scn_phys.scn_flags & DSF_CLONEDUP_DRYRUN) != 0)
+
+#define	DSL_CLONEDUP_MODE_FLAGS \
+	(DSF_CLONEDUP_FULL | DSF_CLONEDUP_QUICK | DSF_CLONEDUP_DRYRUN)
+
 /*
  * Enable/disable the processing of the free_bpobj object.
  */
@@ -244,6 +267,8 @@ static scan_cb_t *scan_funcs[POOL_SCAN_FUNCS] = {
 	NULL,
 	dsl_scan_scrub_cb,	/* POOL_SCAN_SCRUB */
 	dsl_scan_scrub_cb,	/* POOL_SCAN_RESILVER */
+	NULL,			/* POOL_SCAN_ERRORSCRUB */
+	dsl_scan_clonedup_cb,	/* POOL_SCAN_CLONEDUP */
 };
 
 /* In core node for the scn->scn_queue. Represents a dataset to be scanned */
@@ -714,6 +739,18 @@ dsl_scan_init(dsl_pool_t *dp, uint64_t txg)
 		}
 	}
 
+	if (dsl_scan_clonedup_scanning(dp)) {
+		/*
+		 * The in-memory index does not survive an export, so
+		 * the run restarts its current partition from the
+		 * first phase.
+		 */
+		scn->scn_restart_txg = txg;
+		scn->scn_clonedup_restart = B_TRUE;
+		zfs_dbgmsg("clonedup on %s restarts in txg %llu",
+		    spa->spa_name, (longlong_t)txg);
+	}
+
 	memcpy(&scn->scn_phys_cached, &scn->scn_phys, sizeof (scn->scn_phys));
 
 	/* reload the queue into the in-core state */
@@ -733,7 +770,8 @@ dsl_scan_init(dsl_pool_t *dp, uint64_t txg)
 		zap_attribute_free(za);
 	}
 
-	ddt_walk_init(spa, scn->scn_phys.scn_max_txg);
+	if (!DSL_SCAN_IS_CLONEDUP(scn))
+		ddt_walk_init(spa, scn->scn_phys.scn_max_txg);
 
 	spa_scan_stat_init(spa);
 	vdev_scan_stat_init(spa->spa_root_vdev);
@@ -785,6 +823,15 @@ dsl_scan_scrubbing(const dsl_pool_t *dp)
 }
 
 boolean_t
+dsl_scan_clonedup_scanning(const dsl_pool_t *dp)
+{
+	dsl_scan_phys_t *scn_phys = &dp->dp_scan->scn_phys;
+
+	return (scn_phys->scn_state == DSS_SCANNING &&
+	    scn_phys->scn_func == POOL_SCAN_CLONEDUP);
+}
+
+boolean_t
 dsl_errorscrubbing(const dsl_pool_t *dp)
 {
 	dsl_errorscrub_phys_t *errorscrub_phys = &dp->dp_scan->errorscrub_phys;
@@ -803,7 +850,8 @@ dsl_errorscrub_is_paused(const dsl_scan_t *scn)
 boolean_t
 dsl_scan_is_paused_scrub(const dsl_scan_t *scn)
 {
-	return (dsl_scan_scrubbing(scn->scn_dp) &&
+	return ((dsl_scan_scrubbing(scn->scn_dp) ||
+	    dsl_scan_clonedup_scanning(scn->scn_dp)) &&
 	    scn->scn_phys.scn_flags & DSF_SCRUB_PAUSED);
 }
 
@@ -834,6 +882,10 @@ dsl_errorscrub_setup_sync(void *arg, dmu_tx_t *tx)
 	dsl_pool_t *dp = scn->scn_dp;
 	spa_t *spa = dp->dp_spa;
 
+	if (dsl_scan_is_running(scn)) {
+		ASSERT(DSL_SCAN_IS_CLONEDUP(scn));
+		dsl_scan_cancel_sync(NULL, tx);
+	}
 	ASSERT(!dsl_scan_is_running(scn));
 	ASSERT(!dsl_errorscrubbing(scn->scn_dp));
 	ASSERT(*funcp > POOL_SCAN_NONE && *funcp < POOL_SCAN_FUNCS);
@@ -866,7 +918,9 @@ dsl_errorscrub_setup_check(void *arg, dmu_tx_t *tx)
 	(void) arg;
 	dsl_scan_t *scn = dmu_tx_pool(tx)->dp_scan;
 
-	if (dsl_scan_is_running(scn) || (dsl_errorscrubbing(scn->scn_dp))) {
+	if ((dsl_scan_is_running(scn) &&
+	    !DSL_SCAN_IS_CLONEDUP(scn)) ||
+	    dsl_errorscrubbing(scn->scn_dp)) {
 		return (SET_ERROR(EBUSY));
 	}
 
@@ -905,6 +959,15 @@ dsl_scan_sync_state(dsl_scan_t *scn, dmu_tx_t *tx, state_sync_type_t sync_type)
 	spa_t *spa = scn->scn_dp->dp_spa;
 
 	ASSERT(sync_type != SYNC_MANDATORY || scn->scn_queues_pending == 0);
+
+	if (DSL_SCAN_IS_DRYRUN(scn)) {
+		memcpy(&scn->scn_phys_cached, &scn->scn_phys,
+		    sizeof (scn->scn_phys));
+		scn->scn_checkpointing = B_FALSE;
+		scn->scn_last_checkpoint = ddi_get_lbolt();
+		return;
+	}
+
 	if (scn->scn_queues_pending == 0) {
 		for (i = 0; i < spa->spa_root_vdev->vdev_children; i++) {
 			vdev_t *vd = spa->spa_root_vdev->vdev_child[i];
@@ -945,16 +1008,44 @@ dsl_scan_sync_state(dsl_scan_t *scn, dmu_tx_t *tx, state_sync_type_t sync_type)
 	}
 }
 
+/*
+ * vdev_resilver_needed() for the setup check.  In syncing context
+ * spa_sync() holds SCL_CONFIG, which keeps the vdev tree as it is.
+ */
+static boolean_t
+dsl_scan_resilver_needed(dmu_tx_t *tx)
+{
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	boolean_t needed;
+
+	if (!dmu_tx_is_syncing(tx))
+		spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	needed = vdev_resilver_needed(spa->spa_root_vdev, NULL, NULL);
+	if (!dmu_tx_is_syncing(tx))
+		spa_config_exit(spa, SCL_VDEV, FTAG);
+	return (needed);
+}
+
 int
 dsl_scan_setup_check(void *arg, dmu_tx_t *tx)
 {
-	(void) arg;
+	setup_sync_arg_t *ssa = arg;
 	dsl_scan_t *scn = dmu_tx_pool(tx)->dp_scan;
 	vdev_t *rvd = scn->scn_dp->dp_spa->spa_root_vdev;
 
-	if (dsl_scan_is_running(scn) || vdev_rebuild_active(rvd) ||
+	if (dsl_scan_is_running(scn) &&
+	    !(ssa->replace && DSL_SCAN_IS_CLONEDUP(scn)))
+		return (SET_ERROR(EBUSY));
+	if (vdev_rebuild_active(rvd) ||
 	    dsl_errorscrubbing(scn->scn_dp))
 		return (SET_ERROR(EBUSY));
+	if (ssa->func == POOL_SCAN_CLONEDUP &&
+	    (scn->scn_restart_txg != 0 ||
+	    dsl_scan_resilver_needed(tx)))
+		return (SET_ERROR(EBUSY));
+	if (ssa->func == POOL_SCAN_CLONEDUP &&
+	    dsl_clonedup_recv_active(scn->scn_dp))
+		return (SET_ERROR(ZFS_ERR_CLONEDUP_RECV_IN_PROGRESS));
 
 	return (0);
 }
@@ -967,18 +1058,35 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 	dmu_object_type_t ot = 0;
 	dsl_pool_t *dp = scn->scn_dp;
 	spa_t *spa = dp->dp_spa;
+	boolean_t dryrun =
+	    setup_sync_arg->func == POOL_SCAN_CLONEDUP &&
+	    (setup_sync_arg->flags & DSF_CLONEDUP_DRYRUN) != 0;
 
+	if (dsl_scan_is_running(scn)) {
+		ASSERT(setup_sync_arg->replace);
+		ASSERT(DSL_SCAN_IS_CLONEDUP(scn));
+		dsl_scan_done(scn, B_FALSE, tx);
+		dsl_scan_sync_state(scn, tx, SYNC_MANDATORY);
+	}
 	ASSERT(!dsl_scan_is_running(scn));
 	ASSERT3U(setup_sync_arg->func, >, POOL_SCAN_NONE);
 	ASSERT3U(setup_sync_arg->func, <, POOL_SCAN_FUNCS);
+	if (setup_sync_arg->func == POOL_SCAN_CLONEDUP &&
+	    !DSL_SCAN_IS_CLONEDUP(scn)) {
+		dsl_clonedup_note_scrub(dp->dp_clonedup,
+		    &scn->scn_phys);
+	}
 	memset(&scn->scn_phys, 0, sizeof (scn->scn_phys));
 
-	/*
-	 * If we are starting a fresh scrub, we erase the error scrub
-	 * information from disk.
-	 */
-	memset(&scn->errorscrub_phys, 0, sizeof (scn->errorscrub_phys));
-	dsl_errorscrub_sync_state(scn, tx);
+	if (!dryrun) {
+		/*
+		 * If we are starting a fresh scrub, we erase the
+		 * error scrub information from disk.
+		 */
+		memset(&scn->errorscrub_phys, 0,
+		    sizeof (scn->errorscrub_phys));
+		dsl_errorscrub_sync_state(scn, tx);
+	}
 
 	scn->scn_phys.scn_func = setup_sync_arg->func;
 	scn->scn_phys.scn_flags = setup_sync_arg->flags;
@@ -1003,6 +1111,7 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 	scn->scn_done_txg = 0;
 	scn->scn_last_checkpoint = 0;
 	scn->scn_checkpointing = B_FALSE;
+	scn->scn_clearing = B_FALSE;
 	spa_scan_stat_init(spa);
 	vdev_scan_stat_init(spa->spa_root_vdev);
 
@@ -1062,6 +1171,46 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 		}
 	}
 
+	if (DSL_SCAN_IS_CLONEDUP(scn)) {
+		/*
+		 * A DDT bookmark class past the end keeps
+		 * dsl_scan_visit() out of the DDT walk.  Dedup-bit
+		 * blocks still reach the callback, which counts them
+		 * as walked and leaves them out of the index.
+		 */
+		scn->scn_phys.scn_ddt_bookmark.ddb_class =
+		    DDT_CLASSES;
+		scn->scn_phys.scn_to_examine =
+		    dsl_scan_clonedup_to_examine(spa);
+		if (!(scn->scn_phys.scn_flags & DSF_CLONEDUP_FULL))
+			scn->scn_phys.scn_min_txg =
+			    dsl_clonedup_table_min_txg(dp,
+			    scn->scn_phys.scn_flags,
+			    dsl_clonedup_last_txg(dp));
+		scn->scn_clonedup_applying = B_FALSE;
+		dsl_clonedup_run_setup(dp->dp_clonedup,
+		    scn->scn_phys.scn_flags & DSL_CLONEDUP_MODE_FLAGS,
+		    scn->scn_phys.scn_min_txg,
+		    scn->scn_phys.scn_max_txg,
+		    setup_sync_arg->restart,
+		    &setup_sync_arg->clonedup_filter, tx);
+		/* the zthr reads the table before the first walk */
+		if (dsl_clonedup_loading(dp->dp_clonedup)) {
+			scn->scn_clonedup_applying = B_TRUE;
+			dsl_clonedup_apply_wakeup(spa);
+		} else {
+			dsl_clonedup_walk_begins(dp->dp_clonedup,
+			    scn->scn_phys.scn_min_txg);
+		}
+		if (!dryrun)
+			spa_feature_incr(spa, SPA_FEATURE_CLONEDUP,
+			    tx);
+		/* an import's restart goes on with the same run */
+		if (!setup_sync_arg->restart)
+			spa_event_notify(spa, NULL, NULL,
+			    ESC_ZFS_CLONEDUP_START);
+	}
+
 	/* back to the generic stuff */
 
 	if (zfs_scan_blkstats) {
@@ -1081,19 +1230,26 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 	if (spa_version(spa) < SPA_VERSION_DSL_SCRUB)
 		ot = DMU_OT_ZAP_OTHER;
 
-	scn->scn_phys.scn_queue_obj = zap_create(dp->dp_meta_objset,
-	    ot ? ot : DMU_OT_SCAN_QUEUE, DMU_OT_NONE, 0, tx);
+	if (setup_sync_arg->func != POOL_SCAN_CLONEDUP) {
+		scn->scn_phys.scn_queue_obj =
+		    zap_create(dp->dp_meta_objset,
+		    ot ? ot : DMU_OT_SCAN_QUEUE, DMU_OT_NONE, 0, tx);
+	}
 
 	memcpy(&scn->scn_phys_cached, &scn->scn_phys, sizeof (scn->scn_phys));
 
-	ddt_walk_init(spa, scn->scn_phys.scn_max_txg);
+	if (!DSL_SCAN_IS_CLONEDUP(scn))
+		ddt_walk_init(spa, scn->scn_phys.scn_max_txg);
 
 	dsl_scan_sync_state(scn, tx, SYNC_MANDATORY);
 
-	spa_history_log_internal(spa, "scan setup", tx,
-	    "func=%u mintxg=%llu maxtxg=%llu",
-	    setup_sync_arg->func, (u_longlong_t)scn->scn_phys.scn_min_txg,
-	    (u_longlong_t)scn->scn_phys.scn_max_txg);
+	if (!dryrun) {
+		spa_history_log_internal(spa, "scan setup", tx,
+		    "func=%u mintxg=%llu maxtxg=%llu",
+		    setup_sync_arg->func,
+		    (u_longlong_t)scn->scn_phys.scn_min_txg,
+		    (u_longlong_t)scn->scn_phys.scn_max_txg);
+	}
 }
 
 /*
@@ -1108,6 +1264,8 @@ dsl_scan(dsl_pool_t *dp, pool_scan_func_t func, uint64_t txgstart,
 	spa_t *spa = dp->dp_spa;
 	dsl_scan_t *scn = dp->dp_scan;
 	setup_sync_arg_t setup_sync_arg;
+	int error;
+	boolean_t vdevs_busy = B_FALSE;
 
 	if (func != POOL_SCAN_SCRUB && (txgstart != 0 || txgend != 0)) {
 		return (EINVAL);
@@ -1118,13 +1276,18 @@ dsl_scan(dsl_pool_t *dp, pool_scan_func_t func, uint64_t txgstart,
 	 * rather than in sync context because this requires a writer lock
 	 * on the spa_config lock, which we can't do from sync context.  The
 	 * spa_scrub_reopen flag indicates that vdev_open() should not
-	 * attempt to start another scrub.
+	 * attempt to start another scrub.  A clonedup request does
+	 * not reopen.  A run repairs nothing, and a device that a
+	 * reopen brings back with missing data asks for a resilver,
+	 * which ends a running scan, even for a request that fails.
 	 */
-	spa_vdev_state_enter(spa, SCL_NONE);
-	spa->spa_scrub_reopen = B_TRUE;
-	vdev_reopen(spa->spa_root_vdev);
-	spa->spa_scrub_reopen = B_FALSE;
-	(void) spa_vdev_state_exit(spa, NULL, 0);
+	if (func != POOL_SCAN_CLONEDUP) {
+		spa_vdev_state_enter(spa, SCL_NONE);
+		spa->spa_scrub_reopen = B_TRUE;
+		vdev_reopen(spa->spa_root_vdev);
+		spa->spa_scrub_reopen = B_FALSE;
+		(void) spa_vdev_state_exit(spa, NULL, 0);
+	}
 
 	if (func == POOL_SCAN_RESILVER) {
 		dsl_scan_restart_resilver(spa->spa_dsl_pool, 0);
@@ -1154,7 +1317,41 @@ dsl_scan(dsl_pool_t *dp, pool_scan_func_t func, uint64_t txgstart,
 		    &func, 0, ZFS_SPACE_CHECK_RESERVED));
 	}
 
-	if (func == POOL_SCAN_SCRUB && dsl_scan_is_paused_scrub(scn)) {
+	memset(&setup_sync_arg, 0, sizeof (setup_sync_arg));
+	setup_sync_arg.func = func;
+	setup_sync_arg.txgstart = txgstart;
+	setup_sync_arg.txgend = txgend;
+	setup_sync_arg.flags = flags;
+
+	if (func == POOL_SCAN_CLONEDUP &&
+	    dsl_scan_clonedup_scanning(dp)) {
+		uint64_t running = scn->scn_phys.scn_flags &
+		    DSL_CLONEDUP_MODE_FLAGS;
+
+		if (dsl_scan_is_paused_scrub(scn) &&
+		    (flags & DSL_CLONEDUP_MODE_FLAGS) == running) {
+			int err = dsl_scan_clonedup_pause_resume(dp,
+			    POOL_SCRUB_NORMAL, running);
+			if (err == 0) {
+				spa_event_notify(spa, NULL, NULL,
+				    ESC_ZFS_CLONEDUP_RESUME);
+				return (0);
+			}
+			return (SET_ERROR(err));
+		}
+		if ((flags & DSF_CLONEDUP_DRYRUN) ||
+		    (!(running & DSF_CLONEDUP_DRYRUN) &&
+		    dsl_scan_clonedup_rank(flags) <=
+		    dsl_scan_clonedup_rank(running)))
+			return (SET_ERROR(EBUSY));
+		setup_sync_arg.replace = B_TRUE;
+	} else if (func == POOL_SCAN_SCRUB &&
+	    dsl_scan_clonedup_scanning(dp)) {
+		setup_sync_arg.replace = B_TRUE;
+	}
+
+	if (func == POOL_SCAN_SCRUB && dsl_scan_scrubbing(dp) &&
+	    dsl_scan_is_paused_scrub(scn)) {
 		/* got scrub start cmd, resume paused scrub */
 		if ((flags & DSF_SCRUB_THOROUGH) == 0 && flags != 0)
 			return (SET_ERROR(ENOTSUP));
@@ -1175,14 +1372,32 @@ dsl_scan(dsl_pool_t *dp, pool_scan_func_t func, uint64_t txgstart,
 		return (SET_ERROR(err));
 	}
 
-	setup_sync_arg.func = func;
-	setup_sync_arg.txgstart = txgstart;
-	setup_sync_arg.txgend = txgend;
-	setup_sync_arg.flags = flags;
+	/*
+	 * Make here first the tests dsl_scan_setup_check() makes.  A
+	 * request it refuses, and a run that replaces a running one
+	 * and so takes no filter, would only zero a filter and free
+	 * it.
+	 */
+	if (func == POOL_SCAN_CLONEDUP) {
+		vdev_t *rvd = spa->spa_root_vdev;
 
-	return (dsl_sync_task(spa_name(spa), dsl_scan_setup_check,
+		spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+		vdevs_busy = vdev_rebuild_active(rvd) ||
+		    vdev_resilver_needed(rvd, NULL, NULL);
+		spa_config_exit(spa, SCL_VDEV, FTAG);
+	}
+	if (func == POOL_SCAN_CLONEDUP && !dsl_scan_is_running(scn) &&
+	    !vdevs_busy && scn->scn_restart_txg == 0 &&
+	    !dsl_errorscrubbing(dp) &&
+	    !dsl_clonedup_recv_active(dp)) {
+		setup_sync_arg.clonedup_filter =
+		    dsl_clonedup_filter_prepare(dp, flags);
+	}
+	error = dsl_sync_task(spa_name(spa), dsl_scan_setup_check,
 	    dsl_scan_setup_sync, &setup_sync_arg, 0,
-	    ZFS_SPACE_CHECK_EXTRA_RESERVED));
+	    ZFS_SPACE_CHECK_EXTRA_RESERVED);
+	dsl_clonedup_filter_free(setup_sync_arg.clonedup_filter);
+	return (error);
 }
 
 static void
@@ -1231,12 +1446,16 @@ dsl_scan_done(dsl_scan_t *scn, boolean_t complete, dmu_tx_t *tx)
 	spa_t *spa = dp->dp_spa;
 	uint64_t dtl_min, dtl_max;
 	boolean_t excised = B_FALSE;
+	boolean_t dryrun = DSL_SCAN_IS_DRYRUN(scn);
 	int i;
 
-	/* Remove any remnants of an old-style scrub. */
-	for (i = 0; old_names[i]; i++) {
-		(void) zap_remove(dp->dp_meta_objset,
-		    DMU_POOL_DIRECTORY_OBJECT, old_names[i], tx);
+	if (!dryrun) {
+		/* Remove any remnants of an old-style scrub. */
+		for (i = 0; old_names[i]; i++) {
+			(void) zap_remove(dp->dp_meta_objset,
+			    DMU_POOL_DIRECTORY_OBJECT, old_names[i],
+			    tx);
+		}
 	}
 
 	if (scn->scn_phys.scn_queue_obj != 0) {
@@ -1268,7 +1487,9 @@ dsl_scan_done(dsl_scan_t *scn, boolean_t complete, dmu_tx_t *tx)
 		}
 	}
 
-	if (dsl_scan_restarting(scn, tx)) {
+	if (dryrun) {
+		/* a dry run has nothing to record */
+	} else if (dsl_scan_restarting(scn, tx)) {
 		spa_history_log_internal(spa, "scan aborted, restarting", tx,
 		    "errors=%llu", (u_longlong_t)spa_approx_errlog_size(spa));
 	} else if (!complete) {
@@ -1381,6 +1602,18 @@ dsl_scan_done(dsl_scan_t *scn, boolean_t complete, dmu_tx_t *tx)
 		    DSS_CANCELED;
 		scn->scn_phys.scn_end_time = gethrestime_sec();
 		scn->scn_finished_txg = tx->tx_txg;
+	}
+
+	if (DSL_SCAN_IS_CLONEDUP(scn)) {
+		scn->scn_clonedup_applying = B_FALSE;
+		dsl_clonedup_run_done(dp->dp_clonedup, complete,
+		    scn->scn_clonedup_restart, tx);
+		if (!dryrun)
+			spa_feature_decr(spa, SPA_FEATURE_CLONEDUP,
+			    tx);
+		if (complete)
+			spa_event_notify(spa, NULL, NULL,
+			    ESC_ZFS_CLONEDUP_FINISH);
 	}
 
 	spa_notify_waiters(spa);
@@ -1497,7 +1730,9 @@ dsl_scan_cancel_sync(void *arg, dmu_tx_t *tx)
 
 	dsl_scan_done(scn, B_FALSE, tx);
 	dsl_scan_sync_state(scn, tx, SYNC_MANDATORY);
-	spa_event_notify(scn->scn_dp->dp_spa, NULL, NULL, ESC_ZFS_SCRUB_ABORT);
+	spa_event_notify(scn->scn_dp->dp_spa, NULL, NULL,
+	    DSL_SCAN_IS_CLONEDUP(scn) ?
+	    ESC_ZFS_CLONEDUP_ABORT : ESC_ZFS_SCRUB_ABORT);
 }
 
 int
@@ -1513,15 +1748,53 @@ dsl_scan_cancel(dsl_pool_t *dp)
 }
 
 static int
+dsl_scan_clonedup_cancel_check(void *arg, dmu_tx_t *tx)
+{
+	(void) arg;
+	dsl_scan_t *scn = dmu_tx_pool(tx)->dp_scan;
+
+	if (!dsl_scan_is_running(scn) || !DSL_SCAN_IS_CLONEDUP(scn))
+		return (SET_ERROR(ENOENT));
+	return (0);
+}
+
+/*
+ * Cancel a clonedup run and nothing else.  The check runs in syncing
+ * context, as dsl_errorscrub_cancel_check() does for an error scrub,
+ * so a scrub that replaced the run after the caller looked is left
+ * running.
+ */
+int
+dsl_scan_cancel_clonedup(dsl_pool_t *dp)
+{
+	return (dsl_sync_task(spa_name(dp->dp_spa),
+	    dsl_scan_clonedup_cancel_check, dsl_scan_cancel_sync,
+	    NULL, 3, ZFS_SPACE_CHECK_RESERVED));
+}
+
+/*
+ * A pause or resume of a clonedup run touches no other scan, and its
+ * resume needs the run's mode flags to be dpa_mode.
+ */
+typedef struct dsl_scan_pause_arg {
+	pool_scrub_cmd_t	dpa_cmd;
+	boolean_t		dpa_clonedup;
+	uint64_t		dpa_mode;
+} dsl_scan_pause_arg_t;
+
+static int
 dsl_scrub_pause_resume_check(void *arg, dmu_tx_t *tx)
 {
-	pool_scrub_cmd_t *cmd = arg;
+	dsl_scan_pause_arg_t *dpa = arg;
+	pool_scrub_cmd_t *cmd = &dpa->dpa_cmd;
 	dsl_pool_t *dp = dmu_tx_pool(tx);
 	dsl_scan_t *scn = dp->dp_scan;
 
 	if (*cmd == POOL_SCRUB_PAUSE) {
 		/* can't pause a scrub when there is no in-progress scrub */
-		if (!dsl_scan_scrubbing(dp))
+		if (dpa->dpa_clonedup ?
+		    !dsl_scan_clonedup_scanning(dp) :
+		    !dsl_scan_scrubbing(dp))
 			return (SET_ERROR(ENOENT));
 
 		/* can't pause a paused scrub */
@@ -1529,6 +1802,11 @@ dsl_scrub_pause_resume_check(void *arg, dmu_tx_t *tx)
 			return (SET_ERROR(EBUSY));
 	} else if (*cmd != POOL_SCRUB_NORMAL) {
 		return (SET_ERROR(ENOTSUP));
+	} else if (dpa->dpa_clonedup &&
+	    (!dsl_scan_clonedup_scanning(dp) ||
+	    (scn->scn_phys.scn_flags & DSL_CLONEDUP_MODE_FLAGS) !=
+	    dpa->dpa_mode)) {
+		return (SET_ERROR(EBUSY));
 	}
 
 	return (0);
@@ -1537,7 +1815,8 @@ dsl_scrub_pause_resume_check(void *arg, dmu_tx_t *tx)
 static void
 dsl_scrub_pause_resume_sync(void *arg, dmu_tx_t *tx)
 {
-	pool_scrub_cmd_t *cmd = arg;
+	dsl_scan_pause_arg_t *dpa = arg;
+	pool_scrub_cmd_t *cmd = &dpa->dpa_cmd;
 	dsl_pool_t *dp = dmu_tx_pool(tx);
 	spa_t *spa = dp->dp_spa;
 	dsl_scan_t *scn = dp->dp_scan;
@@ -1548,11 +1827,14 @@ dsl_scrub_pause_resume_sync(void *arg, dmu_tx_t *tx)
 		scn->scn_phys.scn_flags |= DSF_SCRUB_PAUSED;
 		scn->scn_phys_cached.scn_flags |= DSF_SCRUB_PAUSED;
 		dsl_scan_sync_state(scn, tx, SYNC_CACHED);
-		spa_event_notify(spa, NULL, NULL, ESC_ZFS_SCRUB_PAUSED);
+		spa_event_notify(spa, NULL, NULL,
+		    DSL_SCAN_IS_CLONEDUP(scn) ?
+		    ESC_ZFS_CLONEDUP_PAUSED : ESC_ZFS_SCRUB_PAUSED);
 		spa_notify_waiters(spa);
 	} else {
 		ASSERT3U(*cmd, ==, POOL_SCRUB_NORMAL);
-		if (dsl_scan_is_paused_scrub(scn)) {
+		if (dsl_scan_is_paused_scrub(scn) &&
+		    DSL_SCAN_IS_CLONEDUP(scn) == dpa->dpa_clonedup) {
 			/*
 			 * We need to keep track of how much time we spend
 			 * paused per pass so that we can adjust the scrub rate
@@ -1564,6 +1846,8 @@ dsl_scrub_pause_resume_sync(void *arg, dmu_tx_t *tx)
 			scn->scn_phys.scn_flags &= ~DSF_SCRUB_PAUSED;
 			scn->scn_phys_cached.scn_flags &= ~DSF_SCRUB_PAUSED;
 			dsl_scan_sync_state(scn, tx, SYNC_CACHED);
+			if (scn->scn_clonedup_applying)
+				dsl_clonedup_apply_wakeup(spa);
 		}
 	}
 }
@@ -1574,6 +1858,8 @@ dsl_scrub_pause_resume_sync(void *arg, dmu_tx_t *tx)
 int
 dsl_scrub_set_pause_resume(const dsl_pool_t *dp, pool_scrub_cmd_t cmd)
 {
+	dsl_scan_pause_arg_t dpa = { cmd, B_FALSE, 0 };
+
 	if (dsl_errorscrubbing(dp)) {
 		return (dsl_sync_task(spa_name(dp->dp_spa),
 		    dsl_errorscrub_pause_resume_check,
@@ -1581,8 +1867,25 @@ dsl_scrub_set_pause_resume(const dsl_pool_t *dp, pool_scrub_cmd_t cmd)
 		    ZFS_SPACE_CHECK_RESERVED));
 	}
 	return (dsl_sync_task(spa_name(dp->dp_spa),
-	    dsl_scrub_pause_resume_check, dsl_scrub_pause_resume_sync, &cmd, 3,
-	    ZFS_SPACE_CHECK_RESERVED));
+	    dsl_scrub_pause_resume_check, dsl_scrub_pause_resume_sync,
+	    &dpa, 3, ZFS_SPACE_CHECK_RESERVED));
+}
+
+/*
+ * Pause a clonedup run, or resume one whose mode flags are mode, and
+ * leave any other scan alone.  The checks run in syncing context, as
+ * dsl_scan_cancel_clonedup()'s does, so a scrub that replaced the run
+ * after the caller looked is not touched.
+ */
+int
+dsl_scan_clonedup_pause_resume(dsl_pool_t *dp, pool_scrub_cmd_t cmd,
+    uint64_t mode)
+{
+	dsl_scan_pause_arg_t dpa = { cmd, B_TRUE, mode };
+
+	return (dsl_sync_task(spa_name(dp->dp_spa),
+	    dsl_scrub_pause_resume_check, dsl_scrub_pause_resume_sync,
+	    &dpa, 3, ZFS_SPACE_CHECK_RESERVED));
 }
 
 
@@ -1698,6 +2001,27 @@ scan_ds_queue_sync(dsl_scan_t *scn, dmu_tx_t *tx)
 }
 
 /*
+ * How much memory a scan may hold for the blocks it has queued but
+ * not yet issued.  A fraction of RAM, floored, then capped at a
+ * twentieth of what the pool has allocated, because there is no use
+ * reserving more index than the data could ever fill.
+ */
+uint64_t
+dsl_scan_mem_lim(spa_t *spa)
+{
+	uint64_t alloc;
+	uint64_t lim;
+
+	alloc = metaslab_class_get_alloc(spa_normal_class(spa));
+	alloc += metaslab_class_get_alloc(spa_special_class(spa));
+	alloc += metaslab_class_get_alloc(spa_dedup_class(spa));
+
+	lim = MAX((physmem / zfs_scan_mem_lim_fact) * PAGESIZE,
+	    zfs_scan_mem_lim_min);
+	return (MIN(lim, alloc / 20));
+}
+
+/*
  * Computes the memory limit state that we're currently in. A sorted scan
  * needs quite a bit of memory to hold the sorting queue, so we need to
  * reasonably constrain the size so it doesn't impact overall system
@@ -1734,15 +2058,9 @@ dsl_scan_should_clear(dsl_scan_t *scn)
 {
 	spa_t *spa = scn->scn_dp->dp_spa;
 	vdev_t *rvd = scn->scn_dp->dp_spa->spa_root_vdev;
-	uint64_t alloc, mlim_hard, mlim_soft, mused;
+	uint64_t mlim_hard, mlim_soft, mused;
 
-	alloc = metaslab_class_get_alloc(spa_normal_class(spa));
-	alloc += metaslab_class_get_alloc(spa_special_class(spa));
-	alloc += metaslab_class_get_alloc(spa_dedup_class(spa));
-
-	mlim_hard = MAX((physmem / zfs_scan_mem_lim_fact) * PAGESIZE,
-	    zfs_scan_mem_lim_min);
-	mlim_hard = MIN(mlim_hard, alloc / 20);
+	mlim_hard = dsl_scan_mem_lim(spa);
 	mlim_soft = mlim_hard - MIN(mlim_hard / zfs_scan_mem_lim_soft_fact,
 	    zfs_scan_mem_lim_soft_max);
 	mused = 0;
@@ -1812,6 +2130,8 @@ dsl_scan_check_suspend(dsl_scan_t *scn, const zbookmark_phys_t *zb)
 	 *    or the machine is rebooting.
 	 *  or
 	 *  - the scan queue has reached its memory use limit
+	 *  or
+	 *  - a clonedup walk's spill has no room
 	 */
 	uint64_t curr_time_ns = getlrtime();
 	uint64_t scan_time_ns = curr_time_ns - scn->scn_sync_start_time;
@@ -1828,7 +2148,10 @@ dsl_scan_check_suspend(dsl_scan_t *scn, const zbookmark_phys_t *zb)
 	    NSEC2SEC(sync_time_ns) >= zfs_txg_timeout)) ||
 	    spa_shutting_down(scn->scn_dp->dp_spa) ||
 	    (zfs_scan_strict_mem_lim && dsl_scan_should_clear(scn)) ||
-	    !ddt_walk_ready(scn->scn_dp->dp_spa)) {
+	    (!DSL_SCAN_IS_CLONEDUP(scn) &&
+	    !ddt_walk_ready(scn->scn_dp->dp_spa)) ||
+	    (DSL_SCAN_IS_CLONEDUP(scn) &&
+	    dsl_clonedup_walk_hold(scn->scn_dp->dp_clonedup))) {
 		if (zb && zb->zb_level == ZB_ROOT_LEVEL) {
 			dprintf("suspending at first available bookmark "
 			    "%llx/%llx/%llx/%llx\n",
@@ -1932,7 +2255,8 @@ dsl_scan_zil_block(zilog_t *zilog, const blkptr_t *bp, void *arg,
 	SET_BOOKMARK(&zb, zh->zh_log.blk_cksum.zc_word[ZIL_ZC_OBJSET],
 	    ZB_ZIL_OBJECT, ZB_ZIL_LEVEL, bp->blk_cksum.zc_word[ZIL_ZC_SEQ]);
 
-	VERIFY0(scan_funcs[scn->scn_phys.scn_func](dp, bp, &zb));
+	VERIFY0(scan_funcs[scn->scn_phys.scn_func](dp, bp, &zb,
+	    NULL, NULL));
 	return (0);
 }
 
@@ -1971,7 +2295,8 @@ dsl_scan_zil_record(zilog_t *zilog, const lr_t *lrc, void *arg,
 		    lr->lr_foid, ZB_ZIL_LEVEL,
 		    lr->lr_offset / BP_GET_LSIZE(bp));
 
-		VERIFY0(scan_funcs[scn->scn_phys.scn_func](dp, bp, &zb));
+		VERIFY0(scan_funcs[scn->scn_phys.scn_func](dp, bp,
+		    &zb, NULL, NULL));
 	}
 	return (0);
 }
@@ -2359,6 +2684,35 @@ inline __attribute__((always_inline)) static void dsl_scan_visitdnode(
     dnode_phys_t *dnp, uint64_t object, dmu_tx_t *tx);
 
 /*
+ * A clonedup run counts no errors.  Its walk's reads are not
+ * speculative, so the vdev counters and the error log record a read
+ * that fails on a disk.
+ */
+static void
+dsl_scan_count_error(dsl_scan_t *scn)
+{
+	if (!DSL_SCAN_IS_CLONEDUP(scn))
+		scn->scn_phys.scn_errors++;
+}
+
+/*
+ * arc_read() fails a block pointer that zfs_blkptr_verify() rejects
+ * with ECKSUM and issues no I/O, so neither a vdev counter nor the
+ * error log sees it.  A clonedup walk logs such a read itself.
+ * spa_log_error() keeps one entry per bookmark, so a read that
+ * zio_done() logged already adds nothing.
+ */
+static void
+dsl_scan_read_error(dsl_scan_t *scn, const zbookmark_phys_t *zb,
+    const blkptr_t *bp)
+{
+	dsl_scan_count_error(scn);
+	if (DSL_SCAN_IS_CLONEDUP(scn))
+		spa_log_error(scn->scn_dp->dp_spa, zb,
+		    BP_GET_PHYSICAL_BIRTH(bp));
+}
+
+/*
  * Return nonzero on i/o error.
  * Return new buf to write out in *bufp.
  */
@@ -2382,7 +2736,7 @@ dsl_scan_recurse(dsl_scan_t *scn, dsl_dataset_t *ds, dmu_objset_type_t ostype,
 	 */
 	if (dnp != NULL &&
 	    dnp->dn_bonuslen > DN_MAX_BONUS_LEN(dnp)) {
-		scn->scn_phys.scn_errors++;
+		dsl_scan_count_error(scn);
 		spa_log_error(spa, zb, BP_GET_PHYSICAL_BIRTH(bp));
 		return (SET_ERROR(EINVAL));
 	}
@@ -2397,7 +2751,7 @@ dsl_scan_recurse(dsl_scan_t *scn, dsl_dataset_t *ds, dmu_objset_type_t ostype,
 		err = arc_read(NULL, spa, bp, arc_getbuf_func, &buf,
 		    ZIO_PRIORITY_SCRUB, zio_flags, &flags, zb);
 		if (err) {
-			scn->scn_phys.scn_errors++;
+			dsl_scan_read_error(scn, zb, bp);
 			return (err);
 		}
 		for (i = 0, cbp = buf->b_data; i < epb; i++, cbp++) {
@@ -2425,7 +2779,7 @@ dsl_scan_recurse(dsl_scan_t *scn, dsl_dataset_t *ds, dmu_objset_type_t ostype,
 		err = arc_read(NULL, spa, bp, arc_getbuf_func, &buf,
 		    ZIO_PRIORITY_SCRUB, zio_flags, &flags, zb);
 		if (err) {
-			scn->scn_phys.scn_errors++;
+			dsl_scan_read_error(scn, zb, bp);
 			return (err);
 		}
 		for (i = 0, cdnp = buf->b_data; i < epb;
@@ -2444,7 +2798,7 @@ dsl_scan_recurse(dsl_scan_t *scn, dsl_dataset_t *ds, dmu_objset_type_t ostype,
 		err = arc_read(NULL, spa, bp, arc_getbuf_func, &buf,
 		    ZIO_PRIORITY_SCRUB, zio_flags, &flags, zb);
 		if (err) {
-			scn->scn_phys.scn_errors++;
+			dsl_scan_read_error(scn, zb, bp);
 			return (err);
 		}
 
@@ -2478,7 +2832,7 @@ dsl_scan_recurse(dsl_scan_t *scn, dsl_dataset_t *ds, dmu_objset_type_t ostype,
 		 * Sanity check the block pointer contents, this is handled
 		 * by arc_read() for the cases above.
 		 */
-		scn->scn_phys.scn_errors++;
+		dsl_scan_count_error(scn);
 		spa_log_error(spa, zb, BP_GET_PHYSICAL_BIRTH(bp));
 		return (SET_ERROR(EINVAL));
 	}
@@ -2574,7 +2928,8 @@ dsl_scan_visitbp(const blkptr_t *bp, const zbookmark_phys_t *zb,
 	 * already done any translations or scrubbing, so don't call the
 	 * callback again.
 	 */
-	if (ddt_class_contains(dp->dp_spa,
+	if (!DSL_SCAN_IS_CLONEDUP(scn) &&
+	    ddt_class_contains(dp->dp_spa,
 	    scn->scn_phys.scn_ddt_class_max, bp)) {
 		scn->scn_ddt_contained_this_txg++;
 		return;
@@ -2592,7 +2947,7 @@ dsl_scan_visitbp(const blkptr_t *bp, const zbookmark_phys_t *zb,
 		return;
 	}
 
-	scan_funcs[scn->scn_phys.scn_func](dp, bp, zb);
+	scan_funcs[scn->scn_phys.scn_func](dp, bp, zb, dnp, ds);
 }
 
 static void
@@ -2689,8 +3044,10 @@ dsl_scan_ds_destroyed(dsl_dataset_t *ds, dmu_tx_t *tx)
 			    dsl_dataset_phys(ds)->ds_next_snap_obj, mintxg);
 	}
 
-	if (zap_lookup_int_key(dp->dp_meta_objset, scn->scn_phys.scn_queue_obj,
-	    ds->ds_object, &mintxg) == 0) {
+	if (scn->scn_phys.scn_queue_obj != 0 &&
+	    zap_lookup_int_key(dp->dp_meta_objset,
+	    scn->scn_phys.scn_queue_obj, ds->ds_object,
+	    &mintxg) == 0) {
 		ASSERT3U(dsl_dataset_phys(ds)->ds_num_children, <=, 1);
 		VERIFY3U(0, ==, zap_remove_int(dp->dp_meta_objset,
 		    scn->scn_phys.scn_queue_obj, ds->ds_object, tx));
@@ -2766,8 +3123,10 @@ dsl_scan_ds_snapshotted(dsl_dataset_t *ds, dmu_tx_t *tx)
 		    dsl_dataset_phys(ds)->ds_prev_snap_obj, mintxg);
 	}
 
-	if (zap_lookup_int_key(dp->dp_meta_objset, scn->scn_phys.scn_queue_obj,
-	    ds->ds_object, &mintxg) == 0) {
+	if (scn->scn_phys.scn_queue_obj != 0 &&
+	    zap_lookup_int_key(dp->dp_meta_objset,
+	    scn->scn_phys.scn_queue_obj, ds->ds_object,
+	    &mintxg) == 0) {
 		VERIFY3U(0, ==, zap_remove_int(dp->dp_meta_objset,
 		    scn->scn_phys.scn_queue_obj, ds->ds_object, tx));
 		VERIFY(zap_add_int_key(dp->dp_meta_objset,
@@ -2862,9 +3221,11 @@ dsl_scan_ds_clone_swapped(dsl_dataset_t *ds1, dsl_dataset_t *ds2, dmu_tx_t *tx)
 	 * be different. Therefore we need to apply the swap logic to the
 	 * on-disk state independently of the in-memory state.
 	 */
-	ds1_queued = zap_lookup_int_key(dp->dp_meta_objset,
+	ds1_queued = scn->scn_phys.scn_queue_obj != 0 &&
+	    zap_lookup_int_key(dp->dp_meta_objset,
 	    scn->scn_phys.scn_queue_obj, ds1->ds_object, &mintxg1) == 0;
-	ds2_queued = zap_lookup_int_key(dp->dp_meta_objset,
+	ds2_queued = scn->scn_phys.scn_queue_obj != 0 &&
+	    zap_lookup_int_key(dp->dp_meta_objset,
 	    scn->scn_phys.scn_queue_obj, ds2->ds_object, &mintxg2) == 0;
 
 	/* Sanity checking. */
@@ -2942,6 +3303,46 @@ enqueue_clones_cb(dsl_pool_t *dp, dsl_dataset_t *hds, void *arg)
 	return (0);
 }
 
+/*
+ * Whether a clonedup walk leaves out ds, which the property
+ * excludes.  It always does.  The walk would add every block
+ * pointer in ds born after cur_min_txg, metadata included, at its
+ * deflated size.  dsl_dataset_block_born() charges ds that size for
+ * every pointer, a clone or a dedup hit too, so when the walk enters
+ * ds at its previous snapshot's txg, the space written since that
+ * snapshot is the sum, and it counts as walked.  It also holds
+ * blocks born since the run began, which the walk would pass over.
+ * A windowed walk enters ds at that txg too when the snapshot is
+ * newer than the window's start, and counts it the same way.  A walk
+ * that enters ds at any other txg has no such sum, so ds counts as
+ * nothing there.  Only windowed walks do that, and they show no
+ * total.
+ */
+static boolean_t
+dsl_scan_clonedup_skip(dsl_scan_t *scn, dsl_dataset_t *ds)
+{
+	dsl_dataset_phys_t *dsp = dsl_dataset_phys(ds);
+	uint64_t written = dsp->ds_referenced_bytes;
+
+	if (!DSL_SCAN_IS_CLONEDUP(scn) ||
+	    scn->scn_clonedup_dsmode != ZFS_CLONEDUP_OFF)
+		return (B_FALSE);
+	/* the table's walk counts every place a block has */
+	if (dsl_clonedup_table_walking(scn->scn_dp->dp_clonedup))
+		return (B_FALSE);
+	/* and the walk that sums n every new block, see n */
+	if (dsl_clonedup_sums_n(scn->scn_dp->dp_clonedup))
+		return (B_FALSE);
+	if (!ZB_IS_ZERO(&scn->scn_phys.scn_bookmark) ||
+	    scn->scn_phys.scn_cur_min_txg != dsp->ds_prev_snap_txg ||
+	    (dsp->ds_prev_snap_obj != 0 &&
+	    dsl_get_written(ds, &written) != 0))
+		return (B_TRUE);
+	scn->scn_phys.scn_examined += written;
+	scn->scn_dp->dp_spa->spa_scan_pass_exam += written;
+	return (B_TRUE);
+}
+
 static void
 dsl_scan_visitds(dsl_scan_t *scn, uint64_t dsobj, dmu_tx_t *tx)
 {
@@ -2949,6 +3350,19 @@ dsl_scan_visitds(dsl_scan_t *scn, uint64_t dsobj, dmu_tx_t *tx)
 	dsl_dataset_t *ds;
 
 	VERIFY3U(0, ==, dsl_dataset_hold_obj(dp, dsobj, FTAG, &ds));
+
+	if (DSL_SCAN_IS_CLONEDUP(scn)) {
+		uint64_t mode = ZFS_CLONEDUP_ON;
+
+		(void) dsl_prop_get_int_ds(ds,
+		    zfs_prop_to_name(ZFS_PROP_CLONEDUP), &mode);
+		scn->scn_clonedup_dsmode = mode;
+		dsl_clonedup_table_ds(dp->dp_clonedup, ds, mode);
+		/* a table run reads the dataset only above its cut */
+		scn->scn_phys.scn_cur_min_txg = MAX(
+		    scn->scn_phys.scn_cur_min_txg,
+		    dsl_clonedup_table_start(dp->dp_clonedup));
+	}
 
 	if (scn->scn_phys.scn_cur_min_txg >=
 	    scn->scn_phys.scn_max_txg) {
@@ -3009,13 +3423,28 @@ dsl_scan_visitds(dsl_scan_t *scn, uint64_t dsobj, dmu_tx_t *tx)
 		dsl_scan_zil(dp, &os->os_zil_header);
 	}
 
+	/* see dsl_clonedup_unchanged() */
+	if (DSL_SCAN_IS_CLONEDUP(scn) &&
+	    scn->scn_clonedup_dsmode == ZFS_CLONEDUP_ON &&
+	    dsl_clonedup_walk_unchanged(ds))
+		scn->scn_clonedup_dsmode = ZFS_CLONEDUP_SOURCE;
+
 	/*
-	 * Iterate over the bps in this ds.
+	 * Iterate over the bps in this ds.  A clonedup run skips a
+	 * dataset the property excludes, rather than reading its
+	 * whole tree for the callback to drop every leaf.  Children
+	 * and snapshots are queued below and read their own
+	 * property.
 	 */
-	dmu_buf_will_dirty(ds->ds_dbuf, tx);
-	rrw_enter(&ds->ds_bp_rwlock, RW_READER, FTAG);
-	dsl_scan_visit_rootbp(scn, ds, &dsl_dataset_phys(ds)->ds_bp, tx);
-	rrw_exit(&ds->ds_bp_rwlock, FTAG);
+	if (!dsl_scan_clonedup_skip(scn, ds)) {
+		/* a dry run writes nothing to the pool */
+		if (!DSL_SCAN_IS_DRYRUN(scn))
+			dmu_buf_will_dirty(ds->ds_dbuf, tx);
+		rrw_enter(&ds->ds_bp_rwlock, RW_READER, FTAG);
+		dsl_scan_visit_rootbp(scn, ds,
+		    &dsl_dataset_phys(ds)->ds_bp, tx);
+		rrw_exit(&ds->ds_bp_rwlock, FTAG);
+	}
 
 	char *dsname = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
 	dsl_dataset_name(ds, dsname);
@@ -3172,7 +3601,8 @@ dsl_scan_ddt_entry(dsl_scan_t *scn, enum zio_checksum checksum,
 		ddt_bp_create(checksum, ddk, &ddlwe->ddlwe_phys, v, &bp);
 
 		scn->scn_visited_this_txg++;
-		scan_funcs[scn->scn_phys.scn_func](scn->scn_dp, &bp, &zb);
+		scan_funcs[scn->scn_phys.scn_func](scn->scn_dp, &bp,
+		    &zb, NULL, NULL);
 	}
 }
 
@@ -3904,7 +4334,15 @@ dsl_scan_active(dsl_scan_t *scn)
 		return (B_FALSE);
 	if (spa_shutting_down(spa))
 		return (B_FALSE);
-	if ((dsl_scan_is_running(scn) && !dsl_scan_is_paused_scrub(scn)) ||
+	/*
+	 * A clonedup apply works in open context and paces its own
+	 * txgs, so on its own it does not keep the sync thread
+	 * syncing back to back.  Async destroys and the frees below
+	 * still do.
+	 */
+	if ((dsl_scan_is_running(scn) &&
+	    !dsl_scan_is_paused_scrub(scn) &&
+	    !scn->scn_clonedup_applying) ||
 	    (scn->scn_async_destroying && !scn->scn_async_stalled))
 		return (B_TRUE);
 
@@ -4584,6 +5022,25 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 
 
 	/*
+	 * A restart that finds nothing to resilver would start a
+	 * scrub in place of a clonedup run.  Let the run go on
+	 * instead.  The restart after an import still rebuilds the
+	 * run below.
+	 */
+	if ((dsl_scan_restarting(scn, tx) || restart_early) &&
+	    DSL_SCAN_IS_CLONEDUP(scn) && dsl_scan_is_running(scn) &&
+	    !scn->scn_clonedup_restart &&
+	    !vdev_resilver_needed(spa->spa_root_vdev, NULL, NULL)) {
+		if (dsl_scan_restarting(scn, tx)) {
+			zfs_dbgmsg("clonedup on %s: nothing to "
+			    "resilver, the run goes on",
+			    spa->spa_name);
+			scn->scn_restart_txg = 0;
+		}
+		restart_early = 0;
+	}
+
+	/*
 	 * Check for scn_restart_txg before checking spa_load_state, so
 	 * that we can restart an old-style scan while the pool is being
 	 * imported (see dsl_scan_init). We also restart scans if there
@@ -4597,13 +5054,41 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 			.txgstart = 0,
 			.txgend = 0,
 		};
+		boolean_t clonedup_restart =
+		    scn->scn_clonedup_restart &&
+		    !vdev_resilver_needed(spa->spa_root_vdev, NULL,
+		    NULL);
+		uint64_t saved_flags = scn->scn_phys.scn_flags;
+
+		/*
+		 * Unless a resilver replaces the run, it goes on,
+		 * and dsl_scan_done() does not count it as canceled.
+		 */
+		scn->scn_clonedup_restart = clonedup_restart;
 		dsl_scan_done(scn, B_FALSE, tx);
-		if (vdev_resilver_needed(spa->spa_root_vdev, NULL, NULL))
+		scn->scn_clonedup_restart = B_FALSE;
+		if (vdev_resilver_needed(spa->spa_root_vdev, NULL,
+		    NULL)) {
 			setup_sync_arg.func = POOL_SCAN_RESILVER;
+		} else if (clonedup_restart) {
+			setup_sync_arg.func = POOL_SCAN_CLONEDUP;
+			setup_sync_arg.flags =
+			    saved_flags & DSL_CLONEDUP_MODE_FLAGS;
+			setup_sync_arg.restart = B_TRUE;
+		}
 		zfs_dbgmsg("restarting scan func=%u on %s txg=%llu early=%d",
 		    setup_sync_arg.func, dp->dp_spa->spa_name,
 		    (longlong_t)tx->tx_txg, restart_early);
 		dsl_scan_setup_sync(&setup_sync_arg, tx);
+		if (setup_sync_arg.func == POOL_SCAN_CLONEDUP &&
+		    (saved_flags & DSF_SCRUB_PAUSED)) {
+			spa->spa_scan_pass_scrub_pause =
+			    gethrestime_sec();
+			scn->scn_phys.scn_flags |= DSF_SCRUB_PAUSED;
+			scn->scn_phys_cached.scn_flags |=
+			    DSF_SCRUB_PAUSED;
+			dsl_scan_sync_state(scn, tx, SYNC_CACHED);
+		}
 	}
 
 	/*
@@ -4624,8 +5109,10 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 
 	/*
 	 * If the scan is inactive due to a stalled async destroy, try again.
+	 * A clonedup apply still needs its check below every txg.
 	 */
-	if (!scn->scn_async_stalled && !dsl_scan_active(scn))
+	if (!scn->scn_async_stalled && !dsl_scan_active(scn) &&
+	    !scn->scn_clonedup_applying)
 		return;
 
 	/* reset scan statistics */
@@ -4642,7 +5129,7 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 	scn->scn_zios_this_txg = 0;
 	scn->scn_suspending = B_FALSE;
 	scn->scn_sync_start_time = getlrtime();
-	if (dsl_scan_is_running(scn))
+	if (dsl_scan_is_running(scn) && !DSL_SCAN_IS_CLONEDUP(scn))
 		spa->spa_scrub_active = B_TRUE;
 
 	/*
@@ -4696,7 +5183,7 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 	 * but afterwards the scan will remain sorted unless reloaded from
 	 * a checkpoint after a reboot.
 	 */
-	if (!zfs_scan_legacy) {
+	if (!zfs_scan_legacy && !DSL_SCAN_IS_CLONEDUP(scn)) {
 		scn->scn_is_sorted = B_TRUE;
 		if (scn->scn_last_checkpoint == 0)
 			scn->scn_last_checkpoint = ddi_get_lbolt();
@@ -4744,7 +5231,15 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		ASSERT0(scn->scn_clearing);
 	}
 
-	if (!scn->scn_clearing && scn->scn_done_txg == 0) {
+	/*
+	 * A clonedup walk whose spill has no room visits nothing, not
+	 * even the block a resume starts at, until the zthr frees a
+	 * half.
+	 */
+	if (!scn->scn_clearing && scn->scn_done_txg == 0 &&
+	    !scn->scn_clonedup_applying &&
+	    !(DSL_SCAN_IS_CLONEDUP(scn) &&
+	    dsl_clonedup_walk_hold(dp->dp_clonedup))) {
 		/* Need to scan metadata for more blocks to scrub */
 		dsl_scan_phys_t *scnp = &scn->scn_phys;
 		taskqid_t prefetch_tqid;
@@ -4778,6 +5273,9 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 			    (longlong_t)scnp->scn_bookmark.zb_object,
 			    (longlong_t)scnp->scn_bookmark.zb_level,
 			    (longlong_t)scnp->scn_bookmark.zb_blkid);
+			if (DSL_SCAN_IS_CLONEDUP(scn) &&
+			    !ZB_IS_ZERO(&scnp->scn_bookmark))
+				dsl_clonedup_walk_resumed(dp);
 		}
 
 		scn->scn_zio_root = zio_root(dp->dp_spa, NULL,
@@ -4821,7 +5319,10 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 
 		if (!scn->scn_suspending) {
 			ASSERT0(avl_numnodes(&scn->scn_queue));
-			scn->scn_done_txg = tx->tx_txg + 1;
+			if (DSL_SCAN_IS_CLONEDUP(scn))
+				dsl_scan_clonedup_walk_done(scn, tx);
+			else
+				scn->scn_done_txg = tx->tx_txg + 1;
 			if (scn->scn_is_sorted) {
 				scn->scn_checkpointing = B_TRUE;
 				scn->scn_clearing = B_TRUE;
@@ -4832,7 +5333,12 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 			zfs_dbgmsg("scan complete for %s txg %llu",
 			    spa->spa_name,
 			    (longlong_t)tx->tx_txg);
+		} else if (DSL_SCAN_IS_CLONEDUP(scn) &&
+		    dsl_clonedup_walk_cut(dp->dp_clonedup)) {
+			dsl_scan_clonedup_cut(scn, tx);
 		}
+	} else if (scn->scn_clonedup_applying) {
+		dsl_scan_clonedup_apply_check(scn, tx);
 	} else if (scn->scn_is_sorted && scn->scn_queues_pending != 0) {
 		ASSERT(scn->scn_clearing);
 
@@ -4866,6 +5372,16 @@ dsl_scan_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		ASSERT0(scn->scn_queues_pending);
 		dsl_scan_done(scn, B_TRUE, tx);
 		sync_type = SYNC_MANDATORY;
+	}
+
+	if (DSL_SCAN_IS_CLONEDUP(scn)) {
+		if (dsl_scan_is_running(scn))
+			dsl_clonedup_sync_state(dp->dp_clonedup, tx);
+		if (scn->scn_phys.scn_state ==
+		    scn->scn_phys_cached.scn_state &&
+		    scn->scn_phys.scn_flags ==
+		    scn->scn_phys_cached.scn_flags)
+			return;
 	}
 
 	dsl_scan_sync_state(scn, tx, sync_type);
@@ -5034,10 +5550,221 @@ dsl_scan_enqueue(dsl_pool_t *dp, const blkptr_t *bp, int zio_flags,
 	}
 }
 
+/*
+ * Precedence between clonedup runs: quick < default < full.  A
+ * request of higher rank replaces a running one; equal or lower rank
+ * is busy.  A dry run never replaces a run, and a real run always
+ * replaces a dry one, whatever their ranks.
+ */
+static int
+dsl_scan_clonedup_rank(uint64_t flags)
+{
+	if (flags & DSF_CLONEDUP_FULL)
+		return (2);
+	if (flags & DSF_CLONEDUP_QUICK)
+		return (0);
+	return (1);
+}
+
+/*
+ * What a clonedup walk reports its progress against.  The walk
+ * counts a block once for each pointer to it, at its deflated size,
+ * so the total is the deflated allocation of every class plus what
+ * block cloning and dedup save.  spa_update_dspace() adds the same
+ * two savings.
+ */
+static uint64_t
+dsl_scan_clonedup_to_examine(spa_t *spa)
+{
+	metaslab_class_t *mcs[] = {
+		spa_normal_class(spa),
+		spa_special_class(spa),
+		spa_dedup_class(spa),
+		spa_log_class(spa),
+		spa_embedded_log_class(spa),
+		spa_special_embedded_log_class(spa),
+	};
+	uint64_t total = brt_get_saved(spa) +
+	    ddt_get_dedup_saved(spa);
+
+	for (uint_t i = 0; i < ARRAY_SIZE(mcs); i++)
+		total += metaslab_class_get_dalloc(mcs[i]);
+	return (total);
+}
+
+/*
+ * Reset the walk so that the next dsl_scan_sync() starts over from
+ * the MOS with a new minimum txg.  Used between clonedup phases and
+ * between partitions.
+ */
+static void
+dsl_scan_clonedup_start_walk(dsl_scan_t *scn, uint64_t min_txg,
+    dmu_tx_t *tx)
+{
+	ASSERT0(scn->scn_phys.scn_queue_obj);
+	scan_ds_queue_clear(scn);
+	scan_ds_prefetch_queue_clear(scn);
+	memset(&scn->scn_phys.scn_bookmark, 0,
+	    sizeof (zbookmark_phys_t));
+	scn->scn_phys.scn_min_txg = min_txg;
+	scn->scn_phys.scn_cur_min_txg = min_txg;
+	scn->scn_phys.scn_examined = 0;
+	scn->scn_phys.scn_skipped = 0;
+	scn->scn_suspending = B_FALSE;
+	dsl_clonedup_walk_begins(scn->scn_dp->dp_clonedup, min_txg);
+	dsl_scan_sync_state(scn, tx, SYNC_MANDATORY);
+}
+
+static void
+dsl_scan_clonedup_walk_done(dsl_scan_t *scn, dmu_tx_t *tx)
+{
+	dsl_clonedup_t *dcl = scn->scn_dp->dp_clonedup;
+	uint64_t min_txg = 0;
+
+	switch (dsl_clonedup_walk_done(dcl, &min_txg, tx)) {
+	case DCLN_WALK:
+		dsl_scan_clonedup_start_walk(scn, min_txg, tx);
+		break;
+	case DCLN_APPLY:
+		if (dcl->dcl_spill_prep) {
+			/* the spill's walk has not started */
+			scn->scn_phys.scn_examined = 0;
+			scn->scn_phys.scn_to_examine = 0;
+		}
+		scn->scn_clonedup_applying = B_TRUE;
+		dsl_clonedup_apply_wakeup(scn->scn_dp->dp_spa);
+		break;
+	default:
+		scn->scn_done_txg = tx->tx_txg + 1;
+		break;
+	}
+}
+
+/*
+ * A walk suspended with a cut pending ends where it stopped: the
+ * queues and the bookmark go, as for a new walk, and the run counts.
+ */
+static void
+dsl_scan_clonedup_cut(dsl_scan_t *scn, dmu_tx_t *tx)
+{
+	scan_ds_queue_clear(scn);
+	scan_ds_prefetch_queue_clear(scn);
+	memset(&scn->scn_phys.scn_bookmark, 0,
+	    sizeof (zbookmark_phys_t));
+	scn->scn_suspending = B_FALSE;
+	dsl_scan_clonedup_walk_done(scn, tx);
+}
+
+static void
+dsl_scan_clonedup_apply_check(dsl_scan_t *scn, dmu_tx_t *tx)
+{
+	dsl_clonedup_t *dcl = scn->scn_dp->dp_clonedup;
+	uint64_t min_txg = 0;
+
+	/* a run that replaced a busy one may start its table now */
+	dsl_clonedup_table_pickup(dcl, tx);
+	if (!dsl_clonedup_apply_done(dcl, tx->tx_txg)) {
+		/*
+		 * Setting zfs_clonedup_apply_enabled or
+		 * zfs_bclone_enabled back to 1 wakes nothing, so wake
+		 * the apply thread every txg.
+		 */
+		dsl_clonedup_apply_wakeup(scn->scn_dp->dp_spa);
+		return;
+	}
+	scn->scn_clonedup_applying = B_FALSE;
+	switch (dsl_clonedup_partition_done(dcl, &min_txg, tx)) {
+	case DCLN_WALK:
+		scn->scn_phys.scn_to_examine =
+		    dsl_scan_clonedup_to_examine(scn->scn_dp->dp_spa);
+		dsl_scan_clonedup_start_walk(scn, min_txg, tx);
+		break;
+	case DCLN_APPLY:
+		/* the apply, or the table's work in the zthr */
+		if (dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_PRUNE) {
+			/* the prune's walk has not started */
+			scn->scn_phys.scn_examined = 0;
+			scn->scn_phys.scn_to_examine = 0;
+		}
+		scn->scn_clonedup_applying = B_TRUE;
+		dsl_clonedup_apply_wakeup(scn->scn_dp->dp_spa);
+		break;
+	default:
+		scn->scn_done_txg = tx->tx_txg + 1;
+		break;
+	}
+}
+
+/*
+ * Leaf callback for the clonedup walks.  Issues no I/O: it decides
+ * whether the block takes part and hands it to the index.
+ */
+static int
+dsl_scan_clonedup_cb(dsl_pool_t *dp, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    dsl_dataset_t *ds)
+{
+	dsl_scan_t *scn = dp->dp_scan;
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	spa_t *spa = dp->dp_spa;
+	uint8_t flags = 0;
+
+	/* a walk cut for a count takes nothing more */
+	if (dsl_clonedup_walk_cut(dcl))
+		return (0);
+	/*
+	 * Count each pointer to a block allocated before the txg
+	 * setup ran in, at the deflated size the BRT and the DDT
+	 * measure their savings in, as the total does.  A pointer
+	 * reached while the walk suspends counts when a later pass
+	 * finishes it, and one from the intent log only on the
+	 * first visit to its dataset.
+	 */
+	if (!BP_IS_HOLE(bp) && !BP_IS_EMBEDDED(bp) &&
+	    BP_GET_PHYSICAL_BIRTH(bp) < scn->scn_phys.scn_max_txg &&
+	    !scn->scn_suspending &&
+	    (zb->zb_level != ZB_ZIL_LEVEL ||
+	    ZB_IS_ZERO(&scn->scn_phys.scn_bookmark))) {
+		uint64_t dsize = bp_get_dsize_sync(spa, bp);
+
+		scn->scn_phys.scn_examined += dsize;
+		spa->spa_scan_pass_exam += dsize;
+	}
+	/* the walk that sums n counts off datasets' new blocks too */
+	if (ds != NULL && !BP_IS_HOLE(bp) && !BP_IS_EMBEDDED(bp) &&
+	    zb->zb_level != ZB_ZIL_LEVEL && !scn->scn_suspending &&
+	    dsl_clonedup_sums_n(dcl))
+		dsl_clonedup_n_visit(dcl, bp);
+	/* the table's hooks decide on off and inconsistent ones */
+	if (ds != NULL)
+		dsl_clonedup_table_visit(dcl, bp, zb, dnp, ds);
+	if (ds == NULL ||
+	    scn->scn_clonedup_dsmode == ZFS_CLONEDUP_OFF)
+		return (0);
+	if (dsl_dataset_phys(ds)->ds_flags & DS_FLAG_INCONSISTENT)
+		return (0);
+	if (!dsl_clonedup_bp_eligible(spa, bp, dnp, zb, &flags) ||
+	    !dsl_clonedup_wanted(dcl, bp))
+		return (0);
+
+	if (ds->ds_is_snapshot || BP_GET_BIRTH(bp) <=
+	    dsl_dataset_phys(ds)->ds_prev_snap_txg)
+		flags |= DCE_F_SNAPHELD;
+	if (scn->scn_clonedup_dsmode == ZFS_CLONEDUP_SOURCE)
+		flags |= DCE_F_SRCONLY;
+	/* the counting pass uses only the key */
+	if (!dsl_clonedup_counting(dcl) && brt_maybe_exists(spa, bp))
+		flags |= DCE_F_MAYBE_SHARED;
+	dsl_clonedup_visit(dcl, bp, zb, dnp, flags);
+	return (0);
+}
+
 static int
 dsl_scan_scrub_cb(dsl_pool_t *dp,
-    const blkptr_t *bp, const zbookmark_phys_t *zb)
+    const blkptr_t *bp, const zbookmark_phys_t *zb,
+    const dnode_phys_t *dnp, dsl_dataset_t *ds)
 {
+	(void) dnp, (void) ds;
 	dsl_scan_t *scn = dp->dp_scan;
 	spa_t *spa = dp->dp_spa;
 	uint64_t phys_birth = BP_GET_PHYSICAL_BIRTH(bp);
@@ -5073,8 +5800,13 @@ dsl_scan_scrub_cb(dsl_pool_t *dp,
 		needs_io = B_FALSE;
 	}
 
-	/* If it's an intent log block, failure is expected. */
-	if (zb->zb_level == ZB_ZIL_LEVEL)
+	/*
+	 * If it's an intent log block, failure is expected.  The
+	 * next clonedup run rebuilds a damaged table segment, so
+	 * its damage logs nothing either.
+	 */
+	if (zb->zb_level == ZB_ZIL_LEVEL ||
+	    dsl_clonedup_table_scrub_bp(bp, zb))
 		zio_flags |= ZIO_FLAG_SPECULATIVE;
 
 	for (int d = 0; d < BP_GET_NDVAS(bp); d++) {

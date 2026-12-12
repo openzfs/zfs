@@ -138,6 +138,7 @@ typedef enum drr_headertype {
 #define	DMU_BACKUP_FEATURE_SWITCH_TO_LARGE_BLOCKS (1 << 27)
 #define	DMU_BACKUP_FEATURE_LONGNAME		(1 << 28)
 #define	DMU_BACKUP_FEATURE_LARGE_MICROZAP	(1 << 29)
+#define	DMU_BACKUP_FEATURE_CLONES		(1 << 30)
 
 /*
  * Mask of all supported backup features
@@ -149,7 +150,7 @@ typedef enum drr_headertype {
     DMU_BACKUP_FEATURE_RAW | DMU_BACKUP_FEATURE_HOLDS | \
     DMU_BACKUP_FEATURE_REDACTED | DMU_BACKUP_FEATURE_SWITCH_TO_LARGE_BLOCKS | \
     DMU_BACKUP_FEATURE_ZSTD | DMU_BACKUP_FEATURE_LONGNAME | \
-    DMU_BACKUP_FEATURE_LARGE_MICROZAP)
+    DMU_BACKUP_FEATURE_LARGE_MICROZAP | DMU_BACKUP_FEATURE_CLONES)
 
 /* Are all features in the given flag word currently supported? */
 #define	DMU_STREAM_SUPPORTED(x)	(!((x) & ~DMU_BACKUP_FEATURE_MASK))
@@ -203,6 +204,13 @@ typedef enum dmu_send_resume_token_version {
 #define	DRR_RAW_BYTESWAP	(1<<1)
 #define	DRR_OBJECT_SPILL	(1<<2) /* OBJECT record has a spill block */
 #define	DRR_SPILL_UNMODIFIED	(1<<2) /* SPILL record for unmodified block */
+/*
+ * A DRR_WRITE record with a clone hint: drr_hint_refguid, _refobject
+ * and _refoffset name a block of a snapshot that holds the same data,
+ * as a DRR_CLONE names one.  A receiver may clone from it after it
+ * has checked the data, and an older one never reads the flag.
+ */
+#define	DRR_WRITE_HINT		(1<<3)
 
 #define	DRR_IS_DEDUP_CAPABLE(flags)	((flags) & DRR_CHECKSUM_DEDUP)
 #define	DRR_IS_RAW_BYTESWAPPED(flags)	((flags) & DRR_RAW_BYTESWAP)
@@ -238,6 +246,7 @@ typedef struct dmu_replay_record {
 		DRR_BEGIN, DRR_OBJECT, DRR_FREEOBJECTS,
 		DRR_WRITE, DRR_FREE, DRR_END, DRR_WRITE_BYREF,
 		DRR_SPILL, DRR_WRITE_EMBEDDED, DRR_OBJECT_RANGE, DRR_REDACT,
+		DRR_CLONE,
 		DRR_NUMTYPES
 	} drr_type;
 	uint32_t drr_payloadlen;
@@ -291,6 +300,10 @@ typedef struct dmu_replay_record {
 			uint8_t drr_salt[ZIO_DATA_SALT_LEN];
 			uint8_t drr_iv[ZIO_DATA_IV_LEN];
 			uint8_t drr_mac[ZIO_DATA_MAC_LEN];
+			/* only with DRR_WRITE_HINT, see there */
+			uint64_t drr_hint_refguid;
+			uint64_t drr_hint_refobject;
+			uint64_t drr_hint_refoffset;
 			/* content follows */
 		} drr_write;
 		struct drr_free {
@@ -359,6 +372,15 @@ typedef struct dmu_replay_record {
 			uint64_t drr_length;
 			uint64_t drr_toguid;
 		} drr_redact;
+		struct drr_clone {
+			uint64_t drr_object;
+			uint64_t drr_offset;
+			uint64_t drr_length;
+			uint64_t drr_toguid;
+			uint64_t drr_refguid;
+			uint64_t drr_refobject;
+			uint64_t drr_refoffset;
+		} drr_clone;
 
 		/*
 		 * Note: drr_checksum is overlaid with all record types

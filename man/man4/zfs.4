@@ -16,7 +16,7 @@
 .\" Copyright (c) 2026, Mateusz Piotrowski <0mp@FreeBSD.org>
 .\" Copyright (c) 2026, TrueNAS.
 .\"
-.Dd September 9, 2026
+.Dd September 27, 2026
 .Dt ZFS 4
 .Os
 .
@@ -1615,10 +1615,16 @@ Enables access to the block cloning feature.
 If this setting is 0, then even if feature@block_cloning is enabled,
 using functions and system calls that attempt to clone blocks will act as
 though the feature is disabled.
+While it is 0,
+.Nm zfs Cm receive
+also refuses streams made with
+.Nm zfs Cm send Fl k .
 .
 .It Sy zfs_bclone_strict_properties Ns = Ns Sy 1 Ns | Ns 0 Pq int
 Restricts block cloning between datasets with different properties
 (checksum, compression, copies, dedup, or special_small_blocks).
+.Xr zpool-clonedup 8
+applies the same rule but ignores special_small_blocks.
 .
 .It Sy zfs_bclone_wait_dirty Ns = Ns Sy 1 Ns | Ns 0 Pq int
 When set to 1 the FICLONE and FICLONERANGE ioctls will wait for any dirty
@@ -2386,6 +2392,196 @@ working on a scrub between TXG flushes.
 .
 .It Sy zfs_scrub_error_blocks_per_txg Ns = Ns Sy 4096 Pq uint
 Error blocks to be scrubbed in one txg.
+.
+.It Sy zfs_clonedup_scan_mem_max Ns = Ns Sy 0 Ns B Pq u64
+The most memory, in bytes, that the clonedup index, the counting
+filter, what a run's lookups in the clonedup table keep, the records
+a walk of the whole pool keeps before it writes them to the pool, and
+the sends and receives that use the table may use together.
+The filter takes at most half of it, and the records of a walk of the
+whole pool take what the rest leaves, at least an eighth.
+What sends and receives keep of the table, their hints and the
+entries a receive adds take at most a quarter of it between them.
+Their caches of snapshots and their maps of guids have no limit of
+their own, and can hold every snapshot on the pool.
+Zero derives the limit the way a scrub sizes its queues, from
+.Sy zfs_scan_mem_lim_fact ,
+capped at a twentieth of the space the pool has allocated and floored at
+64 MiB.
+Each partition walks what was written since
+.Sy last_clonedup_txg
+again.
+A full run walks all of the pool's metadata for each partition, and so
+does a default run without a clonedup table.
+With one, a default run walks all of it at most once, unless memory or
+free space runs short, a read fails or the run restarts.
+.
+.It Sy zfs_clonedup_index_filter Ns = Ns Sy 2 Pq uint
+Whether to count keys in a pre-pass before the index walk, so the
+index can skip a key the pass saw only once.
+Only a run with no matching walk can take the pass: a full run, a quick
+run, or a default run while
+.Sy last_clonedup_txg
+is still 0.
+Any later default run also matches new blocks against older ones, which
+the pass does not count, so that run never takes the pass, whatever this
+is set to.
+A default run with the clonedup table and scope
+.Sy dups
+whose index needs more than one partition counts its new blocks in a
+walk of its own, whatever this is set to.
+That count drops no block from the index.
+It plans the run's partitions and its one walk of the whole pool.
+A run restarted after an export or import does not take it either, and
+neither does a run that replaces a running one.
+.Sy 0
+never runs the pass,
+.Sy 1
+runs it on every run that can take it, and
+.Sy 2
+decides from the figures of the previous run, a dry run included, when that
+run completed over the same window.
+Without such figures
+.Sy 2
+declines, so the pass does not run on a pool where clonedup has never
+completed a run.
+Any other value acts as
+.Sy 2 .
+.
+.It Sy zfs_clonedup_index_filter_shift Ns = Ns Sy 0 Pq uint
+The number of slots in the counting pre-pass, as a power of two.
+.Sy 0
+derives the count from the previous run's block count, when that run
+completed over the same window.
+Without one, a run over the whole pool estimates the block count from the
+pool's allocated space, and a run with a window uses the smallest count, 16.
+Each slot is two bits, so the pass uses a quarter of the slot count in
+bytes.
+A count whose slots would take more than half of the memory cap is reduced
+until they fit.
+Values from 1 to 15 are taken as 16, and values above 40 as 40.
+That count of a default run with the clonedup table ignores this and
+takes the largest filter that fits a quarter of
+.Sy zfs_clonedup_scan_mem_max ,
+and 16 KiB at least.
+.
+.It Sy zfs_clonedup_apply_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
+Run the clonedup apply thread.
+When this is zero, a run stops at the apply phase until it is set again.
+.
+.It Sy zfs_clonedup_apply_blocks_per_txg Ns = Ns Sy 8192 Pq uint
+The most blocks the apply workers together clone or punch in one
+transaction group.
+A transaction that would take its group past this waits for the next
+group.
+The same value caps the clones in one transaction, which never holds more
+than 256.
+A small pool or a low
+.Sy zfs_dirty_data_max
+lowers that cap further, but not below 64 unless this value is lower.
+It also caps one take from the index, which holds at least 2 and at most
+1024 entries.
+In a receive's clone batch, the first clone hold of a transaction always goes
+in, and one hold counts at most 434688 bytes of memory.
+A further hold goes in only if the transaction's holds, with it, count no more
+than 131752 bytes for each clone the per-transaction cap allows.
+A transaction waits for the previous transaction group to sync.
+It skips the wait only when its source is a snapshot, its destination is not
+an open volume, no snapshot of the destination can still sync ahead of it, and
+the previous group has begun to sync.
+The apply does not hurry the next group, so on a quiet pool it clones
+into mounted file systems at most this many blocks per
+.Sy zfs_txg_timeout ,
+and a setting of 1 costs a whole timeout for every such block.
+.Sy 0
+acts as
+.Sy 1 .
+.
+.It Sy zfs_clonedup_apply_threads Ns = Ns Sy 0 Pq uint
+The number of worker threads in the apply phase.
+.Sy 0
+starts one worker per four cores, rounded up.
+The count is held to 64.
+A worker takes an unmounted file system or a closed volume exclusively, and
+the other workers stay off it until that worker is done with it.
+Workers share mounted file systems and open volumes.
+.
+.It Sy zfs_clonedup_apply_txg_delay Ns = Ns Sy 0 Ns ms Pq uint
+Sleep this long after the apply checks a candidate's block pointers and
+before it queues the block.
+The verify read and the clone both come later, when the worker commits its
+queue.
+A sleep in progress keeps the value it began with, and ends early once it
+has lasted as long as a lowered value.
+Intended for use with the test suite to widen race windows.
+.
+.It Sy zfs_clonedup_apply_verify_delay Ns = Ns Sy 0 Ns ms Pq uint
+Sleep this long once a verify pass has locked and checked its pairs, before
+it sends their reads.
+The pass holds the locks through the sleep as a reader, so reads of those
+blocks go on and writes wait.
+The sleep does not count toward the time the run sizes its next pass from.
+A sleep in progress ends early once it has lasted as long as a lowered value.
+Intended for use with the test suite to widen race windows.
+.
+.It Sy zfs_clonedup_table_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+Sleep this long before each write of the clonedup table that a run or a
+receive hands to syncing context, before the thread that writes a run's
+table frees the table state of a run that ended, and after each 1024 entries
+that a send reads into its in-core copy of the table.
+The pool's clonedup thread sleeps as long before each write of a base
+rewrite or a merge of the log.
+A sleep before a write ends early when the table work stops.
+A sleep in progress ends early once it has lasted as long as a lowered value.
+Intended for use with the test suite to widen race windows.
+.
+.It Sy zfs_clonedup_table_txg_bytes Ns = Ns Sy 33554432 Ns B Po 32 MiB Pc Pq u64
+The most bytes of clonedup table writes that one transaction group takes
+from a run, from a receive, or from the clonedup thread's rewrite of a
+range's base or merge of the log, counting each copy that the
+.Sy clonedup_table
+property asks for.
+The rewrite splits a range with more entries than this holds into smaller
+ones, and a run joins the ranges of a partition into one only when together
+they hold no more than this.
+A write that needs more waits for the next transaction group to open on its
+own and goes on there.
+So a receive that adds more than this to the table returns only after
+several transaction groups have closed.
+Other receives wait for it before they write to the table.
+Values below 16 KiB act as 16 KiB.
+.
+.It Sy zfs_clonedup_table_prune_pct Ns = Ns Sy 10 Ns % Pq uint
+A clonedup run prunes the clonedup table, with one walk of the whole
+pool, once the data freed since the last prune reaches this percentage
+of what the pool had allocated after that prune.
+.Sy 0
+prunes it in every run.
+A prune that cannot run for want of space stays due for the next run.
+.
+.It Sy zfs_clonedup_recv_assign_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+Sleep this long before a receive's clone batch takes its transaction group.
+Intended for use with the test suite to widen race windows.
+.
+.It Sy zfs_clonedup_yield_timeout_ms Ns = Ns Sy 10000 Ns ms Pq uint
+How long an operation waits for the clonedup apply thread to let go of the
+datasets it holds.
+A destroy, a promote, a rollback, the end of a receive, or a channel program
+run in syncing context waits whenever the thread holds any dataset in the
+pool.
+A mount, a send of a file system, or the release of the last hold on a
+snapshot marked for deferred destroy waits only when it finds its dataset
+busy.
+After this time the operation goes ahead, and fails with EBUSY only if the
+thread still holds a dataset it needs.
+A volume open, or a resize of a volume that is not open, does not wait.
+It keeps the thread off for 100 ms at a time and retries, and fails with
+EBUSY once the retries have taken this long.
+A pending signal ends the retries, except for an open of a volume in
+.Sy volmode Ns = Ns Sy geom
+on
+.Fx ,
+whose open also serves the tastes of GEOM.
 .
 .It Sy zfs_scan_blkstats Ns = Ns Sy 0 Ns | Ns 1 Pq int
 When enabled, ZFS counts blocks by type and indirection level during a scrub.

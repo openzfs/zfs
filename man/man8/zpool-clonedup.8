@@ -1,0 +1,1100 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026, Patrick Domack. All rights reserved.
+.\"
+.Dd October 17, 2026
+.Dt ZPOOL-CLONEDUP 8
+.Os
+.
+.Sh NAME
+.Nm zpool-clonedup
+.Nd deduplicate a pool after the fact with block cloning
+.Sh SYNOPSIS
+.Nm zpool
+.Cm clonedup
+.Op Fl w
+.Op Fl f Ns | Ns Fl q
+.Op Fl n
+.Fl a Ns | Ns Ar pool Ns ...
+.Nm zpool
+.Cm clonedup
+.Fl p
+.Fl a Ns | Ns Ar pool Ns ...
+.Nm zpool
+.Cm clonedup
+.Fl s
+.Fl a Ns | Ns Ar pool Ns ...
+.
+.Sh DESCRIPTION
+Finds blocks with identical content and makes them share one copy through
+block cloning, the mechanism behind
+.Fn copy_file_range 2
+and the
+.Sy block_cloning
+feature
+.Pq see Xr zpool-features 7 .
+It keeps no deduplication table, since the Block Reference Table already
+counts the references to each shared block.
+The duplicates a run finds go into the clonedup table, described below,
+unless the
+.Sy clonedup_table
+pool property is
+.Sy off .
+Between runs the pool also keeps a small progress record.
+It holds the transaction group in which the last completed default or full
+run started, shown as the
+.Sy last_clonedup_txg
+pool property
+.Pq see Xr zpoolprops 7 ,
+and the counts of the last run.
+.Pp
+A run has three phases, and a counting pass may come before them.
+First it walks the pool's block pointers the way a scrub does, without
+reading any file data, and indexes in memory the blocks written since the
+last completed run.
+When
+.Sy zfs_clonedup_index_filter
+allows it, a counting pass walks the same block pointers first and notes
+which checksums occur more than once, so that the index can leave out most
+blocks whose checksum occurs only once.
+The counts of the last run that completed over the same window, a dry run
+included, decide whether the pass runs and how much memory it takes.
+Then it walks the block pointers again and looks up every older block in
+that index, which matches new data against everything already in the pool.
+Finally a background apply thread redirects one block of each match onto
+the other.
+An equal checksum strong enough for dedup is trusted, as dedup trusts it.
+Any other match is read and compared byte for byte first.
+.Pp
+The index may use at most
+.Sy zfs_clonedup_scan_mem_max
+bytes, or by default the share of memory a scrub may use for its queues
+.Pq see Sy zfs_scan_mem_lim_fact No in Xr zfs 4 .
+When the new data does not fit, the run splits the checksum space into
+partitions and repeats the phases for each one, so the index stays within
+the cap.
+The counting pass takes at most half of the cap, and the index gets the
+rest.
+When the copies of one block need more than the index's share on
+their own, the index takes them whole and goes past the cap.
+.Pp
+A copy on a device that is being removed, or on the indirect device that a
+finished removal leaves, never survives, but the run can redirect it.
+ZFS never remaps a cloned block pointer, so a survivor there would keep the
+indirect mapping for good.
+When every copy of the data is on such a device, the run redirects none of
+them.
+A copy that is not a gang block survives over gang copies of the same data,
+and the run frees the gang copies.
+Next, a copy on a special vdev survives.
+The run never redirects a copy on a special vdev onto a block elsewhere, so
+a block that
+.Sy special_small_blocks
+put there stays there.
+Otherwise the run picks the surviving copy so that space is actually freed.
+A block held by a snapshot cannot be freed, so it survives and the run
+redirects the other copies onto it.
+A run never rewrites a file system or volume that nothing has written to
+since its latest snapshot, whether it is mounted or not.
+Its blocks serve only as surviving copies.
+All its data sits in that snapshot, so a redirect there would write past the
+snapshot, add to the used space and free nothing.
+A snapshot taken during a run, with nothing written after it, has the same
+effect for the rest of the run, which counts the dataset's pairs as policy
+skips.
+When snapshots hold every copy, the run still redirects the live file's
+block in a dataset that has changed since its latest snapshot, so later
+snapshots share it.
+The space returns when the old snapshots are destroyed.
+Until then the redirect adds the block to the used space of the dataset and
+its parents, so the run skips it where a quota has no room for the block.
+A rename that moves the dataset under another parent counts only its usage
+on disk against the new parent's quota, as for any other write in flight.
+The new parent can then go over its quota by what the run redirected into
+the dataset in the last two transaction groups before the rename took
+effect.
+Among copies that are otherwise equal, the run prefers one in a 16 MiB
+region of its vdev that already holds a reference table entry, since ZFS
+searches the table before it frees any block in such a region.
+All-zero blocks become holes instead of clones.
+.Pp
+The walks share a scrub's scan code and limits:
+.Sy zfs_scrub_min_time_ms
+per transaction group and the scrub I/O priority on every device.
+The verify reads also use the scrub priority and are not cached, and the
+bytes they have in flight stay within the pool-wide limit that a scrub
+derives from
+.Sy zfs_scan_vdev_limit .
+The counters in the kstat
+.Pa zfs/ Ns Ar pool Ns Pa /clonedup
+start at zero when the pool is imported or created and add up across every
+run, dry run and receive pass.
+They include the walks, the blocks read to verify a match, the pairs
+whose verify read failed, by what the apply found when it checked them
+again, the clones and
+holes made, the pairs whose data turned out to differ, the times the apply
+thread stepped aside for an administrative operation, and
+.Sy mem_peak ,
+the most memory the index and the counting filter have held at once.
+.Sy verify_passes
+counts the rounds those verify reads go out in, each under the range locks
+of its pairs.
+.Sy verify_lock_waits
+counts the times a verify waited for another thread's range lock with nothing
+locked.
+.Sy sibling_waits
+counts the times an apply worker waited for another worker to let go of a
+dataset it needs, as a source or as a destination.
+.Sy walk_resumes
+counts the transaction groups that resumed a walk where an earlier one
+suspended it.
+.Sy canceled_runs
+counts the runs and dry runs that ended before they finished.
+.Sy filter_bytes
+adds up the size of every counting filter a run has taken.
+.Sy recv_runs
+counts the passes run by
+.Nm zfs Cm receive Fl k
+and
+.Fl K .
+.Pp
+A run never touches:
+.Bl -bullet -compact
+.It
+Snapshots, whose blocks serve as the surviving copy only.
+.It
+File systems and volumes that nothing has written to since their latest
+snapshot, whose blocks also serve as the surviving copy only.
+.It
+Encrypted datasets.
+.It
+Datasets with
+.Sy readonly Ns = Ns Sy on .
+.It
+Blocks written with
+.Sy dedup Ns = Ns Sy on ,
+which the deduplication table already shares.
+.It
+Blocks whose datasets have
+.Sy clonedup Ns = Ns Sy off ,
+and the files of datasets with
+.Sy clonedup Ns = Ns Sy source ,
+which can only be the surviving copy.
+See
+.Xr zfsprops 7 .
+.It
+Datasets in the middle of a
+.Nm zfs Cm receive .
+.It
+Embedded and redacted blocks, and every block that is not file or volume
+data.
+.It
+Blocks written with
+.Sy checksum Ns = Ns Sy off
+or
+.Sy checksum Ns = Ns Sy noparity .
+.It
+File systems and volumes that nothing has mounted or open and whose intent
+log still needs replaying.
+.It
+Immutable files, whose all-zero blocks stay as they are too.
+.It
+Files whose owner, group or project had reached its block quota when the run
+queued the pair.
+Their all-zero blocks still become holes, since punching a hole makes no
+quota check.
+.El
+A run does rewrite append-only files, as
+.Fn copy_file_range 2
+can clone into them.
+.Pp
+Two copies of the same data compressed with different algorithms or levels
+have different checksums, so a run does not find them.
+Data that does not compress is stored uncompressed under any setting, so its
+copies still match.
+Between two datasets, a run clones only where
+.Fn copy_file_range 2
+would under
+.Sy zfs_bclone_strict_properties
+.Pq see Xr zfs 4 ,
+except that it ignores
+.Sy special_small_blocks ,
+because the copy on a special vdev survives.
+It pairs only blocks with the same number of copies, whatever
+.Sy zfs_bclone_strict_properties
+says.
+A gang block has as many copies as its gang header.
+With
+.Sy redundant_metadata Ns = Ns Sy all ,
+the default, the gang header of file or volume data has one copy more than
+the data, up to three.
+There a gang copy pairs with a copy that is not a gang block only when that
+copy has one more copy of the data, or when both have three.
+The run redirects a block onto a gang block only when the block holds a
+single copy of its data, since a gang block pointer does not tell how many
+copies its data has.
+It counts every other such pair as a policy skip.
+It skips clones into a dataset at its quota or refquota, or into a pool that
+is out of space, but still turns all-zero blocks there into holes.
+A run queues the pairs it finds without locking them, so their blocks stay
+free to read and write while a batch fills.
+In mounted filesystems and open volumes it compares a pair while it holds
+the range locks of both blocks as a reader, and clones it while it holds the
+destination's range lock as a writer, for that one block alone.
+A reader of the block waits for one clone at most.
+A clone that finds that lock taken waits up to 100 ms for it, and then the
+pair counts as busy.
+No round takes a lock of a file or volume while a writer waits for it, so a
+writer waits only for the rounds that held such a lock when it started to
+wait.
+On
+.Fx
+one large write can reach the filesystem in parts, and each part waits
+anew.
+A round waits up to 100 ms for such writers.
+If one still waits then, the pair counts as busy, and so does every later
+pair of the batch that finds a writer waiting there, with no wait of its own.
+A round takes its share of the in-flight limit described above before it
+locks anything.
+A round holds its locks from its first lock until it has compared what it
+read, and that includes the time the next round takes to lock and check its
+candidates.
+The run sizes each round from how long the last round of the run held its
+locks, so that a round that runs at the same speed holds them for about
+100 ms.
+That is the longest the write throttle delays one transaction of an ordinary
+write, which holds its range lock all the while.
+When the disk slows down, a round holds its locks longer, and the run sizes
+the next round down.
+A round holds at least one candidate, sends at most 32 reads and reads at most
+half the in-flight limit.
+The rounds that go out before any round of the run has let go have no earlier
+round to go by and read at most 32 MiB each.
+When another thread holds a lock the run needs, or a writer waits for the file
+or volume, the run waits with nothing locked and tries once more.
+A second miss skips the pair as busy.
+The run stops waiting when an operation asks it to let go.
+Before it waits to clone a block or punch a hole, it tries the lock again a
+few times, for at most 16 ms in each transaction.
+The apply thread owns an unmounted filesystem or a closed volume while it
+writes to it, the way a mount or a volume open owns a dataset.
+It never reads a source in a dataset that one of its own workers owns that
+way, and waits for that worker to let go of it instead.
+While a batch reads a source in a dataset that nothing owns, no other
+worker takes that dataset, and a worker that wants it waits for the batch
+to finish.
+A worker also waits when another worker owns the destination it wants.
+A destination that stays busy for a second counts as busy, and the worker
+skips its pairs as busy for one more second without trying it again.
+On
+.Fx
+it never owns a closed volume in
+.Sy volmode Ns = Ns Sy geom ,
+since GEOM tastes such a volume whenever it has cause to, and a taste must not
+wait for the run.
+The run skips that volume's pairs as busy and rewrites it only while something
+else holds it open.
+It still reads the volume as a surviving copy, under the volume's range lock
+as a reader, and keeps no open out of it while it reads.
+Each
+.Nm zfs Cm destroy ,
+.Nm zfs Cm promote
+and
+.Nm zfs Cm rollback ,
+the end of each
+.Nm zfs Cm receive ,
+and each
+.Nm zfs Cm program
+run without
+.Fl n
+asks the thread to let go of everything it holds, whichever dataset the
+operation names.
+So on a pool where snapshots are destroyed often, the apply steps aside
+often.
+An operation that owns a dataset, such as
+.Nm zfs Cm mount ,
+asks only when it finds that dataset busy, and so do
+.Nm zfs Cm send
+of a file system and
+.Nm zfs Cm release
+of the last hold on a snapshot marked for deferred destroy.
+Each of these waits at most
+.Sy zfs_clonedup_yield_timeout_ms
+and then goes ahead.
+It fails with EBUSY only where the thread still holds a dataset it needs.
+The thread looks for such a request before each block, before it sends each
+round of compare reads, and while it waits for the in-flight limit or for a
+transaction group.
+One that comes while it compares a batch waits for the rounds in flight to
+land.
+The thread then clones the pairs it has compared if it can do so without
+waiting for a transaction group, skips the rest as busy and lets go.
+Into a dataset that the thread owns or an open volume, letting go also waits
+for the transaction group of those clones to sync.
+The removal of a volume's device, as by
+.Nm zfs Cm set Sy volmode Ns = Ns Sy none ,
+counts as such a request, and so do the first write to a volume since it was
+opened, which opens the volume's intent log, and an unmount on
+.Fx
+of a file system the thread holds.
+While the run reads a source in a dataset that nothing has mounted or open, a
+mount or an open of that dataset waits for the rounds of reads in flight
+to land,
+without asking the thread to let go, and the thread starts no further round
+on it.
+A mount that still waits after
+.Sy zfs_clonedup_yield_timeout_ms
+asks the thread to let go.
+Opening a volume, or resizing one that is not open, asks without waiting and
+retries until the thread lets go, and fails with EBUSY if that takes longer.
+After letting go, the thread holds nothing until the operation has
+completed.
+.Pp
+Redirecting a block gives it a new logical birth time.
+For an incremental
+.Nm zfs Cm send ,
+redirecting a block written since the last snapshot adds nothing to the
+stream, which carries that block anyway.
+Redirecting a block that an earlier snapshot already holds makes the stream
+carry it again.
+To avoid that, run
+.Nm zpool Cm clonedup
+before taking the snapshot that will be sent, or set
+.Sy clonedup Ns = Ns Sy source
+on replicated datasets.
+A redirected block also counts as a change to its dataset since the last
+snapshot.
+A run rewrites only datasets written to since their latest snapshot, so it
+leaves alone a dataset that changes only by
+.Nm zfs Cm receive ,
+and incremental receives into it still apply without
+.Fl F .
+.Pp
+Only one scan runs at a time, and a run uses the pool's one scan record.
+Once a run starts,
+.Nm zpool Cm status
+no longer shows the result of the last scrub.
+It still recommends a scrub after a sequential rebuild exactly when it would
+have if the run had left the record alone.
+A run posts
+.Sy clonedup_start
+when it starts,
+.Sy clonedup_paused
+when it is paused,
+.Sy clonedup_resume
+when it resumes,
+.Sy clonedup_abort
+when it is stopped and
+.Sy clonedup_finish
+when it completes
+.Pq see Xr zpool-events 8 .
+A dry run posts the same events, and no run posts a scrub or resilver
+event.
+The restart after an export or a crash posts no event.
+A run that a scrub, a resilver or another run replaces posts no event of
+its own, as a scrub that a resilver replaces posts none, and the scan that
+replaces it posts its own start event.
+A scrub or resilver request cancels a running clonedup, and so do
+.Nm zpool Cm scrub Fl s ,
+.Nm zpool Cm scrub Fl e
+and a sequential rebuild when it starts.
+.Nm zpool Cm scrub Fl p
+leaves it running.
+The next run repeats the canceled work, since
+.Sy last_clonedup_txg
+advances only when a run completes.
+A completed run advances it past the pairs it skipped too, for example
+because a dataset was busy, so only a full run finds those again.
+Among clonedup runs, a full run
+.Pq Fl f
+replaces a running quick
+.Pq Fl q
+or default run, and a default run replaces a quick one.
+A real run of any rank replaces a dry run.
+Otherwise a request of equal or lower rank fails with EBUSY, and so does
+a request made while a scrub, error scrub, resilver or sequential rebuild
+is in progress, a paused scrub included.
+A request also fails with EBUSY while a writable device holds a record of
+data it missed that no resilver or scrub has cleared.
+On a pool with a checkpoint, a completed resilver or scrub keeps that
+record, since it skips the blocks that only the checkpoint holds, so
+requests fail until the checkpoint is discarded and a later resilver or
+scrub completes.
+Unlike a scrub request, a request does not reopen devices.
+A device that has come back stays unavailable to a run until something
+reopens it, such as
+.Nm zpool Cm online ,
+.Nm zpool Cm reopen
+or an import.
+While a
+.Nm zfs Cm receive Fl k
+or
+.Fl K
+pass is running, a request to start a run fails with a message that says
+so.
+.Pp
+A run needs the
+.Sy clonedup
+and
+.Sy block_cloning
+features enabled, and
+.Sy zfs_bclone_enabled
+must not be zero.
+Setting it to zero stops a running apply before its next group of
+blocks, until it is set again.
+Of the two features, a dry run needs only
+.Sy block_cloning .
+The
+.Sy clonedup
+feature is active only while a run is in progress.
+After an export or a crash, a run begins its current partition again, and
+the counts it reports from then on cover only the partitions after the
+restart.
+.Pp
+On a pool that only receives streams, every block is held by a snapshot
+and no dataset has changed since its latest one, so a run there rewrites
+nothing.
+.Bl -tag -width "-a"
+.It Fl a
+Run on all pools.
+.It Fl f
+Index every block instead of only those written since the last completed
+run, and skip the matching walk.
+Only a full run finds duplicates among data that existed before the last
+run.
+A full run also drops the entries of the clonedup table and builds it
+again from what it finds.
+.It Fl n
+Dry run.
+Perform every phase and make the checks a real run makes, but clone nothing,
+and report what a real run would have saved.
+Its quota checks count what each redirect of a block that a snapshot holds
+adds to the used space, but not what the indirect blocks it rewrites add.
+A real run sees that growth once it reaches the disk, so under a quota with
+little room it can skip pairs that the dry run counted as cloned.
+A dry run writes no scan state, history entry or feature activation of its
+own.
+A request for a dry run fails while another run is in progress, unless it
+resumes a paused dry run with the same options.
+The pool history records any pause or stop of the dry run.
+It needs a writable pool, reads blocks to verify matches, and holds files and
+datasets as a real run does, so it delays the operations described above.
+It exists only in memory, so an export or a reboot ends it, and
+.Nm zpool Cm status
+then reports nothing about it.
+It does not advance
+.Sy last_clonedup_txg .
+It writes nothing to the clonedup table.
+Once a run that started at transaction group 0 has completed, a dry
+run looks its new blocks up in the table as the same run without
+.Fl n
+would.
+With scope
+.Sy dups
+each of its partitions walks the pool on its own for the groups the
+table gave no source, since a dry run writes no sorted runs.
+.It Fl p
+Pause a running clonedup.
+To resume it, run
+.Nm zpool Cm clonedup
+again with the
+.Fl f ,
+.Fl q
+and
+.Fl n
+flags it was started with.
+A request with other flags is ranked against the paused run as described
+above.
+A paused run stays paused across an export, a reboot or a crash, and
+begins its current partition again when it resumes.
+This never pauses a scrub.
+Cannot be combined with other options except
+.Fl a .
+Fails when no clonedup run is in progress.
+.It Fl q
+Quick.
+Index the new blocks and clone duplicates among them only, without matching
+them against older data.
+A quick run does not advance
+.Sy last_clonedup_txg ,
+so the next run without this flag matches the same blocks against older
+data.
+It adds the groups it finds to the clonedup table but makes no walk of the
+whole pool for it.
+.It Fl s
+Stop a running clonedup.
+This never stops a scrub.
+Cannot be combined with other options except
+.Fl a .
+Fails when no clonedup run is in progress.
+.It Fl w
+Wait until the run has completed before returning.
+.El
+.Pp
+.Nm zpool Cm status
+names a full or quick run, and a dry run, in its scan line, so it gives the
+flags that resume a paused run.
+It also shows the phase and partition a run is in and how far the current
+walk has got.
+While the run applies, it shows how much of the apply is done, the blocks
+cloned and the space saved, and the part of that space that returns only
+when snapshots are destroyed.
+A dry run shows the blocks it would clone and the space it would reclaim,
+and the number of candidates once it completes.
+When a run or a dry run completes, its scan line lists the
+candidates it skipped by reason, in the order busy, stale, dirty,
+differing, policy and other, and leaves out a reason with none.
+A run counts no errors, and
+.Nm zpool Cm status Fl j
+reports 0 errors for it.
+When a walk cannot read a block of metadata,
+.Nm zpool Cm status Fl v
+lists it, and the walk indexes nothing below that block.
+The device counts the error too, unless the block pointer failed the
+checks ZFS makes before it reads a block, so that nothing was read.
+A verify read is an ordinary read.
+The device counts each error it meets, a bad copy that a mirror or
+raidz repairs included, and
+.Nm zpool Cm status Fl v
+lists a block it could not read.
+A verify read that fails with ENXIO suspends the pool unless the
+.Sy failmode
+property is
+.Sy continue ,
+and panics the system when it is
+.Sy panic ,
+as an ordinary read does and a scrub's read does not.
+When a verify read fails, the apply checks both blocks of the
+candidate again.
+If either one changed on disk or was freed after the walk found it,
+the run skips the candidate as stale.
+If either one holds changes not yet written, the run skips it as
+dirty.
+Otherwise the run skips it as other.
+The verify reads of a volume are ordinary reads as well.
+.Nm zfs Cm set Sy volsize
+frees the blocks past the new size only under their range lock, and so waits
+for the round of compare reads that holds one of them.
+Any other failed read or error the apply meets also skips the
+candidate as other.
+.Nm zpool Cm status Fl j
+reports the same figures under names that begin with
+.Sy clonedup_ ,
+and breaks
+.Sy clonedup_skipped
+down by reason.
+.Sy clonedup_skipped_stale
+counts the candidates whose block changed or was freed after the walk
+found it,
+.Sy clonedup_skipped_dirty
+those whose file held changes not yet written,
+.Sy clonedup_skipped_differs
+those whose data did not match,
+.Sy clonedup_skipped_busy
+those the run found busy or left when it stopped,
+.Sy clonedup_skipped_policy
+those that a property, a file flag, a quota or another rule kept
+out, and
+.Sy clonedup_skipped_other
+those that a failed read or another error kept out.
+.Sy clonedup_min_txg
+is the
+.Sy last_clonedup_txg
+the run started from, or 0 for a full run and for a default run that indexes
+all blocks for the clonedup table, see below.
+The run indexes only blocks born after it.
+.Sy clonedup_max_txg
+is the transaction group the run started in, which a completed default or
+full run makes the new
+.Sy last_clonedup_txg .
+.Pp
+A walk counts each block pointer it visits at its deflated size, the size
+.Sy bclonesaved
+uses, so a block that block cloning or deduplication shares counts once for
+each reference to it.
+Each walk starts its count at zero.
+A walk over the whole pool shows that count against a total that the run
+takes when it starts and again when each later partition starts.
+The total is the pool's deflated allocation plus the space block cloning
+and deduplication save.
+A walk over only the data written since
+.Sy last_clonedup_txg
+shows no total.
+On a pool that nothing writes to during the run, the walk never passes the
+total.
+A dataset with
+.Sy clonedup Ns = Ns Sy off
+is not walked, but a walk over the whole pool counts its space as walked.
+A walk that prunes the clonedup table walks it all the same, and the
+first walk of a default run with the table reads the block pointers it
+wrote since the last run.
+The space saved counts each redirected block once, at its allocated size
+rather than its deflated size, at one of its references.
+If the run skips that reference, the block counts nothing.
+If the run redirects that reference but skips another, the block counts in
+full although the other reference keeps it allocated.
+The run never rewrites a reference in a dataset with
+.Sy clonedup Ns = Ns Sy source
+or in one that nothing has written to since its latest snapshot, so a block
+that such a reference keeps counts nothing.
+.Pp
+.Xr zpool-wait 8
+can wait for the
+.Sy clonedup
+activity.
+The bytes it reports as remaining are the total less the current walk's
+count, which means little during a walk that shows no total or while the
+run applies.
+.
+.Ss The clonedup table
+When the
+.Sy clonedup
+feature is enabled and the
+.Sy clonedup_table
+pool property is not
+.Sy off ,
+each run that is not a dry run keeps a table of known duplicates in the
+pool.
+A known duplicate is a group of blocks with equal content that a run found,
+whether it cloned them or skipped them, or a block that the Block Reference
+Table shares.
+The table holds one 32-byte entry for each, and the entry names one place
+that holds the block: a dataset's lineage, an object, a block number and the
+block's logical birth.
+Of the places a block has, the entry names one that a snapshot holds before
+one that only the live dataset holds, then one that is not a gang block,
+then one on a special vdev, then the oldest.
+With scope
+.Sy all
+.Pq see Xr zpoolprops 7
+the table also keeps an entry for every other block, in a separate unshared
+part.
+No write, read, free, clone or destroy looks the table up, and import reads
+none of it.
+A wrong or missing entry makes no difference to the data.
+.Pp
+The first run on a pool with the feature enabled creates the table.
+Until a run that starts at transaction group 0 completes, a default run
+indexes all blocks, as a full run does, and reports a
+.Sy clonedup_min_txg
+of 0.
+A quick run and a dry run still index only the blocks written since the last
+completed run.
+A run that an import restarts still counts if it kept the table from its
+first partition on.
+.Pp
+A default run indexes the blocks written since the last completed run,
+as it does without a table, and then looks each partition's keys up in
+the table.
+It reads entries one at a time for a few keys, or that part of the
+table beside the index for many, whichever reads less.
+An entry gives a source once a read of the place it names finds a
+block with the same checksum and properties, and the apply verifies
+that source like any other.
+With scope
+.Sy all
+the run never walks the pool to match.
+With scope
+.Sy dups
+it walks the pool's block pointers once, from transaction group 0, for
+the groups the table gave no source.
+When the index needs more than one partition, the run first counts its
+new blocks in a walk of what was written since the last run, then
+makes that one walk and writes what it finds for the counted blocks to
+sorted runs in the pool, which each partition reads.
+An index that fits one partition can still come to need more during
+the lookups, when what they keep for stale entries, or what a send or
+receive takes, passes the cap, and the run then counts too.
+If the memory for the count or the space for those runs is not there,
+each partition walks the pool once, as a run without a table does.
+A walk whose records do not fit
+.Sy zfs_clonedup_scan_mem_max
+writes them to sorted runs in the pool and merges them when the walk
+is done.
+A run with nothing new walks only the block pointers written since the
+last run, including those of datasets with
+.Sy clonedup Ns = Ns Sy off ,
+and a dataset whose
+.Sy clonedup
+property was off for a while is read from where the table last indexed
+it.
+.Pp
+New blocks join the table in the same run.
+With scope
+.Sy all
+every new block gets an entry.
+With
+.Sy dups
+each group the apply settled gets one.
+A block that a copy outside clonedup, such as cp or a receive,
+shared after the last run ended gets one in the next run, up to a
+sixteenth of
+.Sy zfs_clonedup_scan_mem_max
+of them in each partition.
+Below a cap of 64 KiB a partition keeps 4 KiB of them.
+The rest, and blocks shared while a run was applying, get one at the
+next prune, so on a pool that frees little they may wait for a full
+run.
+The run writes each range of the partition again, an overlay while
+the overlay and the range's changes stay within an eighth of its base
+and a new base otherwise.
+A live entry that a snapshot holds stays rather than give way to a new
+group's copy.
+A quick run keeps an entry written before the next run's window over
+its own newer one, and an entry a receive adds for a block of that
+window never replaces a live entry a run wrote, so the next run still
+finds the older copy.
+An entry is stale when its place is gone or holds another block, when
+the place is in a dataset with
+.Sy clonedup Ns = Ns Sy off
+or with encryption, and when the block is on the indirect device that
+a finished removal leaves.
+A stale entry gives way to a new copy of the block, or is marked so
+lookups skip it.
+.Pp
+A run prunes the table with one walk of the whole pool once the data
+freed since the last prune reaches
+.Sy zfs_clonedup_table_prune_pct
+percent of what the pool had allocated after that prune.
+It measures that from the pool's allocated space, less what the pool's
+own metadata takes, and from the bytes its first walk finds written
+since the last run and still allocated, once per block, whether the
+block's first pointer or only its clones hold it.
+For that count the first walk also reads the block pointers that
+datasets with
+.Sy clonedup Ns = Ns Sy off
+wrote since the last run, and indexes none of them.
+Freeing one of two clones of a block, or a block a snapshot still
+holds, frees no space and does not count.
+With scope
+.Sy all ,
+a run that finds gone the place an entry names, where a clone may
+still hold the block, lists the key.
+The next prune clones the copies it finds, and the listed blocks count
+toward the threshold.
+A prune clones as many listed keys as its memory has room for, and the
+rest wait for the next one.
+A run that cannot write the list changes nothing in the part of the
+table the keys fall in, and does not prune.
+The next run lists them again.
+The walk counts each key's places and names the best place for each
+entry, one a snapshot holds before a head's.
+It drops entries with no place left, and with scope
+.Sy dups
+those with one place left that the Block Reference Table does not
+share.
+It adds an entry for each block the Block Reference Table shares, and
+with scope
+.Sy all
+for each block that has none.
+With scope
+.Sy dups
+the prune rides on the run's matching walk when there is one.
+A prune that finds too little free space, or whose writing of the
+table fails, stays due for the next run.
+After the scope changes to
+.Sy all ,
+the next run prunes, which fills the unshared part, and runs match as
+with
+.Sy dups
+until it has.
+The walk also enters datasets with
+.Sy clonedup Ns = Ns Sy off
+and datasets being received, since a block there still counts as a
+place of its content.
+.Nm zpool Cm status
+shows the lookups, the prune and the writing of the table as phases.
+A sync task writes at most 32 MiB of the table in one transaction group,
+copies and indirect blocks included.
+ZFS frees the objects the table no longer uses a span at a time in later
+transaction groups.
+.Pp
+A dataset that a run leaves out, because of
+.Sy clonedup Ns = Ns Sy off
+or because it is being received, keeps the oldest window a run left it out
+of.
+Runs index it from there until a complete run without
+.Fl q
+indexes it and writes the table of every partition.
+A quick run notes datasets that are gone, and the next prune drops
+their entries.
+.Pp
+A run reads the table's blocks so that a bad checksum counts on the device
+and logs no permanent error.
+A scrub or resilver reads them as it reads intent log blocks, so a
+bad checksum there counts nothing on the device and logs no permanent
+error.
+A run remembers up to 64 table blocks it could not read and reads none of
+them again.
+A run that meets one makes the next prune due, which writes that part
+of the table again from its walk.
+A run, the clonedup thread or a receive's merge that meets one while
+it writes a part of the table stops at that block.
+A receive that moves the log's part of a range into the table reads
+past it and then fails.
+Each leaves that part as it was, so the table loses no entry, and the
+next prune is due on disk at once.
+A run whose lookups met an entry block it could not read leaves that
+part as it was without writing it.
+Once a receive or the thread has met one, receives add their batches
+to the log without moving or merging any, and the thread neither
+merges the log nor rewrites a base, until a prune or a full run writes
+the table again.
+Once the log holds 32 batches, each receive drops its batch.
+After an import they try once more.
+With scope
+.Sy all
+a run lists the keys it could not look up, so the prune clones their
+copies.
+Past 64 the run stops reading that part of the table and lists no more
+keys, and unless it is a full run it adds nothing to the table.
+The next prune writes the whole table again, and it reads past any
+number of blocks it cannot read.
+With scope
+.Sy all ,
+once the unshared part is filled, such a run leaves the table current
+as of an earlier run, even when it prunes, so the next run looks its
+blocks up again.
+If the table's own records, such as its list of lineages, do not read,
+the run goes on without the table.
+If a block of that list does not read when a run or a receive writes
+to it, the table is discarded, the run goes on without it, and the
+next run builds a new table.
+When that read came before the transaction group synced, the pool
+reads the block once more as the group syncs, and keeps the table if
+that read works.
+If its list of ranges does not read, the run indexes every block from
+transaction group 0, as the first run does, and writes the table
+again.
+If the list still does not read when the run writes the table, the
+table is discarded, the run goes on without it, and the next run
+builds a new table.
+The pool never frees the blocks of the old table that the list named.
+An I/O error does log a permanent error, see
+.Sy clonedup_table
+in
+.Xr zpoolprops 7 .
+.Pp
+Sends and receives read the table as well.
+.Nm zfs Cm send Fl k
+looks up each block that the Block Reference Table may share.
+When an entry names a snapshot that holds the same block in the same place
+on disk, the send writes a clone hint with the block.
+How the send reads the table depends on its size, on the memory
+.Sy zfs_clonedup_scan_mem_max
+leaves and on the size of the stream.
+It shares another send's copy of the table, looks entries up one at a time,
+reads the table into memory, or builds a filter of the keys outside its own
+dataset.
+If none of these fits the memory, it sends no hints.
+.Nm zfs Cm receive Fl K
+looks up the blocks of each partition of its index, one at a time for a few
+of them, or by reading that part of the table beside the index for many.
+.Pp
+After a receive with
+.Fl k
+or
+.Fl K
+takes its snapshot, it adds an entry for each group its pass found and for
+each hint it cloned from.
+With scope
+.Sy all
+it also adds one for each block it wrote that had none.
+Receives add to a log, which lookups read ahead of the rest of the table.
+A receive that would leave more than 8 batches in the log merges the two
+neighbouring batches with the fewest entries, as far as
+.Sy zfs_clonedup_table_txg_bytes
+allows, and merges nothing past that.
+Once the log holds more than 16 batches, the pool's clonedup thread merges
+pairs of them until it holds 16 again.
+Receives go on adding batches while it works.
+A receive waits only when the log holds 32 batches.
+It waits for other receives' writes to sync, and then for the thread to
+merge, until a signal, an export or a suspend of the pool ends the wait.
+Neither wait closes a transaction group early.
+If the thread's merge fails, as it does on a pool too full to write the
+merged batches, the receive stops waiting and drops its batch.
+The thread tries the merge again in a later transaction group.
+Once the log holds more than an eighth of the table, each receive moves the
+log's part of up to 4 ranges into the table.
+It stops sooner once it has written 8 times as many entries as it added, or
+when the next range would pass
+.Sy zfs_clonedup_table_txg_bytes .
+The first range always moves, however large it is.
+A receive writes that part into an overlay next to the range's base and
+never rewrites the base.
+Once an overlay holds more than an eighth of its base, receives stop at that
+range, and the pool's clonedup thread merges overlay and base into a new
+base.
+The thread splits a range with more entries than one transaction group takes
+into up to 64 smaller ones.
+The thread merges the log before its next rewrite.
+It writes no more per transaction group than a receive does, receives go on
+adding to the log while it works, and it stops while a run needs the thread
+to read the table, clone, write the table or sort a walk's records.
+A receive that finds 32 batches during one of those phases drops its batch
+at once instead of waiting.
+A receive that drops its batch still completes with all of its data, and
+the table lacks its entries until a run adds them.
+A merge or a rewrite that a run or an export stops starts over later if it
+is still needed.
+The thread frees what a stopped one wrote before its next merge or rewrite,
+and also after the run ends and after an import, so the space comes back
+even when the work is no longer needed.
+A run takes the log in as it writes each partition, and a complete run
+removes the batches that were there when it started.
+.Pp
+Neither a send nor a receive holds a snapshot it reads from, so a destroy
+never waits for one.
+They read a snapshot's blocks in a way that makes a freed and reused block
+fail quietly.
+Before a receive clones from another dataset's snapshot, it waits until the
+transaction group before its own has synced, and then checks that the
+snapshot is still the one it read.
+.Pp
+The kstat
+.Pa zfs/ Ns Ar pool Ns Pa /clonedup
+counts the table's work too.
+.Sy table_walks
+counts the walks that pruned or filled the table,
+.Sy table_loaded
+the entries lookups and prunes read, and
+.Sy table_added
+and
+.Sy table_dropped
+the entries runs added and dropped.
+.Sy table_matches
+counts the groups a lookup gave a source and
+.Sy table_match_stale
+the entries a lookup found stale.
+.Sy table_rehome_set
+counts the entries a run marked to move and
+.Sy table_rehome_moved
+the ones a prune moved.
+.Sy table_spilled
+counts the blocks a walk kept to add,
+.Sy table_no_entry
+the blocks whose numbers do not fit an entry,
+.Sy table_bytes
+the bytes written and
+.Sy table_sync_max_us
+the longest sync task that wrote the table.
+.Sy table_damaged
+counts the table blocks and records a run could not use, but not a
+read of the table's own records that failed while the pool was
+suspended, which the run makes again after
+.Nm zpool Cm clear ,
+.Sy table_abandoned
+the parts of the table a run stopped reading,
+.Sy table_freed
+the objects freed and
+.Sy table_stuck
+the objects whose free could not read their dnode or an indirect
+block.
+The next run tries those again.
+.Sy table_lookups
+counts the entries that sends and receives looked up,
+.Sy table_copies
+the copies of the table that sends read into memory, and
+.Sy table_send_bytes
+and
+.Sy table_recv_bytes
+the table bytes they read.
+.Sy table_appends
+counts the receives that wrote to the table,
+.Sy table_append_lost
+the writes dropped because the table changed under them or the log had no
+place for them,
+.Sy table_append_run_lost
+the ones of those dropped while a run's phase held the thread,
+.Sy table_merges
+the log batches receives merged and
+.Sy table_folds
+the ranges that took in the log.
+.Sy table_rewrites
+counts the bases the clonedup thread rewrote,
+.Sy table_bg_merges
+the pairs of log batches it merged, and
+.Sy table_behind
+the complete runs that left the table older than their own window, as they
+could not read or write all of it.
+The next run indexes from where the table was last current, so while this
+count grows, every run indexes more.
+.Sy table_prunes_deferred
+counts the prunes that waited for free space or lost their sorted
+runs, and
+.Sy table_churn
+is the data freed since the last prune, in bytes, as the last run
+measured it.
+.Sy table_takeovers
+counts the records runs put on the list for the next prune to clone,
+one each time a run lists a key, and
+.Sy table_takeovers_dropped
+the records dropped without cloning, because their key's copies
+alone passed a prune's memory or the list did not read.
+.Sy spill_bytes
+counts the bytes walks wrote to sorted runs,
+.Sy spill_passes
+the passes that merged such runs into fewer, and
+.Sy spill_stale
+the sources in sorted runs that a lookup's check refused.
+.Sy send_hints
+counts the hints sent,
+.Sy send_hint_skips
+the entries that gave none and
+.Sy send_no_table
+the sends that had no memory for the table.
+.Sy recv_waits
+counts the clone batches that waited for a transaction group,
+.Sy recv_hint_bad
+the malformed hints receives dropped,
+.Sy recv_hint_lost
+the hints dropped because the memory cap was reached,
+.Sy recv_entry_lost
+the entries receives did not add to the table for the same reason, and
+.Sy recv_hint_clones
+and
+.Sy recv_table_clones
+the blocks they cloned from hints and from the table.
+A block a receive wrote instead counts in one of
+.Sy recv_miss_none
+for no entry,
+.Sy recv_miss_headonly
+for an entry no snapshot holds,
+.Sy recv_miss_dead
+for a place that is gone,
+.Sy recv_miss_rejected
+for data that differs, a failed check or a source destroyed meanwhile,
+.Sy recv_miss_wait
+for a wait that a signal or a suspended pool ended, and
+.Sy recv_miss_unresolved
+for a hint whose snapshot is not on the pool.
+.Sy mem_peak
+includes the memory the table takes.
+.
+.Sh EXAMPLES
+.Ss Example 1 : No Deduplicating data written since the last run
+.Dl # Nm zpool Cm clonedup Fl w Ar tank
+.
+.Ss Example 2 : No Estimating the space a full run would reclaim
+.Dl # Nm zpool Cm clonedup Fl f Fl n Fl w Ar tank
+.Dl # Nm zpool Cm status Ar tank
+.
+.Sh SEE ALSO
+.Xr zfs 4 ,
+.Xr zfsprops 7 ,
+.Xr zpool-features 7 ,
+.Xr zpoolprops 7 ,
+.Xr zpool-events 8 ,
+.Xr zpool-scrub 8 ,
+.Xr zpool-status 8 ,
+.Xr zpool-wait 8

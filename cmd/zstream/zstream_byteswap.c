@@ -114,6 +114,9 @@ byteswap_record(dmu_replay_record_t *drr, uint32_t drr_type)
 		ZIO_CHECKSUM_BSWAP(&drr->drr_u.drr_write.drr_key.ddk_cksum);
 		DO64(drr_write.drr_key.ddk_prop);
 		DO64(drr_write.drr_compressed_size);
+		DO64(drr_write.drr_hint_refguid);
+		DO64(drr_write.drr_hint_refobject);
+		DO64(drr_write.drr_hint_refoffset);
 		break;
 
 	case DRR_WRITE_BYREF:
@@ -166,6 +169,16 @@ byteswap_record(dmu_replay_record_t *drr, uint32_t drr_type)
 		DO64(drr_redact.drr_offset);
 		DO64(drr_redact.drr_length);
 		DO64(drr_redact.drr_toguid);
+		break;
+
+	case DRR_CLONE:
+		DO64(drr_clone.drr_object);
+		DO64(drr_clone.drr_offset);
+		DO64(drr_clone.drr_length);
+		DO64(drr_clone.drr_toguid);
+		DO64(drr_clone.drr_refguid);
+		DO64(drr_clone.drr_refobject);
+		DO64(drr_clone.drr_refoffset);
 		break;
 
 	default:

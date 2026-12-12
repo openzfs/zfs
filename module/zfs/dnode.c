@@ -554,6 +554,18 @@ dnode_set_storage_type(dnode_t *dn, dmu_object_type_t newtype)
 	dn->dn_storage_type = newtype;
 }
 
+/*
+ * Copies for the object's level 0 blocks, at most the pool allows.
+ * Like dn_storage_type it is not on disk, so set it after taking a
+ * hold, every time before writing.  0 keeps the objset's policy.
+ */
+void
+dnode_set_storage_copies(dnode_t *dn, uint8_t copies)
+{
+	ASSERT3U(zfs_refcount_count(&dn->dn_holds), >=, 1);
+	dn->dn_storage_copies = copies;
+}
+
 void
 dnode_rm_spill(dnode_t *dn, dmu_tx_t *tx)
 {
@@ -616,6 +628,7 @@ dnode_create(objset_t *os, dnode_phys_t *dnp, dmu_buf_impl_t *db,
 	dn->dn_id_flags = 0;
 
 	dn->dn_storage_type = DMU_OT_NONE;
+	dn->dn_storage_copies = 0;
 
 	dmu_zfetch_init(&dn->dn_zfetch, dn);
 
@@ -699,6 +712,7 @@ dnode_destroy(dnode_t *dn)
 	dn->dn_id_flags = 0;
 
 	dn->dn_storage_type = DMU_OT_NONE;
+	dn->dn_storage_copies = 0;
 
 	dmu_zfetch_fini(&dn->dn_zfetch);
 	kmem_cache_free(dnode_cache, dn);
@@ -963,6 +977,7 @@ dnode_move_impl(dnode_t *odn, dnode_t *ndn)
 	ndn->dn_newprojid = odn->dn_newprojid;
 	ndn->dn_id_flags = odn->dn_id_flags;
 	ndn->dn_storage_type = odn->dn_storage_type;
+	ndn->dn_storage_copies = odn->dn_storage_copies;
 	dmu_zfetch_init(&ndn->dn_zfetch, ndn);
 
 	/*
@@ -1020,6 +1035,7 @@ dnode_move_impl(dnode_t *odn, dnode_t *ndn)
 	odn->dn_newprojid = ZFS_DEFAULT_PROJID;
 	odn->dn_id_flags = 0;
 	odn->dn_storage_type = DMU_OT_NONE;
+	odn->dn_storage_copies = 0;
 
 	/*
 	 * Mark the dnode.

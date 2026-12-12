@@ -101,7 +101,8 @@ tests = ['block_cloning_clone_mmap_cached',
     'block_cloning_rlimit_fsize', 'block_cloning_large_offset',
     'block_cloning_after_device_removal',
     'block_cloning_after_trunc', 'block_cloning_resilver_free',
-    'block_cloning_avail_during_sync']
+    'block_cloning_avail_during_sync',
+    'block_cloning_strict_properties']
 tags = ['functional', 'block_cloning']
 
 [tests/functional/bootfs]
@@ -769,6 +770,55 @@ pre =
 post =
 tags = ['functional', 'deadman']
 
+[tests/functional/clonedup]
+tests = ['clonedup_all_pools', 'clonedup_bad_options',
+    'clonedup_basic', 'clonedup_bclone_disabled',
+    'clonedup_cksum_collision', 'clonedup_clone_destroy',
+    'clonedup_cross_dataset', 'clonedup_destroy_during_apply',
+    'clonedup_dry_run', 'clonedup_dry_run_punches',
+    'clonedup_dry_run_refusals', 'clonedup_events',
+    'clonedup_export_import', 'clonedup_feature_disabled',
+    'clonedup_filter_shift', 'clonedup_full', 'clonedup_full_limit',
+    'clonedup_full_pool', 'clonedup_full_tx_quota',
+    'clonedup_incremental', 'clonedup_index_filter',
+    'clonedup_index_filter_incremental',
+    'clonedup_mount_during_apply', 'clonedup_pause_resume',
+    'clonedup_pin_order', 'clonedup_policy_owned',
+    'clonedup_precedence', 'clonedup_promote_rollback_during_apply',
+    'clonedup_property', 'clonedup_quick', 'clonedup_quota_snapheld',
+    'clonedup_raidz_expand', 'clonedup_readonly_pool',
+    'clonedup_rebuild_stops', 'clonedup_receiving_skipped',
+    'clonedup_recv', 'clonedup_recv_ended_early',
+    'clonedup_recv_hints', 'clonedup_recv_interrupt',
+    'clonedup_recv_only_pool', 'clonedup_recv_policy',
+    'clonedup_recv_refs_encrypted', 'clonedup_recv_refs_removed',
+    'clonedup_recv_scan_ebusy', 'clonedup_recv_scrub',
+    'clonedup_recv_skips', 'clonedup_recv_src_removed',
+    'clonedup_recv_table_none', 'clonedup_recv_table_rstream',
+    'clonedup_recv_table_txg_bytes', 'clonedup_recv_zero',
+    'clonedup_removed_head_source', 'clonedup_removed_snap_source',
+    'clonedup_removed_unmapped', 'clonedup_removing_vdev',
+    'clonedup_resilver_cancels', 'clonedup_scrub_clearing',
+    'clonedup_scrub_interplay', 'clonedup_scrub_paused_busy',
+    'clonedup_send_hints_failed', 'clonedup_skipped_data',
+    'clonedup_skips_reasons', 'clonedup_snapheld',
+    'clonedup_special_small', 'clonedup_stale_dst', 'clonedup_status',
+    'clonedup_stop_guard', 'clonedup_table_corrupt',
+    'clonedup_table_dry_run', 'clonedup_table_index_from',
+    'clonedup_table_match', 'clonedup_table_modes',
+    'clonedup_table_no_walk', 'clonedup_table_off_midpass',
+    'clonedup_table_prop', 'clonedup_table_prune',
+    'clonedup_unchanged_head', 'clonedup_unmounted_dst',
+    'clonedup_verify_error', 'clonedup_verify_self_heal',
+    'clonedup_yield_send', 'clonedup_yield_timeout',
+    'clonedup_zero_blocks', 'clonedup_zero_source',
+    'clonedup_zero_trusted', 'clonedup_zvol_dst',
+    'clonedup_zvol_open_yield', 'clonedup_zvol_property',
+    'clonedup_zvol_skips', 'clonedup_zvol_verify_stale']
+pre =
+post =
+tags = ['functional', 'clonedup']
+
 [tests/functional/dedup]
 tests = ['dedup_bclone', 'dedup_bclone_pruned', 'dedup_fdt_create',
     'dedup_fdt_import',
@@ -1037,7 +1087,8 @@ tests = ['removal_all_vdev', 'removal_cancel', 'removal_check_space',
     'removal_indirect_class',
     'removal_indirect_mapping_size', 'removal_multiple_indirection',
     'removal_nopwrite', 'removal_remap_deadlists',
-    'removal_resume_export', 'removal_sanity', 'removal_with_add',
+    'removal_resume_export', 'removal_sanity', 'removal_unmapped_read',
+    'removal_with_add',
     'removal_with_create_fs', 'removal_with_dedup',
     'removal_with_errors', 'removal_with_export', 'removal_with_indirect',
     'removal_with_ganging', 'removal_with_faulted',
@@ -1122,7 +1173,17 @@ tests = ['recv_dedup', 'recv_dedup_encrypted_zvol',
     'send_large_microzap_incremental', 'send_large_microzap_transitive',
     'send_doall', 'send_raw_spill_block', 'send_raw_ashift',
     'send_raw_large_blocks', 'send_raw_inherited_key', 'send_leak_keymaps',
-    'send_recv_blksz', 'send_dryrun_redirect']
+    'send_recv_blksz', 'send_dryrun_redirect',
+    'send_clone_refs_blksz_reverse',
+    'send_clone_refs_dryrun', 'send_clone_refs_encrypted',
+    'send_clone_refs_holes', 'send_clone_refs_incremental',
+    'send_clone_refs_intra', 'send_clone_refs_largeblock',
+    'send_clone_refs_noflag_neg',
+    'send_clone_refs_origin', 'send_clone_refs_overwrite',
+    'send_clone_refs_raw_neg',
+    'send_clone_refs_rawflag_neg', 'send_clone_refs_realloc',
+    'send_clone_refs_recv_nofeature_neg', 'send_clone_refs_resume',
+    'send_clone_refs_saved_neg', 'send_clone_refs_selfref_neg']
 tags = ['functional', 'rsend']
 
 [tests/functional/scrub_mirror]
@@ -1289,6 +1350,7 @@ tests = ['zstream_checksum_001_pos',
     'zstream_recompress_005_pos',
     'zstream_redup_001_pos',
     'zstream_selftest_queue_001_pos',
+    'zstream_selftest_records_001_pos',
     'zstream_validate_001_neg', 'zstream_validate_002_neg']
 tags = ['functional', 'zstream']
 

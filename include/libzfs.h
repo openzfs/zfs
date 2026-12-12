@@ -153,6 +153,8 @@ typedef enum zfs_error {
 	EZFS_RAIDZ_EXPAND_IN_PROGRESS,	/* a raidz is currently expanding */
 	EZFS_ASHIFT_MISMATCH,   /* can't add vdevs with different ashifts */
 	EZFS_NO_USER_NS_SUPPORT, /* kernel built without CONFIG_USER_NS */
+	EZFS_CLONEDUP_RUNNING,	/* clonedup currently running */
+	EZFS_CLONEDUP_PAUSED,	/* clonedup currently paused */
 	EZFS_UNKNOWN
 } zfs_error_t;
 
@@ -854,6 +856,9 @@ typedef struct sendflags {
 
 	/* allow sending datasets with props, without preserving encryption */
 	boolean_t no_preserve_encryption;
+
+	/* send cloned blocks once, then by reference (-k) */
+	boolean_t clone_refs;
 } sendflags_t;
 
 typedef boolean_t (snapfilter_cb_t)(zfs_handle_t *, void *);
@@ -936,6 +941,12 @@ typedef struct recvflags {
 
 	/* use this recv to check (and heal if needed) an existing snapshot */
 	boolean_t heal;
+
+	/* clonedup received blocks before taking the snapshot (-k) */
+	boolean_t clonedup;
+
+	/* look them up in the pool's clonedup table as well (-K) */
+	boolean_t clonedup_match;
 } recvflags_t;
 
 _LIBZFS_H int zfs_receive(libzfs_handle_t *, const char *, nvlist_t *,
