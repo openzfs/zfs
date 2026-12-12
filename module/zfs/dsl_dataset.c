@@ -57,6 +57,7 @@
 #include <sys/policy.h>
 #include <sys/dmu_send.h>
 #include <sys/dmu_recv.h>
+#include <sys/dsl_crypt.h>
 #include <sys/zio_compress.h>
 #include <zfs_fletcher.h>
 #include <sys/zio_checksum.h>
@@ -4226,9 +4227,116 @@ dsl_dataset_promote(const char *name, char *conflsnap)
 	return (error);
 }
 
+/*
+ * Check whether any child of dd inherits its encryption from dd, i.e. is
+ * encrypted but its DSL crypto key's root is dd itself. Such children
+ * would be left referencing dd's old crypto object if dd's crypto object
+ * were replaced by a clone swap.
+ */
+int
+dsl_dir_enc_inheriting_children_check(dsl_dir_t *dd)
+{
+	dsl_pool_t *dp = dd->dd_pool;
+	objset_t *mos = dp->dp_meta_objset;
+	zap_cursor_t *zc;
+	zap_attribute_t *za;
+	int error = 0;
+
+	zc = kmem_alloc(sizeof (zap_cursor_t), KM_SLEEP);
+	za = zap_attribute_alloc();
+
+	for (zap_cursor_init(zc, mos, dsl_dir_phys(dd)->dd_child_dir_zapobj);
+	    zap_cursor_retrieve(zc, za) == 0; zap_cursor_advance(zc)) {
+		dsl_dir_t *chld;
+		uint64_t rddobj;
+
+		/* skip hidden ($FREE, $MOS, $ORIGIN) and %recv child dirs */
+		if (za->za_name[0] == '$' ||
+		    strcmp(za->za_name, recv_clone_name) == 0)
+			continue;
+
+		VERIFY0(dsl_dir_hold_obj(dp, za->za_first_integer, NULL,
+		    FTAG, &chld));
+		if (chld->dd_crypto_obj != 0 &&
+		    zap_lookup(mos, chld->dd_crypto_obj,
+		    DSL_CRYPTO_KEY_ROOT_DDOBJ, sizeof (uint64_t), 1,
+		    &rddobj) == 0 &&
+		    rddobj == dd->dd_object)
+			error = SET_ERROR(EINVAL);
+		dsl_dir_rele(chld, FTAG);
+		if (error != 0)
+			break;
+	}
+
+	zap_cursor_fini(zc);
+	zap_attribute_free(za);
+	kmem_free(zc, sizeof (zap_cursor_t));
+
+	return (error);
+}
+
+/*
+ * Check whether any dataset below dd is mounted. A mounted filesystem
+ * holds a long hold on its head dataset, so test each child head (and
+ * recurse; a grandchild may be mounted under an unmounted child).
+ * Replacing dd's head across the encryption boundary orphans such a
+ * mount, because the new head cannot be mounted until its key is
+ * loaded, so the receive must refuse to proceed while one exists.
+ */
+int
+dsl_dir_mounted_descendants_check(dsl_dir_t *dd)
+{
+	dsl_pool_t *dp = dd->dd_pool;
+	objset_t *mos = dp->dp_meta_objset;
+	zap_cursor_t *zc;
+	zap_attribute_t *za;
+	int error = 0;
+
+	zc = kmem_alloc(sizeof (zap_cursor_t), KM_SLEEP);
+	za = zap_attribute_alloc();
+
+	for (zap_cursor_init(zc, mos, dsl_dir_phys(dd)->dd_child_dir_zapobj);
+	    zap_cursor_retrieve(zc, za) == 0; zap_cursor_advance(zc)) {
+		dsl_dir_t *chld;
+		dsl_dataset_t *cds;
+		uint64_t headobj;
+
+		/* skip hidden ($FREE, $MOS, $ORIGIN) and %recv child dirs */
+		if (za->za_name[0] == '$' ||
+		    strcmp(za->za_name, recv_clone_name) == 0)
+		continue;
+
+		VERIFY0(dsl_dir_hold_obj(dp, za->za_first_integer, NULL,
+		    FTAG, &chld));
+
+		headobj = dsl_dir_phys(chld)->dd_head_dataset_obj;
+		if (headobj != 0) {
+			error = dsl_dataset_hold_obj(dp, headobj,
+			    FTAG, &cds);
+		if (error == 0) {
+			if (dsl_dataset_long_held(cds))
+				error = SET_ERROR(EBUSY);
+			dsl_dataset_rele(cds, FTAG);
+		}
+		}
+		if (error == 0)
+		error = dsl_dir_mounted_descendants_check(chld);
+		dsl_dir_rele(chld, FTAG);
+		if (error != 0)
+		break;
+	}
+
+	zap_cursor_fini(zc);
+	zap_attribute_free(za);
+	kmem_free(zc, sizeof (zap_cursor_t));
+
+	return (error);
+}
+
 int
 dsl_dataset_clone_swap_check_impl(dsl_dataset_t *clone,
-    dsl_dataset_t *origin_head, boolean_t force, void *owner, dmu_tx_t *tx)
+    dsl_dataset_t *origin_head, boolean_t force, void *owner,
+    boolean_t allow_enc_change, boolean_t raw, dmu_tx_t *tx)
 {
 	/*
 	 * "slack" factor for received datasets with refquota set on them.
@@ -4295,6 +4403,39 @@ dsl_dataset_clone_swap_check_impl(dsl_dataset_t *clone,
 	    dsl_dataset_phys(clone)->ds_referenced_bytes >
 	    origin_head->ds_quota + refquota_slack)
 		return (SET_ERROR(EDQUOT));
+
+	/*
+	 * If the swap crosses an encryption boundary, the clone's crypto
+	 * key object must be adopted by origin_head's dsl dir (done in
+	 * dsl_dataset_clone_swap_sync_impl). That is only supported for a
+	 * raw receive with explicit opt-in (--allow-encryption-change), and
+	 * only when no child inherits its encryption from origin_head's
+	 * dir, since such children would be left referencing the old crypto
+	 * object.
+	 */
+	if (origin_head->ds_dir->dd_crypto_obj !=
+	    clone->ds_dir->dd_crypto_obj) {
+		int error;
+
+		if (!(allow_enc_change && raw))
+			return (SET_ERROR(EINVAL));
+
+		/*
+		 * The old head's encryption state (a loaded wrapping
+		 * key and its key mappings) cannot survive replacing
+		 * the head across the encryption boundary. Require the
+		 * old key to be unloaded, mirroring the requirement
+		 * that the filesystem not be mounted.
+		 */
+		if (dsl_dataset_get_keystatus(origin_head->ds_dir) ==
+		    ZFS_KEYSTATUS_AVAILABLE)
+			return (SET_ERROR(EBUSY));
+
+		error = dsl_dir_enc_inheriting_children_check(
+		    origin_head->ds_dir);
+		if (error != 0)
+			return (error);
+	}
 
 	return (0);
 }
@@ -4522,6 +4663,94 @@ dsl_dataset_clone_swap_sync_impl(dsl_dataset_t *clone,
 	 */
 	dsl_dir_remove_livelist(clone->ds_dir, tx, B_TRUE);
 	dsl_dir_remove_livelist(origin_head->ds_dir, tx, B_TRUE);
+
+	/*
+	 * If the swap crosses an encryption boundary (only possible for a
+	 * forced raw receive with --allow-encryption-change), move the
+	 * clone's crypto key object and keylocation property to
+	 * origin_head's dsl dir and persist the change on disk in the same
+	 * tx. The key object entry moves with it: the surviving dir becomes
+	 * the key's encryption root and keeps the clone dir's single
+	 * reference, while the clone's (%recv) dir loses its entry, since
+	 * it is destroyed right after this swap. The destroy path reopens
+	 * the objset, which after the swap holds the old head's data, so
+	 * the %recv dir must no longer claim to be an encryption root. The
+	 * keylocation property must move as well: it is stored on the dsl
+	 * dir (not the dataset), and dsl dirs do not participate in this
+	 * swap.
+	 */
+	if (origin_head->ds_dir->dd_crypto_obj !=
+	    clone->ds_dir->dd_crypto_obj) {
+		dsl_dir_t *odd = origin_head->ds_dir;
+		uint64_t new_dckobj = clone->ds_dir->dd_crypto_obj;
+		uint64_t old_dckobj = odd->dd_crypto_obj;
+		char *keylocation;
+
+		dmu_buf_will_dirty(odd->dd_dbuf, tx);
+		dsl_dir_zapify(odd, tx);
+		if (new_dckobj != 0) {
+			VERIFY0(zap_update(dp->dp_meta_objset, odd->dd_object,
+			    DD_FIELD_CRYPTO_KEY_OBJ, sizeof (uint64_t), 1,
+			    &new_dckobj, tx));
+			VERIFY0(zap_update(dp->dp_meta_objset, new_dckobj,
+			    DSL_CRYPTO_KEY_ROOT_DDOBJ, sizeof (uint64_t), 1,
+			    &odd->dd_object, tx));
+
+			/* the key entry moves, not copies: drop it here */
+			VERIFY0(zap_remove(dp->dp_meta_objset,
+			    clone->ds_dir->dd_object,
+			    DD_FIELD_CRYPTO_KEY_OBJ, tx));
+			clone->ds_dir->dd_crypto_obj = 0;
+			/*
+			 * The keylocation was set on the clone's dir when
+			 * the stream's key was installed. Properties are
+			 * stored on dsl dirs, which this swap does not
+			 * exchange, and the clone's dir is destroyed right
+			 * after this swap, so the property must move along
+			 * with the key object, mirroring
+			 * dsl_dataset_promote_crypt_sync(). Fall back to
+			 * "prompt", the same default the key install uses.
+			 */
+			keylocation = kmem_alloc(ZAP_MAXVALUELEN, KM_SLEEP);
+			if (dsl_prop_get_dd(clone->ds_dir,
+			    zfs_prop_to_name(ZFS_PROP_KEYLOCATION), 1,
+			    ZAP_MAXVALUELEN, keylocation, NULL,
+			    B_FALSE) != 0)
+				strlcpy(keylocation, "prompt",
+				    ZAP_MAXVALUELEN);
+
+			/*
+			 * dsl_prop_set_sync_impl() does nothing if the dir
+			 * has no props zap yet, so create one on first
+			 * use.
+			 */
+			if (dsl_dir_phys(odd)->dd_props_zapobj == 0) {
+				dmu_buf_will_dirty(odd->dd_dbuf, tx);
+				dsl_dir_phys(odd)->dd_props_zapobj =
+				    zap_create(dp->dp_meta_objset,
+				    DMU_OT_DSL_PROPS, DMU_OT_NONE, 0, tx);
+			}
+			dsl_prop_set_sync_impl(origin_head,
+			    zfs_prop_to_name(ZFS_PROP_KEYLOCATION),
+			    ZPROP_SRC_LOCAL, 1, strlen(keylocation) + 1,
+			    keylocation, tx);
+			kmem_free(keylocation, ZAP_MAXVALUELEN);
+		} else {
+			VERIFY0(zap_remove(dp->dp_meta_objset, odd->dd_object,
+			    DD_FIELD_CRYPTO_KEY_OBJ, tx));
+			/*
+			 * An unencrypted head must not keep the old
+			 * encryption root's keylocation.
+			 */
+			dsl_prop_set_sync_impl(origin_head,
+			    zfs_prop_to_name(ZFS_PROP_KEYLOCATION),
+			    ZPROP_SRC_NONE, 0, 0, NULL, tx);
+		}
+		odd->dd_crypto_obj = new_dckobj;
+
+		if (old_dckobj != 0)
+			dsl_crypto_key_destroy_sync(old_dckobj, tx);
+	}
 
 	spa_history_log_internal_ds(clone, "clone swap", tx,
 	    "parent=%s", origin_head->ds_dir->dd_myname);
@@ -5369,5 +5598,7 @@ EXPORT_SYMBOL(dsl_dataset_space);
 EXPORT_SYMBOL(dsl_dataset_fsid_guid);
 EXPORT_SYMBOL(dsl_dsobj_to_dsname);
 EXPORT_SYMBOL(dsl_dataset_check_quota);
+EXPORT_SYMBOL(dsl_dir_enc_inheriting_children_check);
+EXPORT_SYMBOL(dsl_dir_mounted_descendants_check);
 EXPORT_SYMBOL(dsl_dataset_clone_swap_check_impl);
 EXPORT_SYMBOL(dsl_dataset_clone_swap_sync_impl);

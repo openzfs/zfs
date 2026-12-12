@@ -936,6 +936,12 @@ typedef struct recvflags {
 
 	/* use this recv to check (and heal if needed) an existing snapshot */
 	boolean_t heal;
+
+	/*
+	 * (--allow-encryption-change) allow a forced (-F) raw receive to
+	 * replace an existing dataset head across the encryption boundary
+	 */
+	boolean_t allow_enc_change;
 } recvflags_t;
 
 _LIBZFS_H int zfs_receive(libzfs_handle_t *, const char *, nvlist_t *,
