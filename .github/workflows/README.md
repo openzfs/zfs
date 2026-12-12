@@ -222,11 +222,11 @@ Results are not reused when:
 Auto-selected by CI type (`full` is the default, and push runs use it):
 
 - `full`: almalinux 8/9/10, alpine 3.24, debian 12/13, fedora 44/45,
-  ubuntu 22/24/26; FreeBSD 14.4-RELEASE, 15.1-RELEASE, 15.2-STABLE,
+  ubuntu 22/24/26; FreeBSD 14.4-RELEASE, 15.2-RELEASE, 15.2-STABLE,
   16.0-CURRENT
 - `linux`: almalinux 8/9/10, centos-stream 9/10, debian 11/12/13,
   fedora 44/45, ubuntu 22/24/26
-- `freebsd`: 14.4-RELEASE, 14.5-STABLE, 15.1-RELEASE, 15.2-STABLE,
+- `freebsd`: 14.4-RELEASE, 14.5-STABLE, 15.2-RELEASE, 15.2-STABLE,
   16.0-CURRENT
 - `quick`: almalinux 8/9/10, debian 12, fedora 45, ubuntu 26;
   FreeBSD 15.2-STABLE
