@@ -1753,6 +1753,8 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_recv_ended_early.ksh \
 	functional/clonedup/clonedup_recv_interrupt.ksh \
 	functional/clonedup/clonedup_recv_policy.ksh \
+	functional/clonedup/clonedup_recv_refs_encrypted.ksh \
+	functional/clonedup/clonedup_recv_refs_removed.ksh \
 	functional/clonedup/clonedup_recv_scan_ebusy.ksh \
 	functional/clonedup/clonedup_recv_scrub.ksh \
 	functional/clonedup/clonedup_recv_skips.ksh \
@@ -2483,6 +2485,24 @@ zfs_tests_scripts = \
 	functional/rsend/recv_embedded_blksz_neg.ksh \
 	functional/rsend/recv_embedded_compress_neg.ksh \
 	functional/rsend/recv_embedded_uncompressed_neg.ksh \
+	functional/rsend/send_clone_refs_blksz_reverse.ksh \
+	functional/rsend/send_clone_refs_dryrun.ksh \
+	functional/rsend/send_clone_refs_encrypted.ksh \
+	functional/rsend/send_clone_refs_holes.ksh \
+	functional/rsend/send_clone_refs_incremental.ksh \
+	functional/rsend/send_clone_refs_intra.ksh \
+	functional/rsend/send_clone_refs_largeblock.ksh \
+	functional/rsend/send_clone_refs_noflag_neg.ksh \
+	functional/rsend/send_clone_refs_origin.ksh \
+	functional/rsend/send_clone_refs_overwrite.ksh \
+	functional/rsend/send_clone_refs_raw_neg.ksh \
+	functional/rsend/send_clone_refs_rawflag_neg.ksh \
+	functional/rsend/send_clone_refs_realloc.ksh \
+	functional/rsend/send_clone_refs_recv_nofeature_neg.ksh \
+	functional/rsend/send_clone_refs_resume.ksh \
+	functional/rsend/send_clone_refs_rewrite.py \
+	functional/rsend/send_clone_refs_saved_neg.ksh \
+	functional/rsend/send_clone_refs_selfref_neg.ksh \
 	functional/rsend/send_doall.ksh \
 	functional/rsend/send_dryrun_redirect.ksh \
 	functional/rsend/send_embedded_large_block.ksh \
@@ -2829,6 +2849,7 @@ zfs_tests_scripts = \
 	functional/zstream/zstream_recompress_004_pos.ksh \
 	functional/zstream/zstream_recompress_005_pos.ksh \
 	functional/zstream/zstream_redup_001_pos.ksh \
+	functional/zstream/zstream_selftest_records_001_pos.ksh \
 	functional/zstream/zstream_validate_001_neg.ksh \
 	functional/zstream/zstream_validate_002_neg.ksh \
 	functional/zstream/zstream_selftest_queue_001_pos.ksh \

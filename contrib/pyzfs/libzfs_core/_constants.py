@@ -112,6 +112,7 @@ zfs_errno = enum_with_offset(1024, [
         'ZFS_ERR_CRYPTO_KEY_MISMATCH',
         'ZFS_ERR_RAIDZ_EXPAND_TOO_WIDE',
         'ZFS_ERR_CLONEDUP_RECV_IN_PROGRESS',
+        'ZFS_ERR_STREAM_CLONE_BLOCK_SIZE',
     ],
     {}
 )

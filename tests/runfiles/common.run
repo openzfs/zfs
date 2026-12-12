@@ -790,6 +790,7 @@ tests = ['clonedup_all_pools', 'clonedup_bad_options',
     'clonedup_rebuild_stops', 'clonedup_receiving_skipped',
     'clonedup_recv', 'clonedup_recv_ended_early',
     'clonedup_recv_interrupt', 'clonedup_recv_policy',
+    'clonedup_recv_refs_encrypted', 'clonedup_recv_refs_removed',
     'clonedup_recv_scan_ebusy', 'clonedup_recv_scrub',
     'clonedup_recv_skips', 'clonedup_recv_zero',
     'clonedup_removed_head_source', 'clonedup_removed_snap_source',
@@ -1163,7 +1164,17 @@ tests = ['recv_dedup', 'recv_dedup_encrypted_zvol',
     'send_large_microzap_incremental', 'send_large_microzap_transitive',
     'send_doall', 'send_raw_spill_block', 'send_raw_ashift',
     'send_raw_large_blocks', 'send_raw_inherited_key', 'send_leak_keymaps',
-    'send_recv_blksz', 'send_dryrun_redirect']
+    'send_recv_blksz', 'send_dryrun_redirect',
+    'send_clone_refs_blksz_reverse',
+    'send_clone_refs_dryrun', 'send_clone_refs_encrypted',
+    'send_clone_refs_holes', 'send_clone_refs_incremental',
+    'send_clone_refs_intra', 'send_clone_refs_largeblock',
+    'send_clone_refs_noflag_neg',
+    'send_clone_refs_origin', 'send_clone_refs_overwrite',
+    'send_clone_refs_raw_neg',
+    'send_clone_refs_rawflag_neg', 'send_clone_refs_realloc',
+    'send_clone_refs_recv_nofeature_neg', 'send_clone_refs_resume',
+    'send_clone_refs_saved_neg', 'send_clone_refs_selfref_neg']
 tags = ['functional', 'rsend']
 
 [tests/functional/scrub_mirror]
@@ -1330,6 +1341,7 @@ tests = ['zstream_checksum_001_pos',
     'zstream_recompress_005_pos',
     'zstream_redup_001_pos',
     'zstream_selftest_queue_001_pos',
+    'zstream_selftest_records_001_pos',
     'zstream_validate_001_neg', 'zstream_validate_002_neg']
 tags = ['functional', 'zstream']
 
