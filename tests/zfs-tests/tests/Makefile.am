@@ -1719,6 +1719,7 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_basic.ksh \
 	functional/clonedup/clonedup_bclone_disabled.ksh \
 	functional/clonedup/clonedup_cksum_collision.ksh \
+	functional/clonedup/clonedup_clone_destroy.ksh \
 	functional/clonedup/clonedup_cross_dataset.ksh \
 	functional/clonedup/clonedup_destroy_during_apply.ksh \
 	functional/clonedup/clonedup_dry_run.ksh \
@@ -1727,7 +1728,9 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_export_import.ksh \
 	functional/clonedup/clonedup_feature_disabled.ksh \
 	functional/clonedup/clonedup_full.ksh \
+	functional/clonedup/clonedup_full_limit.ksh \
 	functional/clonedup/clonedup_full_pool.ksh \
+	functional/clonedup/clonedup_full_tx_quota.ksh \
 	functional/clonedup/clonedup_incremental.ksh \
 	functional/clonedup/clonedup_mount_during_apply.ksh \
 	functional/clonedup/clonedup_pause_resume.ksh \
@@ -1735,11 +1738,15 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_policy_owned.ksh \
 	functional/clonedup/clonedup_precedence.ksh \
 	functional/clonedup/clonedup_promote_rollback_during_apply.ksh \
+	functional/clonedup/clonedup_property.ksh \
 	functional/clonedup/clonedup_quick.ksh \
+	functional/clonedup/clonedup_quota_snapheld.ksh \
 	functional/clonedup/clonedup_raidz_expand.ksh \
 	functional/clonedup/clonedup_readonly_pool.ksh \
 	functional/clonedup/clonedup_rebuild_stops.ksh \
+	functional/clonedup/clonedup_receiving_skipped.ksh \
 	functional/clonedup/clonedup_removed_head_source.ksh \
+	functional/clonedup/clonedup_removed_snap_source.ksh \
 	functional/clonedup/clonedup_removed_unmapped.ksh \
 	functional/clonedup/clonedup_removing_vdev.ksh \
 	functional/clonedup/clonedup_resilver_cancels.ksh \
@@ -1748,10 +1755,12 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_scrub_paused_busy.ksh \
 	functional/clonedup/clonedup_skipped_data.ksh \
 	functional/clonedup/clonedup_skips_reasons.ksh \
+	functional/clonedup/clonedup_snapheld.ksh \
 	functional/clonedup/clonedup_special_small.ksh \
 	functional/clonedup/clonedup_stale_dst.ksh \
 	functional/clonedup/clonedup_status.ksh \
 	functional/clonedup/clonedup_stop_guard.ksh \
+	functional/clonedup/clonedup_unchanged_head.ksh \
 	functional/clonedup/clonedup_unmounted_dst.ksh \
 	functional/clonedup/clonedup_verify_error.ksh \
 	functional/clonedup/clonedup_verify_self_heal.ksh \
@@ -1760,6 +1769,7 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_zvol_dst.ksh \
 	functional/clonedup/clonedup_zvol_excl.ksh \
 	functional/clonedup/clonedup_zvol_open_yield.ksh \
+	functional/clonedup/clonedup_zvol_property.ksh \
 	functional/clonedup/clonedup_zvol_skips.ksh \
 	functional/clonedup/clonedup_zvol_verify_stale.ksh \
 	functional/dedup/cleanup.ksh \

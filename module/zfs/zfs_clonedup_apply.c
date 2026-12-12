@@ -1311,7 +1311,8 @@ zfs_clonedup_src_pin(objset_t *sos, zfs_clonedup_dst_t *dst,
 	int owner;
 
 	*pinp = NULL;
-	if (dst != NULL && zfs_clonedup_dst_objset(dst) == sos)
+	if (ds->ds_is_snapshot ||
+	    (dst != NULL && zfs_clonedup_dst_objset(dst) == sos))
 		return (0);
 	owner = zfs_clonedup_owner(ds);
 	if (owner == EALREADY)
@@ -1440,6 +1441,8 @@ zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
 	} else if (same) {
 		if (dst->zcd_os == NULL)
 			zfsvfs = dst->zcd_zfsvfs;
+	} else if (dmu_objset_ds(sos)->ds_is_snapshot) {
+		/* nothing writes a snapshot, owned or not */
 	} else if ((err = zfs_clonedup_owner(
 	    dmu_objset_ds(sos))) != 0) {
 		return (SET_ERROR(err));
@@ -1607,13 +1610,14 @@ zfs_clonedup_dst_wrote(zfs_clonedup_dst_t *dst, dmu_tx_t *tx)
 }
 
 /*
- * Finish one pair inside a transaction the caller assigned and
- * already waited out the previous txg for.  The caller has just taken
- * the destination's range lock, or owns its dataset, so the block is
- * checked again here, and the source has been checked by the caller
- * when sval is set.  A volume that shrank behind the range lock needs
- * its size read again too.  A dry run passes no tx.  It gets the same
- * checks, and nothing changes.
+ * Finish one pair inside a transaction the caller assigned and,
+ * unless the source is a snapshot, already waited out the previous
+ * txg for.  The caller has just taken the destination's range lock,
+ * or owns its dataset, so the block is checked again here, and the
+ * source has been checked by the caller when sval is set.  A volume
+ * that shrank behind the range lock needs its size read again too.
+ * A dry run passes no tx.  It gets the same checks, and nothing
+ * changes.
  */
 int
 zfs_clonedup_dst_finish(zfs_clonedup_dst_t *dst, uint64_t blkid,

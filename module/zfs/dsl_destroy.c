@@ -675,8 +675,13 @@ dsl_destroy_snapshots_nvl(nvlist_t *snaps, boolean_t defer,
 		.ddsa_errlist = errlist,
 		.ddsa_defer = defer
 	};
-	int error = dsl_sync_task(pool, dsl_destroy_snapshots_check,
+	dsl_clonedup_t *dy;
+	int error;
+
+	dy = dsl_clonedup_yield_begin_name(pool);
+	error = dsl_sync_task(pool, dsl_destroy_snapshots_check,
 	    dsl_destroy_snapshots_sync, &ddsa, 0, ZFS_SPACE_CHECK_DESTROY);
+	dsl_clonedup_yield_end(dy);
 
 	/* A task-level failure applies to every snapshot in the batch. */
 	if (error != 0 && nvlist_empty(errlist)) {
