@@ -165,6 +165,26 @@ testscheck:
 		\( -name '*.cfg' $(filter_executable) \) | \
 		tee /dev/stderr | wc -l) -eq 0 ]
 
+#
+# The ZTS scripts aren't held to all of ShellCheck, only to a few errors that
+# have caused real failures in the tests or their helpers:
+#   SC2070  [ -n $var ] is always true for an empty $var
+#   SC2071  < and > inside [[ ]] compare strings, not numbers
+#   SC2078  [[ word ]] is a constant test, e.g. [[ is_32bit ]]
+#   SC2151, SC2152  return takes a single number from 0 to 255
+#
+ZTSCHECK_CODES = SC2070,SC2071,SC2078,SC2151,SC2152
+CHECKS += ztscheck
+ztscheck:
+if HAVE_SHELLCHECK
+	$(AM_V_at)find $(top_srcdir)/tests/zfs-tests -type f \
+		\( -name '*.ksh' -o -name '*.kshlib' -o -name '*.shlib' \
+		-o -name '*.cfg' \) -print0 | xargs -0 -n 64 -P 8 \
+		shellcheck --shell=ksh --format=gcc --include=$(ZTSCHECK_CODES)
+else
+	@echo "skipping ztscheck because shellcheck is not installed"
+endif
+
 CHECKS += vcscheck
 vcscheck:
 	$(AM_V_at)if git rev-parse --git-dir > /dev/null 2>&1; then \
