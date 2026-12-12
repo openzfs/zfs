@@ -58,7 +58,7 @@ function wipe_some_disks_and_verify_content_is_still_okay
 		(( atfile = atfile + 1 ))
 	done
 
-	if [[ $failedcount > 0 ]]; then
+	if (( failedcount > 0 )); then
 		log_fail "$failedcount of the $FILE_COUNT files did not" \
 			"have the same checksum before and after"
 	fi
