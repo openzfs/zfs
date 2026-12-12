@@ -1728,11 +1728,14 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_events.ksh \
 	functional/clonedup/clonedup_export_import.ksh \
 	functional/clonedup/clonedup_feature_disabled.ksh \
+	functional/clonedup/clonedup_filter_shift.ksh \
 	functional/clonedup/clonedup_full.ksh \
 	functional/clonedup/clonedup_full_limit.ksh \
 	functional/clonedup/clonedup_full_pool.ksh \
 	functional/clonedup/clonedup_full_tx_quota.ksh \
 	functional/clonedup/clonedup_incremental.ksh \
+	functional/clonedup/clonedup_index_filter.ksh \
+	functional/clonedup/clonedup_index_filter_incremental.ksh \
 	functional/clonedup/clonedup_mount_during_apply.ksh \
 	functional/clonedup/clonedup_pause_resume.ksh \
 	functional/clonedup/clonedup_pin_order.ksh \

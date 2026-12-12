@@ -303,6 +303,42 @@ function clonedup_check_skips_line # skips
 	fi
 }
 
+#
+# A field of the clonedup record on disk, by the name zdb prints it
+# under.  For a value zpool status -j does not report, or for a check
+# of what reached the disk.
+#
+function clonedup_record # field
+{
+	typeset out i
+
+	# zpool wait returns from inside the txg that writes the final
+	# record, so wait for that txg to reach the disk zdb reads
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	# zdb can miss the pool for a moment after a config change
+	for ((i = 0; i < 5; i++)); do
+		out=$(zdb -dddd $TESTPOOL 1 2>/dev/null) && break
+		sleep 1
+	done
+	print -r -- "$out" | awk -v f="$1" '
+	    /org.openzfs:clonedup_scan = / { rec = 1; next }
+	    rec && /^\t\t\t[a-z_]+ = / {
+		if ($1 == f) { print $3; exit }
+		next
+	    }
+	    rec { exit }'
+}
+
+# Assert a field of the clonedup record on disk has an exact value.
+function clonedup_record_is # field value
+{
+	typeset got=$(clonedup_record $1)
+
+	log_note "clonedup record $1 = '$got' (want $2)"
+	clonedup_assert_counts "$got" "$2"
+	log_must [ "$got" -eq "$2" ]
+}
+
 # The block indices two files share, as get_same_blocks prints them.
 function clonedup_shared # ds1 file1 ds2 file2 [key]
 {
