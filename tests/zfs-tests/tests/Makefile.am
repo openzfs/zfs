@@ -1749,6 +1749,14 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_readonly_pool.ksh \
 	functional/clonedup/clonedup_rebuild_stops.ksh \
 	functional/clonedup/clonedup_receiving_skipped.ksh \
+	functional/clonedup/clonedup_recv.ksh \
+	functional/clonedup/clonedup_recv_ended_early.ksh \
+	functional/clonedup/clonedup_recv_interrupt.ksh \
+	functional/clonedup/clonedup_recv_policy.ksh \
+	functional/clonedup/clonedup_recv_scan_ebusy.ksh \
+	functional/clonedup/clonedup_recv_scrub.ksh \
+	functional/clonedup/clonedup_recv_skips.ksh \
+	functional/clonedup/clonedup_recv_zero.ksh \
 	functional/clonedup/clonedup_removed_head_source.ksh \
 	functional/clonedup/clonedup_removed_snap_source.ksh \
 	functional/clonedup/clonedup_removed_unmapped.ksh \

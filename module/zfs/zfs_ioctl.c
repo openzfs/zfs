@@ -5797,9 +5797,11 @@ static boolean_t zfs_ioc_recv_inject_err;
 static int
 zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
     nvlist_t *recvprops, nvlist_t *localprops, nvlist_t *hidden_args,
-    boolean_t force, boolean_t heal, boolean_t resumable, int input_fd,
+    boolean_t force, boolean_t heal, boolean_t resumable,
+    boolean_t clonedup, int input_fd,
     dmu_replay_record_t *begin_record, uint64_t *read_bytes,
-    uint64_t *errflags, nvlist_t **errors)
+    uint64_t *errflags, uint64_t *cd_cloned, uint64_t *cd_saved,
+    uint64_t *cd_skip, int *cd_err, nvlist_t **errors)
 {
 	dmu_recv_cookie_t drc;
 	int error = 0;
@@ -5946,6 +5948,46 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 		zvol_state_handle_t *zv = NULL;
 		dsl_clonedup_t *dy;
 
+		/*
+		 * The pass runs ahead of the yield below.  Inside it,
+		 * an apply that starts on another pool could wait for
+		 * the whole pass.
+		 */
+		if (clonedup) {
+			uint64_t cloned = 0;
+			uint64_t saved = 0;
+			uint64_t skip = ZFS_CLONEDUP_SKIP_NONE;
+			int cerr = SET_ERROR(ENOTSUP);
+
+			if (drc.drc_heal) {
+				skip = ZFS_CLONEDUP_SKIP_HEAL;
+			} else if (drc.drc_raw) {
+				skip = ZFS_CLONEDUP_SKIP_RAW;
+			} else {
+				cerr = dsl_clonedup_recv(
+				    drc.drc_ds->ds_dir->dd_pool,
+				    drc.drc_ds, &cloned,
+				    &saved, &skip);
+			}
+			if (skip != ZFS_CLONEDUP_SKIP_NONE) {
+				zfs_dbgmsg("clonedup: receive into "
+				    "%s: pass skipped, err %d, "
+				    "reason %llu", tofs, cerr,
+				    (u_longlong_t)skip);
+			} else if (cerr != 0) {
+				zfs_dbgmsg("clonedup: receive into "
+				    "%s: pass ended, err %d", tofs,
+				    cerr);
+			}
+			if (cd_cloned != NULL)
+				*cd_cloned = cloned;
+			if (cd_saved != NULL)
+				*cd_saved = saved;
+			if (cd_skip != NULL)
+				*cd_skip = skip;
+			if (cd_err != NULL)
+				*cd_err = cerr;
+		}
 		dy = dsl_clonedup_yield_begin_name(tofs);
 		if (getzfsvfs(tofs, &zfsvfs) == 0) {
 			/* online recv */
@@ -6190,8 +6232,9 @@ zfs_ioc_recv(zfs_cmd_t *zc)
 	begin_record.drr_u.drr_begin = zc->zc_begin_record;
 
 	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvdprops, localprops,
-	    NULL, zc->zc_guid, B_FALSE, B_FALSE, zc->zc_cookie, &begin_record,
-	    &zc->zc_cookie, &zc->zc_obj, &errors);
+	    NULL, zc->zc_guid, B_FALSE, B_FALSE, B_FALSE,
+	    zc->zc_cookie, &begin_record, &zc->zc_cookie,
+	    &zc->zc_obj, NULL, NULL, NULL, NULL, &errors);
 
 	/*
 	 * Now that all props, initial and delayed, are set, report the prop
@@ -6229,6 +6272,8 @@ out:
  *     (optional) "force" -> force flag (value ignored)
  *     (optional) "heal" -> use send stream to heal data corruption
  *     (optional) "resumable" -> resumable flag (value ignored)
+ *     (optional) "clonedup" -> (value ignored)
+ *         presence runs a clonedup pass on the received blocks
  *     (optional) "cleanup_fd" -> unused
  *     (optional) "action_handle" -> unused
  *     (optional) "hidden_args" -> { "wkeydata" -> value }
@@ -6237,6 +6282,13 @@ out:
  * outnvl: {
  *     "read_bytes" -> number of bytes read
  *     "error_flags" -> zprop_errflags_t
+ *     (optional) "clonedup_cloned" -> blocks the pass cloned
+ *     (optional) "clonedup_saved" -> allocated bytes the pass saved
+ *         both present when innvl has "clonedup"
+ *     (optional) "clonedup_skip_reason" -> zfs_clonedup_skip_t
+ *         present when the pass did not run
+ *     (optional) "clonedup_errno" -> errno of a pass that did not
+ *         run or that ended early
  *     "errors" -> error for each unapplied received property (nvlist)
  * }
  */
@@ -6250,6 +6302,7 @@ static const zfs_ioc_key_t zfs_keys_recv_new[] = {
 	{"force",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"heal",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"resumable",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"clonedup",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"cleanup_fd",		DATA_TYPE_INT32,	ZK_OPTIONAL},
 	{"action_handle",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{"hidden_args",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
@@ -6270,6 +6323,11 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	char tofs[ZFS_MAX_DATASET_NAME_LEN];
 	boolean_t force;
 	boolean_t heal;
+	boolean_t clonedup;
+	uint64_t cd_cloned = 0;
+	uint64_t cd_saved = 0;
+	uint64_t cd_skip = 0;
+	int cd_err = 0;
 	boolean_t resumable;
 	uint64_t read_bytes = 0;
 	uint64_t errflags = 0;
@@ -6302,6 +6360,7 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	force = nvlist_exists(innvl, "force");
 	heal = nvlist_exists(innvl, "heal");
 	resumable = nvlist_exists(innvl, "resumable");
+	clonedup = nvlist_exists(innvl, "clonedup");
 
 	/* we still use "props" here for backwards compatibility */
 	error = nvlist_lookup_nvlist(innvl, "props", &recvprops);
@@ -6317,11 +6376,26 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		goto out;
 
 	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvprops, localprops,
-	    hidden_args, force, heal, resumable, input_fd, begin_record,
-	    &read_bytes, &errflags, &errors);
+	    hidden_args, force, heal, resumable, clonedup,
+	    input_fd, begin_record, &read_bytes, &errflags,
+	    &cd_cloned, &cd_saved, &cd_skip, &cd_err, &errors);
 
 	fnvlist_add_uint64(outnvl, "read_bytes", read_bytes);
 	fnvlist_add_uint64(outnvl, "error_flags", errflags);
+	if (clonedup) {
+		fnvlist_add_uint64(outnvl, "clonedup_cloned",
+		    cd_cloned);
+		fnvlist_add_uint64(outnvl, "clonedup_saved",
+		    cd_saved);
+		if (cd_skip != 0) {
+			fnvlist_add_uint64(outnvl,
+			    "clonedup_skip_reason", cd_skip);
+		}
+		if (cd_err != 0) {
+			fnvlist_add_uint64(outnvl,
+			    "clonedup_errno", cd_err);
+		}
+	}
 	fnvlist_add_nvlist(outnvl, "errors", errors);
 
 out:

@@ -938,6 +938,9 @@ typedef struct recvflags {
 
 	/* use this recv to check (and heal if needed) an existing snapshot */
 	boolean_t heal;
+
+	/* clonedup received blocks before taking the snapshot (-k) */
+	boolean_t clonedup;
 } recvflags_t;
 
 _LIBZFS_H int zfs_receive(libzfs_handle_t *, const char *, nvlist_t *,

@@ -327,7 +327,7 @@ static const char *const dsl_clonedup_kstat_names[DCK_NUM] = {
 	"dst_mounted", "dst_zvol", "dst_owned", "batches",
 	"key_collisions", "cksum_collisions",
 	"mem_peak", "canceled_runs", "walk_resumes",
-	"count_walks", "filter_dropped", "filter_bytes",
+	"count_walks", "filter_dropped", "filter_bytes", "recv_runs",
 };
 
 #define	DCL_BUMP(dcl, id, n)	wmsum_add(&(dcl)->dcl_wsums[id], (n))
@@ -616,6 +616,8 @@ dsl_clonedup_sync_state(dsl_clonedup_t *dcl, dmu_tx_t *tx)
 	dsl_clonedup_phys_t *phys;
 	boolean_t moved;
 
+	if (dcl->dcl_recv_os != NULL)
+		return;
 	ASSERT(dmu_tx_is_syncing(tx));
 	/* most txgs of a run move nothing worth a write */
 	mutex_enter(&dcl->dcl_lock);
@@ -847,7 +849,9 @@ dsl_clonedup_index_create(dsl_clonedup_t *dcl)
 	dcl->dcl_take_birth = 0;
 	dcl->dcl_kept_birth = 0;
 	dcl->dcl_apply_shared = 0;
-	dcl->dcl_apply_total = 0;
+	/* status shows the last run's total during a receive */
+	if (dcl->dcl_recv_os == NULL)
+		dcl->dcl_apply_total = 0;
 	dcl->dcl_nentries = 0;
 	dcl->dcl_nsrc = 0;
 	dcl->dcl_nrepeat = 0;
@@ -1594,10 +1598,10 @@ dsl_clonedup_filter_prepare(dsl_pool_t *dp, uint64_t flags)
 	*saved = dcl->dcl_phys;
 	mutex_exit(&dcl->dcl_lock);
 	/*
-	 * dsl_scan() calls here only while no scan runs.  A run that
-	 * started since holds memory under the same cap, and a filter
-	 * allocated here would sit on top of it, so this run goes
-	 * without one.
+	 * dsl_scan() calls here only when no scan and no receive
+	 * pass runs.  One that started since holds memory under the
+	 * same cap, and a filter allocated here would sit on top of
+	 * it, so this run goes without one.
 	 */
 	if (saved->dclp_state != DSS_SCANNING &&
 	    dsl_clonedup_filter_plan(dcl, saved, min_txg, &n, &pct))
@@ -2090,6 +2094,7 @@ dsl_clonedup_dscache_init(dsl_clonedup_worker_t *w)
 	    offsetof(dsl_clonedup_dscache_t, dc_node));
 	w->dcw_dscache_txg = 0;
 	w->dcw_dscache_ready = B_TRUE;
+	w->dcw_dscache_owner = curthread;
 }
 
 static void
@@ -2100,6 +2105,7 @@ dsl_clonedup_dscache_fini(dsl_clonedup_worker_t *w)
 	dsl_clonedup_dscache_vacate(w);
 	avl_destroy(&w->dcw_dscache);
 	w->dcw_dscache_ready = B_FALSE;
+	w->dcw_dscache_owner = NULL;
 }
 
 /* Does the live bp still name the block the index recorded? */
@@ -3405,6 +3411,7 @@ dsl_clonedup_ds_info(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 
 	if (!w->dcw_dscache_ready)
 		return (dsl_clonedup_ds_info_read(dp, dsobj, di));
+	ASSERT3P(w->dcw_dscache_owner, ==, curthread);
 
 	if (w->dcw_dscache_txg != txg) {
 		dsl_clonedup_dscache_vacate(w);
@@ -3428,11 +3435,12 @@ dsl_clonedup_ds_info(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 }
 
 /*
- * Pools whose apply can hold a dataset, from the start of
+ * Pools whose apply thread can hold a dataset, from the start of
  * dsl_clonedup_apply_groups() until it has let go of everything,
  * and operations that began while there were none.  Such an
  * operation pauses no pool, and an apply of its pool that starts
- * before it ends waits for it, see dsl_clonedup_yield_idle().
+ * before it ends waits for it, see dsl_clonedup_yield_idle().  A
+ * receive's pass is not counted, see dsl_clonedup_yield_pending().
  */
 static uint64_t dsl_clonedup_appliers;
 static uint64_t dsl_clonedup_unpaused;
@@ -3469,13 +3477,21 @@ dsl_clonedup_idle_held(dsl_clonedup_t *dcl)
  * thread's own txg waits push txgs through in milliseconds on a
  * quiet pool.  An owner that holds a lock the thread could need to
  * let go cannot wait, and uses dsl_clonedup_yield_nudge() instead.
+ * A receive's pass holds only the dataset its receive owns, which
+ * none of those operations can take from the receive, so the pass
+ * neither makes them wait nor waits out their pauses.  A nudge sets
+ * no lease while a pass runs, see dsl_clonedup_yield_nudge().
  */
 static boolean_t
 dsl_clonedup_yield_pending(dsl_clonedup_t *dcl)
 {
-	return (atomic_load_32(&dcl->dcl_yield_pause) != 0 ||
-	    dsl_clonedup_idle_held(dcl) ||
-	    ddi_get_lbolt64() < (int64_t)atomic_load_64(
+	boolean_t pass = dcl->dcl_recv_os != NULL;
+
+	if (!pass && atomic_load_32(&dcl->dcl_yield_pause) != 0)
+		return (B_TRUE);
+	if (!pass && dsl_clonedup_idle_held(dcl))
+		return (B_TRUE);
+	return (ddi_get_lbolt64() < (int64_t)atomic_load_64(
 	    (volatile uint64_t *)&dcl->dcl_yield_lease));
 }
 
@@ -3502,6 +3518,10 @@ dsl_clonedup_stop(dsl_clonedup_t *dcl, zthr_t *zthr)
 {
 	if (atomic_load_32(&dcl->dcl_apply_stop))
 		return (B_TRUE);
+	if (zthr == NULL && issig()) {
+		atomic_store_32(&dcl->dcl_apply_stop, B_TRUE);
+		return (B_TRUE);
+	}
 	if (zthr == NULL || !zthr_iscurthread(zthr) ||
 	    !zthr_iscancelled(zthr))
 		return (B_FALSE);
@@ -3523,10 +3543,13 @@ dsl_clonedup_hold_begin(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 
 	mutex_enter(&dcl->dcl_yield_lock);
 	while (dsl_clonedup_yield_pending(dcl)) {
-		if (dsl_clonedup_stop(dcl, dcl->dcl_zthr)) {
-			mutex_exit(&dcl->dcl_yield_lock);
+		/* issig() can stop this thread, so drop the lock */
+		mutex_exit(&dcl->dcl_yield_lock);
+		if (dsl_clonedup_stop(dcl, dcl->dcl_zthr))
 			return (SET_ERROR(EINTR));
-		}
+		mutex_enter(&dcl->dcl_yield_lock);
+		if (!dsl_clonedup_yield_pending(dcl))
+			break;
 		if (w->dcw_held_src != 0 ||
 		    w->dcw_held_dst != 0) {
 			mutex_exit(&dcl->dcl_yield_lock);
@@ -3603,6 +3626,8 @@ static const char dsl_clonedup_yield_tag[] = "clonedup yield";
  * dsl_clonedup_yield_end().  Until then a reference of the pause's
  * own keeps the pool from being exported, so the end reaches the same
  * pause.  NULL is a pool with no clonedup state and nothing to end.
+ * A receive's pass is not waited for, see
+ * dsl_clonedup_yield_pending().
  */
 dsl_clonedup_t *
 dsl_clonedup_yield_begin(spa_t *spa)
@@ -3617,7 +3642,7 @@ dsl_clonedup_yield_begin(spa_t *spa)
 	spa_open_ref(spa, dsl_clonedup_yield_tag);
 	mutex_enter(&dcl->dcl_yield_lock);
 	atomic_inc_32(&dcl->dcl_yield_pause);
-	if (!dsl_clonedup_any_held(dcl)) {
+	if (dcl->dcl_recv_os != NULL || !dsl_clonedup_any_held(dcl)) {
 		mutex_exit(&dcl->dcl_yield_lock);
 		return (dcl);
 	}
@@ -3723,7 +3748,9 @@ dsl_clonedup_yield_begin_name(const char *name)
  * as the dataset stays busy.  B_TRUE says a worker still holds a
  * dataset, so a retry can succeed.  After
  * zfs_clonedup_yield_timeout_ms of nudges the answer is B_FALSE, as
- * for a yield that times out.
+ * for a yield that times out.  While a receive's pass runs, the
+ * answer is B_FALSE and no lease is set, see
+ * dsl_clonedup_yield_pending().
  */
 boolean_t
 dsl_clonedup_yield_nudge(spa_t *spa)
@@ -3741,7 +3768,8 @@ dsl_clonedup_yield_nudge(spa_t *spa)
 	lapsed = now >= dcl->dcl_yield_lease;
 	if (lapsed)
 		dcl->dcl_yield_since = now;
-	held = dsl_clonedup_any_held(dcl) &&
+	held = dcl->dcl_recv_os == NULL &&
+	    dsl_clonedup_any_held(dcl) &&
 	    now - dcl->dcl_yield_since <
 	    MSEC_TO_TICK(zfs_clonedup_yield_timeout_ms);
 	if (held) {
@@ -4121,6 +4149,10 @@ dsl_clonedup_dst_hold(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 	for (tries = 0; ; ) {
 		if (b->dcb_ndst > 0) {
 			err = zfs_clonedup_dst_share(b->dcb_dsts[0],
+			    object, &w->dcw_dst);
+		} else if (dcl->dcl_recv_os != NULL &&
+		    dsobj == dcl->dcl_recv_dsobj) {
+			err = zfs_clonedup_dst_wrap(dcl->dcl_recv_os,
 			    object, &w->dcw_dst);
 		} else if (dsl_clonedup_sibling_src(dcl, w, dsobj)) {
 			err = SET_ERROR(EALREADY);
@@ -4970,8 +5002,9 @@ dsl_clonedup_punch_one(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 		st->s_stale++;
 		return;
 	}
-	if (di.di_snapshot || di.di_inconsistent ||
-	    di.di_mode != ZFS_CLONEDUP_ON) {
+	if (di.di_snapshot || di.di_mode != ZFS_CLONEDUP_ON ||
+	    (di.di_inconsistent &&
+	    sl->l_objset != dcl->dcl_recv_dsobj)) {
 		st->s_policy++;
 		return;
 	}
@@ -6635,7 +6668,8 @@ redo:
 			}
 		}
 		if (di.di_snapshot || di.di_mode != ZFS_CLONEDUP_ON ||
-		    di.di_inconsistent) {
+		    (di.di_inconsistent &&
+		    dsobj != dcl->dcl_recv_dsobj)) {
 			st.s_policy++;
 			continue;
 		}
@@ -7206,9 +7240,9 @@ dsl_clonedup_order_index(dsl_clonedup_t *dcl,
 	 * here outlives the iteration.
 	 */
 	buf = kmem_alloc(bufmax * sizeof (*buf), KM_SLEEP);
-	/* the pass sets the total when it is done */
+	/* set when done, but a receive's pass keeps the last run's */
 	mutex_enter(&dcl->dcl_lock);
-	if (w->dcw_gen == dcl->dcl_gen)
+	if (w->dcw_gen == dcl->dcl_gen && dcl->dcl_recv_os == NULL)
 		dcl->dcl_apply_total = 0;
 	mutex_exit(&dcl->dcl_lock);
 	while (!dsl_clonedup_stop(dcl, zthr) &&
@@ -7234,7 +7268,7 @@ dsl_clonedup_order_index(dsl_clonedup_t *dcl,
 		dcl->dcl_apply_ready = dcl->dcl_index_active &&
 		    avl_numnodes(&dcl->dcl_index) == 0;
 		/* only destinations are left, and none has applied */
-		if (dcl->dcl_apply_ready)
+		if (dcl->dcl_apply_ready && dcl->dcl_recv_os == NULL)
 			dcl->dcl_apply_total = dcl->dcl_nentries;
 		if (dcl->dcl_apply_ready &&
 		    dcl->dcl_apply_shared != 0) {
@@ -7557,7 +7591,9 @@ dsl_clonedup_apply_ordered(dsl_clonedup_t *dcl,
 	/* dcl_w outlives an apply, so forget its busy dataset */
 	w->dcw_busy_dst = 0;
 	while (!dsl_clonedup_stop(dcl, zthr)) {
-		if (dsl_scan_is_paused_scrub(dp->dp_scan) ||
+		/* a pause is the run's; a receive's pass has none */
+		if ((dcl->dcl_recv_os == NULL &&
+		    dsl_scan_is_paused_scrub(dp->dp_scan)) ||
 		    !zfs_clonedup_apply_enabled ||
 		    !zfs_clonedup_bclone_enabled())
 			break;
@@ -7632,7 +7668,12 @@ dsl_clonedup_apply_check(void *arg, zthr_t *zthr)
 		return (B_FALSE);
 
 	mutex_enter(&dcl->dcl_lock);
-	work = dcl->dcl_phys.dclp_state == DSS_SCANNING &&
+	/*
+	 * A receive drives the apply itself, on the same worker, so
+	 * the thread must stay out of it until dcl_recv_os is clear.
+	 */
+	work = dcl->dcl_recv_os == NULL &&
+	    dcl->dcl_phys.dclp_state == DSS_SCANNING &&
 	    dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_APPLY &&
 	    dcl->dcl_index_active && (dcl->dcl_nentries > 0 ||
 	    !avl_is_empty(&dcl->dcl_punch));
@@ -7766,8 +7807,10 @@ dsl_clonedup_apply_groups(dsl_clonedup_t *dcl,
     dsl_clonedup_worker_t *w, zthr_t *zthr)
 {
 	/* see dsl_clonedup_yield_idle() */
-	atomic_inc_64(&dsl_clonedup_appliers);
-	membar_sync();
+	if (zthr != NULL) {
+		atomic_inc_64(&dsl_clonedup_appliers);
+		membar_sync();
+	}
 	dsl_clonedup_batch_init(dcl, w);
 	dsl_clonedup_dscache_init(w);
 	if (!dcl->dcl_apply_ready)
@@ -7779,7 +7822,8 @@ dsl_clonedup_apply_groups(dsl_clonedup_t *dcl,
 	dsl_clonedup_batch_fini(w);
 	dsl_clonedup_dst_rele(dcl, w);
 	dsl_clonedup_src_rele(dcl, w);
-	atomic_dec_64(&dsl_clonedup_appliers);
+	if (zthr != NULL)
+		atomic_dec_64(&dsl_clonedup_appliers);
 }
 
 void
@@ -7790,7 +7834,7 @@ dsl_clonedup_apply_thread(void *arg, zthr_t *zthr)
 	dsl_clonedup_t *dcl = dp->dp_clonedup;
 
 	mutex_enter(&dcl->dcl_lock);
-	if (!dcl->dcl_index_active ||
+	if (dcl->dcl_recv_os != NULL || !dcl->dcl_index_active ||
 	    dcl->dcl_phys.dclp_phase != POOL_CLONEDUP_APPLY) {
 		mutex_exit(&dcl->dcl_lock);
 		return;
@@ -7804,6 +7848,297 @@ dsl_clonedup_apply_thread(void *arg, zthr_t *zthr)
 	mutex_enter(&dcl->dcl_lock);
 	dcl->dcl_zthr = NULL;
 	mutex_exit(&dcl->dcl_lock);
+}
+
+/*
+ * The pass a receive runs between its last record and its snapshot.
+ * Only the blocks the receive wrote are indexed, and they are cloned
+ * onto each other.  The receive owns the dataset, so no handle
+ * is opened for it, and the pass holds no other: it does not count
+ * as an applier and waits for no other operation's pause, see
+ * dsl_clonedup_yield_pending().  The pass runs before its receive
+ * asks the apply to yield.  The index walk reads the dataset's
+ * on-disk tree, which names the received blocks only once they have
+ * synced.  Nothing here reaches the disk but the clones and the
+ * holes of all-zero blocks: the pool-wide record is saved and put
+ * back, and status reports the saved copy until then.
+ */
+typedef struct dsl_clonedup_recv_arg {
+	dsl_clonedup_t		*ra_dcl;
+} dsl_clonedup_recv_arg_t;
+
+/*
+ * dsl_clonedup_bp_eligible() for the receive walks, which run in open
+ * context with no config lock held.
+ */
+static boolean_t
+dsl_clonedup_recv_eligible(spa_t *spa, const blkptr_t *bp,
+    const dnode_phys_t *dnp, const zbookmark_phys_t *zb,
+    uint8_t *flagsp)
+{
+	boolean_t ok;
+
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	ok = dsl_clonedup_bp_eligible(spa, bp, dnp, zb, flagsp);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+	return (ok);
+}
+
+/*
+ * dsl_clonedup_wanted() for the receive walks, asked before the
+ * config lock and the BRT lookup.  The index walk visits only blocks
+ * born inside the window, so the partition is the one test left.
+ * Only the pass's own thread changes it.
+ */
+static boolean_t
+dsl_clonedup_recv_wanted(dsl_clonedup_t *dcl, const blkptr_t *bp)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	return (dsl_clonedup_partition_of(dsl_clonedup_bp_key(bp),
+	    p->dclp_partition_shift) == p->dclp_partition);
+}
+
+static int
+dsl_clonedup_recv_index_cb(spa_t *spa, zilog_t *zilog,
+    const blkptr_t *bp, const zbookmark_phys_t *zb,
+    const dnode_phys_t *dnp, void *arg)
+{
+	(void) zilog;
+	dsl_clonedup_recv_arg_t *ra = arg;
+	uint8_t flags = 0;
+
+	if (issig())
+		return (SET_ERROR(EINTR));
+	if (bp == NULL || !dsl_clonedup_recv_wanted(ra->ra_dcl, bp) ||
+	    !dsl_clonedup_recv_eligible(spa, bp, dnp, zb, &flags))
+		return (0);
+	if (brt_maybe_exists(spa, bp))
+		flags |= DCE_F_MAYBE_SHARED;
+	dsl_clonedup_visit(ra->ra_dcl, bp, zb, dnp, flags);
+	return (0);
+}
+
+/* In syncing context, so a scan's setup cannot come in between. */
+static int
+dsl_clonedup_recv_claim_check(void *arg, dmu_tx_t *tx)
+{
+	(void) arg;
+	dsl_pool_t *dp = dmu_tx_pool(tx);
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	int err = 0;
+
+	if (dsl_scan_clonedup_scanning(dp))
+		return (SET_ERROR(EBUSY));
+	mutex_enter(&dcl->dcl_lock);
+	if (dcl->dcl_index_active || dcl->dcl_recv_os != NULL ||
+	    dcl->dcl_zthr != NULL)
+		err = SET_ERROR(EBUSY);
+	mutex_exit(&dcl->dcl_lock);
+	return (err);
+}
+
+static void
+dsl_clonedup_recv_claim_sync(void *arg, dmu_tx_t *tx)
+{
+	objset_t *os = arg;
+	dsl_clonedup_t *dcl = dmu_tx_pool(tx)->dp_clonedup;
+
+	mutex_enter(&dcl->dcl_lock);
+	dcl->dcl_recv_os = os;
+	dcl->dcl_recv_dsobj = dmu_objset_id(os);
+	mutex_exit(&dcl->dcl_lock);
+}
+
+boolean_t
+dsl_clonedup_recv_active(dsl_pool_t *dp)
+{
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	boolean_t active;
+
+	if (dcl == NULL)
+		return (B_FALSE);
+	mutex_enter(&dcl->dcl_lock);
+	active = dcl->dcl_recv_os != NULL;
+	mutex_exit(&dcl->dcl_lock);
+	return (active);
+}
+
+/* Why the pass cannot run, or ZFS_CLONEDUP_SKIP_NONE. */
+static uint64_t
+dsl_clonedup_recv_skip(dsl_pool_t *dp, objset_t *os,
+    const dsl_clonedup_dsinfo_t *di)
+{
+	if (!spa_feature_is_enabled(dp->dp_spa,
+	    SPA_FEATURE_BLOCK_CLONING))
+		return (ZFS_CLONEDUP_SKIP_FEATURE);
+	if (!zfs_clonedup_bclone_enabled())
+		return (ZFS_CLONEDUP_SKIP_BCLONE);
+	if (!zfs_clonedup_apply_enabled)
+		return (ZFS_CLONEDUP_SKIP_APPLY);
+	if (os->os_encrypted)
+		return (ZFS_CLONEDUP_SKIP_ENCRYPTED);
+	if (di->di_mode == ZFS_CLONEDUP_OFF)
+		return (ZFS_CLONEDUP_SKIP_OFF);
+	/* the apply refuses every destination under source */
+	if (di->di_mode == ZFS_CLONEDUP_SOURCE)
+		return (ZFS_CLONEDUP_SKIP_SOURCE);
+	return (ZFS_CLONEDUP_SKIP_NONE);
+}
+
+/*
+ * *skipp says why the pass did not start, and is
+ * ZFS_CLONEDUP_SKIP_NONE once it has.  An error after that ended the
+ * pass early, and the counts are what it reached.
+ */
+int
+dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
+    uint64_t *clonedp, uint64_t *savedp, uint64_t *skipp)
+{
+	dsl_clonedup_t *dcl = dp->dp_clonedup;
+	spa_t *spa = dp->dp_spa;
+	dsl_clonedup_phys_t *saved;
+	dsl_clonedup_phys_t *p;
+	dsl_clonedup_recv_arg_t ra;
+	dsl_clonedup_dsinfo_t di;
+	dsl_clonedup_next_t next;
+	objset_t *os;
+	uint64_t min_txg;
+	uint64_t unused;
+	uint64_t part;
+	uint64_t txg;
+	int err;
+
+	*clonedp = 0;
+	*savedp = 0;
+	*skipp = ZFS_CLONEDUP_SKIP_ERROR;
+	if (dcl == NULL)
+		return (SET_ERROR(ENOTSUP));
+	dsl_pool_config_enter(dp, FTAG);
+	err = dmu_objset_from_ds(ds, &os);
+	dsl_pool_config_exit(dp, FTAG);
+	if (err == 0)
+		err = dsl_clonedup_ds_info_read(dp, ds->ds_object,
+		    &di);
+	if (err != 0)
+		return (err);
+	*skipp = dsl_clonedup_recv_skip(dp, os, &di);
+	if (*skipp != ZFS_CLONEDUP_SKIP_NONE)
+		return (SET_ERROR(ENOTSUP));
+	err = dsl_sync_task(spa_name(spa),
+	    dsl_clonedup_recv_claim_check,
+	    dsl_clonedup_recv_claim_sync, os, 0,
+	    ZFS_SPACE_CHECK_NONE);
+	if (err != 0) {
+		*skipp = err == EBUSY ? ZFS_CLONEDUP_SKIP_BUSY :
+		    ZFS_CLONEDUP_SKIP_ERROR;
+		return (err);
+	}
+	*skipp = ZFS_CLONEDUP_SKIP_NONE;
+
+	saved = kmem_alloc(sizeof (*saved), KM_SLEEP);
+	mutex_enter(&dcl->dcl_lock);
+	p = &dcl->dcl_phys;
+	*saved = *p;
+	dcl->dcl_recv_saved = saved;
+	min_txg = dsl_dataset_phys(ds)->ds_creation_txg - 1;
+	memset(p, 0, sizeof (*p));
+	p->dclp_version = DSL_CLONEDUP_PHYS_VERSION;
+	p->dclp_last_txg = saved->dclp_last_txg;
+	p->dclp_state = DSS_SCANNING;
+	p->dclp_phase = POOL_CLONEDUP_INDEX;
+	p->dclp_min_txg = min_txg;
+	p->dclp_max_txg = spa_last_synced_txg(spa);
+	p->dclp_start_time = gethrestime_sec();
+	dcl->dcl_w.dcw_group_src_valid = B_FALSE;
+	dcl->dcl_dbg_left = 16;
+	DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+	dsl_clonedup_index_create(dcl);
+	mutex_exit(&dcl->dcl_lock);
+	DCL_BUMP(dcl, DCK_RECV_RUNS, 1);
+
+	memset(&ra, 0, sizeof (ra));
+	ra.ra_dcl = dcl;
+	for (;;) {
+		/* as dsl_scan_visitds() holds it to visit a root */
+		rrw_enter(&ds->ds_bp_rwlock, RW_READER, FTAG);
+		err = traverse_dataset(ds, min_txg,
+		    TRAVERSE_PRE | TRAVERSE_PREFETCH_METADATA,
+		    dsl_clonedup_recv_index_cb, &ra);
+		rrw_exit(&ds->ds_bp_rwlock, FTAG);
+		if (err != 0)
+			break;
+		mutex_enter(&dcl->dcl_lock);
+		if (dcl->dcl_nentries == 0) {
+			next = dsl_clonedup_partition_done_locked(dcl,
+			    &unused);
+			mutex_exit(&dcl->dcl_lock);
+			if (next == DCLN_WALK)
+				continue;
+			break;
+		}
+		p->dclp_phase = POOL_CLONEDUP_APPLY;
+		dcl->dcl_w.dcw_gen = dcl->dcl_gen;
+		atomic_store_32(&dcl->dcl_apply_stop, B_FALSE);
+		mutex_exit(&dcl->dcl_lock);
+		dsl_clonedup_apply_groups(dcl, &dcl->dcl_w, NULL);
+		if (atomic_load_32(&dcl->dcl_apply_stop)) {
+			err = SET_ERROR(EINTR);
+			break;
+		}
+
+		mutex_enter(&dcl->dcl_lock);
+		/* switched off before it was done */
+		if (dcl->dcl_nentries != 0 ||
+		    !avl_is_empty(&dcl->dcl_punch)) {
+			mutex_exit(&dcl->dcl_lock);
+			err = SET_ERROR(ECANCELED);
+			break;
+		}
+		next = dsl_clonedup_partition_done_locked(dcl,
+		    &unused);
+		part = p->dclp_partition;
+		txg = dcl->dcl_apply_txg;
+		mutex_exit(&dcl->dcl_lock);
+		if (next != DCLN_WALK)
+			break;
+		/*
+		 * The next walk reads the dataset's tree from disk.
+		 * The clones rewrote part of it, and their txg frees
+		 * the blocks they replaced when it syncs.  A walk
+		 * that starts first can reach those blocks after
+		 * other writes have reused them, so wait for that
+		 * txg.
+		 */
+		err = txg_wait_synced_flags(dp, txg, TXG_WAIT_SIGNAL);
+		if (err != 0)
+			break;
+		zfs_dbgmsg("clonedup: partition %llu of the receive "
+		    "into %llu on %s walks at synced txg %llu, "
+		    "clones in txg %llu", (u_longlong_t)part,
+		    (u_longlong_t)ds->ds_object, spa_name(spa),
+		    (u_longlong_t)spa_last_synced_txg(spa),
+		    (u_longlong_t)txg);
+	}
+
+	mutex_enter(&dcl->dcl_lock);
+	*clonedp = p->dclp_applied;
+	*savedp = p->dclp_bytes_saved + p->dclp_bytes_saved_snapheld;
+	zfs_dbgmsg("clonedup: receive into %llu on %s: %llu blocks "
+	    "indexed, %llu candidates, %llu cloned, %llu bytes, "
+	    "err %d",
+	    (u_longlong_t)ds->ds_object, spa_name(spa),
+	    (u_longlong_t)p->dclp_blocks_indexed,
+	    (u_longlong_t)p->dclp_candidates, (u_longlong_t)*clonedp,
+	    (u_longlong_t)*savedp, err);
+	dsl_clonedup_index_destroy(dcl);
+	*p = *saved;
+	dcl->dcl_recv_saved = NULL;
+	dcl->dcl_recv_os = NULL;
+	dcl->dcl_recv_dsobj = 0;
+	mutex_exit(&dcl->dcl_lock);
+	kmem_free(saved, sizeof (*saved));
+	return (err);
 }
 
 void

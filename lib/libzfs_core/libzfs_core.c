@@ -1072,11 +1072,14 @@ recv_read(int fd, void *buf, int ilen)
  * Non-Linux OpenZFS platforms have opted to modify the legacy interface.
  */
 static int
-recv_impl(const char *snapname, nvlist_t *recvdprops, nvlist_t *localprops,
-    uint8_t *wkeydata, uint_t wkeylen, const char *origin, boolean_t force,
-    boolean_t heal, boolean_t resumable, boolean_t raw, int input_fd,
-    const dmu_replay_record_t *begin_record, uint64_t *read_bytes,
-    uint64_t *errflags, nvlist_t **errors)
+recv_impl_ex(const char *snapname, nvlist_t *recvdprops,
+    nvlist_t *localprops, uint8_t *wkeydata, uint_t wkeylen,
+    const char *origin, boolean_t force, boolean_t heal,
+    boolean_t resumable, boolean_t raw, boolean_t clonedup,
+    int input_fd, const dmu_replay_record_t *begin_record,
+    uint64_t *read_bytes, uint64_t *errflags, uint64_t *cd_cloned,
+    uint64_t *cd_saved, int *cd_skipped, uint64_t *cd_skip_reason,
+    int *cd_error, nvlist_t **errors)
 {
 	dmu_replay_record_t drr;
 	char fsname[MAXPATHLEN];
@@ -1086,6 +1089,17 @@ recv_impl(const char *snapname, nvlist_t *recvdprops, nvlist_t *localprops,
 
 	ASSERT3S(g_refcount, >, 0);
 	VERIFY3S(g_fd, !=, -1);
+
+	if (cd_cloned != NULL)
+		*cd_cloned = 0;
+	if (cd_saved != NULL)
+		*cd_saved = 0;
+	if (cd_skipped != NULL)
+		*cd_skipped = 0;
+	if (cd_skip_reason != NULL)
+		*cd_skip_reason = 0;
+	if (cd_error != NULL)
+		*cd_error = 0;
 
 	/* Set 'fsname' to the name of containing filesystem */
 	(void) strlcpy(fsname, snapname, sizeof (fsname));
@@ -1128,8 +1142,11 @@ recv_impl(const char *snapname, nvlist_t *recvdprops, nvlist_t *localprops,
 
 	/*
 	 * All receives with a payload should use the new interface.
+	 * So must a clonedup receive, because the legacy interface
+	 * cannot carry the flag.
 	 */
-	if (resumable || heal || raw || wkeydata != NULL || payload) {
+	if (resumable || heal || raw || clonedup ||
+	    wkeydata != NULL || payload) {
 		nvlist_t *outnvl = NULL;
 		nvlist_t *innvl = fnvlist_alloc();
 
@@ -1172,11 +1189,39 @@ recv_impl(const char *snapname, nvlist_t *recvdprops, nvlist_t *localprops,
 		if (heal)
 			fnvlist_add_boolean(innvl, "heal");
 
+		if (clonedup)
+			fnvlist_add_boolean(innvl, "clonedup");
+
 		error = lzc_ioctl(ZFS_IOC_RECV_NEW, fsname, innvl, &outnvl);
 
 		if (error == 0 && read_bytes != NULL)
 			error = nvlist_lookup_uint64(outnvl, "read_bytes",
 			    read_bytes);
+
+		if (error == 0 && cd_cloned != NULL) {
+			(void) nvlist_lookup_uint64(outnvl,
+			    "clonedup_cloned", cd_cloned);
+		}
+		if (error == 0 && cd_saved != NULL) {
+			(void) nvlist_lookup_uint64(outnvl,
+			    "clonedup_saved", cd_saved);
+		}
+		if (error == 0) {
+			uint64_t reason = 0;
+			uint64_t v = 0;
+
+			(void) nvlist_lookup_uint64(outnvl,
+			    "clonedup_skip_reason", &reason);
+			(void) nvlist_lookup_uint64(outnvl,
+			    "clonedup_errno", &v);
+			if (cd_skip_reason != NULL)
+				*cd_skip_reason = reason;
+			/* skipped, or stopped early */
+			if (cd_skipped != NULL && reason != 0)
+				*cd_skipped = (int)v;
+			if (cd_error != NULL && reason == 0)
+				*cd_error = (int)v;
+		}
 
 		if (error == 0 && errflags != NULL)
 			error = nvlist_lookup_uint64(outnvl, "error_flags",
@@ -1272,6 +1317,49 @@ recv_impl(const char *snapname, nvlist_t *recvdprops, nvlist_t *localprops,
 	}
 
 	return (error);
+}
+
+static int
+recv_impl(const char *snapname, nvlist_t *recvdprops,
+    nvlist_t *localprops, uint8_t *wkeydata, uint_t wkeylen,
+    const char *origin, boolean_t force, boolean_t heal,
+    boolean_t resumable, boolean_t raw, int input_fd,
+    const dmu_replay_record_t *begin_record, uint64_t *read_bytes,
+    uint64_t *errflags, nvlist_t **errors)
+{
+	return (recv_impl_ex(snapname, recvdprops, localprops,
+	    wkeydata, wkeylen, origin, force, heal, resumable, raw,
+	    B_FALSE, input_fd, begin_record, read_bytes, errflags,
+	    NULL, NULL, NULL, NULL, NULL, errors));
+}
+
+/*
+ * Like lzc_receive_with_cmdprops, with a clonedup pass.  With
+ * 'clonedup' set, the kernel clones the received blocks onto each
+ * other before it takes the snapshot.
+ *
+ * 'cd_cloned' returns the blocks the pass cloned, and 'cd_saved' the
+ * space that saved, in allocated bytes, as zpool status counts it.
+ * A pass that did not run returns its errno in 'cd_skipped' and the
+ * zfs_clonedup_skip_t that says why in 'cd_skip_reason'.  A pass
+ * that ran and stopped before the end returns its errno in
+ * 'cd_error', and the counts are what it reached.  All five are
+ * zero unless the receive succeeded.
+ */
+int
+lzc_receive_with_clonedup(const char *snapname, nvlist_t *props,
+    nvlist_t *cmdprops, uint8_t *wkeydata, uint_t wkeylen,
+    const char *origin, boolean_t force, boolean_t resumable,
+    boolean_t raw, boolean_t clonedup, int input_fd,
+    const dmu_replay_record_t *begin_record,
+    uint64_t *read_bytes, uint64_t *errflags, uint64_t *cd_cloned,
+    uint64_t *cd_saved, int *cd_skipped, uint64_t *cd_skip_reason,
+    int *cd_error, nvlist_t **errors)
+{
+	return (recv_impl_ex(snapname, props, cmdprops, wkeydata,
+	    wkeylen, origin, force, B_FALSE, resumable, raw, clonedup,
+	    input_fd, begin_record, read_bytes, errflags, cd_cloned,
+	    cd_saved, cd_skipped, cd_skip_reason, cd_error, errors));
 }
 
 /*
