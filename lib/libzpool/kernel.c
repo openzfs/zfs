@@ -594,10 +594,11 @@ zfs_clonedup_dst_epbs(zfs_clonedup_dst_t *dst)
 
 void
 zfs_clonedup_dst_tx_hold(dmu_tx_t *tx, zfs_clonedup_dst_t *dst,
-    uint64_t blkid, uint64_t nb, uint64_t nclone, uint64_t blksz)
+    uint64_t blkid, uint64_t nb, uint64_t nclone, uint64_t blksz,
+    boolean_t punch)
 {
 	(void) tx, (void) dst, (void) blkid, (void) nb, (void) nclone,
-	    (void) blksz;
+	    (void) blksz, (void) punch;
 }
 
 int
@@ -615,11 +616,12 @@ int
 zfs_clonedup_dst_finish(zfs_clonedup_dst_t *dst, uint64_t blkid,
     const blkptr_t *dexp, objset_t *sos, uint64_t sobj,
     uint64_t sblkid, const blkptr_t *sexp, const blkptr_t *sval,
-    dmu_tx_t *tx, zfs_clonedup_result_t *resp)
+    boolean_t punch, dmu_tx_t *tx, zfs_clonedup_result_t *resp)
 {
 	(void) dst, (void) blkid, (void) dexp, (void) sos,
 	    (void) sobj;
-	(void) sblkid, (void) sexp, (void) sval, (void) tx;
+	(void) sblkid, (void) sexp, (void) sval, (void) punch,
+	    (void) tx;
 	*resp = ZCR_ERROR;
 	return (SET_ERROR(ENOTSUP));
 }
@@ -712,6 +714,21 @@ zfs_clonedup_held_wanted(zfs_clonedup_dst_t *dst,
 {
 	(void) dst, (void) pin;
 	return (B_FALSE);
+}
+
+int
+zfs_clonedup_dst_apply(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
+    zfs_clonedup_dst_t *dst, uint64_t blkid,
+    const blkptr_t *dexp, objset_t *sos, uint64_t sobj,
+    uint64_t sblkid, const blkptr_t *sexp, boolean_t punch,
+    boolean_t dryrun, zfs_clonedup_result_t *resp)
+{
+	(void) dcl, (void) w;
+	(void) dst, (void) blkid, (void) dexp, (void) sos,
+	    (void) sobj;
+	(void) sblkid, (void) sexp, (void) punch, (void) dryrun;
+	*resp = ZCR_ERROR;
+	return (SET_ERROR(ENOTSUP));
 }
 
 void

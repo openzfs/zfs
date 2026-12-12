@@ -775,10 +775,10 @@ tests = ['clonedup_all_pools', 'clonedup_bad_options',
     'clonedup_basic', 'clonedup_bclone_disabled',
     'clonedup_cksum_collision', 'clonedup_clone_destroy',
     'clonedup_cross_dataset', 'clonedup_destroy_during_apply',
-    'clonedup_dry_run', 'clonedup_dry_run_refusals',
-    'clonedup_events', 'clonedup_export_import',
-    'clonedup_feature_disabled', 'clonedup_full',
-    'clonedup_full_limit', 'clonedup_full_pool',
+    'clonedup_dry_run', 'clonedup_dry_run_punches',
+    'clonedup_dry_run_refusals', 'clonedup_events',
+    'clonedup_export_import', 'clonedup_feature_disabled',
+    'clonedup_full', 'clonedup_full_limit', 'clonedup_full_pool',
     'clonedup_full_tx_quota', 'clonedup_incremental',
     'clonedup_mount_during_apply', 'clonedup_pause_resume',
     'clonedup_pin_order', 'clonedup_policy_owned',
@@ -796,9 +796,10 @@ tests = ['clonedup_all_pools', 'clonedup_bad_options',
     'clonedup_unchanged_head', 'clonedup_unmounted_dst',
     'clonedup_verify_error', 'clonedup_verify_self_heal',
     'clonedup_yield_send', 'clonedup_yield_timeout',
-    'clonedup_zvol_dst', 'clonedup_zvol_open_yield',
-    'clonedup_zvol_property', 'clonedup_zvol_skips',
-    'clonedup_zvol_verify_stale']
+    'clonedup_zero_blocks', 'clonedup_zero_source',
+    'clonedup_zero_trusted', 'clonedup_zvol_dst',
+    'clonedup_zvol_open_yield', 'clonedup_zvol_property',
+    'clonedup_zvol_skips', 'clonedup_zvol_verify_stale']
 pre =
 post =
 tags = ['functional', 'clonedup']

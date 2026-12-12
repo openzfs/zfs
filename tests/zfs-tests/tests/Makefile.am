@@ -1723,6 +1723,7 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_cross_dataset.ksh \
 	functional/clonedup/clonedup_destroy_during_apply.ksh \
 	functional/clonedup/clonedup_dry_run.ksh \
+	functional/clonedup/clonedup_dry_run_punches.ksh \
 	functional/clonedup/clonedup_dry_run_refusals.ksh \
 	functional/clonedup/clonedup_events.ksh \
 	functional/clonedup/clonedup_export_import.ksh \
@@ -1766,6 +1767,9 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_verify_self_heal.ksh \
 	functional/clonedup/clonedup_yield_send.ksh \
 	functional/clonedup/clonedup_yield_timeout.ksh \
+	functional/clonedup/clonedup_zero_blocks.ksh \
+	functional/clonedup/clonedup_zero_source.ksh \
+	functional/clonedup/clonedup_zero_trusted.ksh \
 	functional/clonedup/clonedup_zvol_dst.ksh \
 	functional/clonedup/clonedup_zvol_excl.ksh \
 	functional/clonedup/clonedup_zvol_open_yield.ksh \
