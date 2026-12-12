@@ -114,10 +114,10 @@ for volsize in $VOLSIZES; do
 
 	log_note "Create a volume device of desired sizes: $volsize"
 	if ! str=$(zfs create -sV $volsize $TESTPOOL2/$TESTVOL 2>&1); then
-		if [[ is_32bit && \
-			$str == *${VOL_LIMIT_KEYWORD1}* || \
-			$str == *${VOL_LIMIT_KEYWORD2}* || \
-			$str == *${VOL_LIMIT_KEYWORD3}* ]]
+		if is_32bit && \
+		    [[ $str == *${VOL_LIMIT_KEYWORD1}* || \
+		    $str == *${VOL_LIMIT_KEYWORD2}* || \
+		    $str == *${VOL_LIMIT_KEYWORD3}* ]]
 		then
 			log_unsupported \
 				"Max volume size is 1TB on 32-bit systems."

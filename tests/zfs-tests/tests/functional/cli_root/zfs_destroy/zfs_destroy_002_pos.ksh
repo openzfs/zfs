@@ -63,7 +63,7 @@ if is_global_zone ; then
 	log_must zfs create -V $VOLSIZE $TESTPOOL/$TESTVOL
 
 	# Max volume size is 1TB on 32-bit systems
-	[[ is_32bit ]] && \
+	is_32bit && \
 		BIGVOLSIZE=1Tb
 	log_must zfs create -sV $BIGVOLSIZE $TESTPOOL/$TESTVOL1
 fi
