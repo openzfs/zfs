@@ -241,7 +241,7 @@ dmu_tx_count_write(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 	 * they are not aligned, i.e. if they are partial-block writes),
 	 * and all the level-1 blocks.
 	 */
-	if (dn->dn_maxblkid == 0) {
+	if (dnode_maxblkid(dn) == 0) {
 		if (off < dn->dn_datablksz &&
 		    (off > 0 || len < dn->dn_datablksz)) {
 			err = dmu_tx_check_ioerr(NULL, dn, 0, 0);
@@ -264,7 +264,7 @@ dmu_tx_count_write(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 
 		/* last level-0 block */
 		uint64_t end = (off + len - 1) >> dn->dn_datablkshift;
-		if (end != start && end <= dn->dn_maxblkid &&
+		if (end != start && end <= dnode_maxblkid(dn) &&
 		    P2PHASE(off + len, dn->dn_datablksz)) {
 			err = dmu_tx_check_ioerr(zio, dn, 0, end);
 			if (err != 0) {
@@ -310,7 +310,7 @@ dmu_tx_count_append(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 	 * to perform the append; first level-0 block (if not aligned, i.e.
 	 * if they are partial-block writes), no additional blocks are read.
 	 */
-	if (dn->dn_maxblkid == 0) {
+	if (dnode_maxblkid(dn) == 0) {
 		if (off < dn->dn_datablksz &&
 		    (off > 0 || len < dn->dn_datablksz)) {
 			err = dmu_tx_check_ioerr(NULL, dn, 0, 0);
@@ -437,10 +437,10 @@ dmu_tx_count_free(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 
 	ASSERT0(tx->tx_txg);
 
-	if (off >= (dn->dn_maxblkid + 1) * dn->dn_datablksz)
+	if (off >= (dnode_maxblkid(dn) + 1) * dn->dn_datablksz)
 		return;
 	if (len == DMU_OBJECT_END)
-		len = (dn->dn_maxblkid + 1) * dn->dn_datablksz - off;
+		len = (dnode_maxblkid(dn) + 1) * dn->dn_datablksz - off;
 
 	/*
 	 * For i/o error checking, we read the first and last level-0
@@ -635,7 +635,7 @@ dmu_tx_hold_zap_impl(dmu_tx_hold_t *txh, const char *name)
 
 	ASSERT3U(DMU_OT_BYTESWAP(dn->dn_type), ==, DMU_BSWAP_ZAP);
 
-	if (dn->dn_maxblkid == 0 || name == NULL) {
+	if (dnode_maxblkid(dn) == 0 || name == NULL) {
 		/*
 		 * This is a microzap (only one block), or we don't know
 		 * the name.  Check the first block for i/o errors.

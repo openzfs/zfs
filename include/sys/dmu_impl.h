@@ -74,7 +74,6 @@ extern "C" {
  *   	everything except dp_config_rwlock and os_obj_lock
  *   protects structure of dnode (eg. nlevels)
  *   	db_blkptr can change when syncing out change to nlevels
- *   	dn_maxblkid
  *   	dn_nlevels
  *   	dn_*blksz*
  *   	phys nlevels, maxblkid, physical blkptr_t's (?)
@@ -91,8 +90,8 @@ extern "C" {
  *	dbuf_hold_impl: hash_mutexes, db_mtx, dn_dbufs_mtx, dbuf_findbp()
  *	dnode_sync/w (increase_indirection): db_mtx (phys)
  *	dnode_set_blksz/w: dn_dbufs_mtx (dn_*blksz*)
- *	dnode_new_blkid/w: (dn_maxblkid)
- *	dnode_free_range/w: dn_dirty_mtx (dn_maxblkid)
+ *	dnode_new_blkid/w: (dn_nlevels; dn_maxblkid is atomic, see dnode.h)
+ *	dnode_free_range/w: dn_dirty_mtx
  *	dnode_next_offset: (phys)
  *
  * dn_dbufs_mtx
