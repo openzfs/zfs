@@ -366,6 +366,7 @@ struct dnode {
 
 	/* Not in dn_phys, but should be. set it after taking a hold */
 	dmu_object_type_t dn_storage_type;	/* type for storage class */
+	uint8_t dn_storage_copies;	/* level 0 copies, or 0 */
 };
 
 /*
@@ -451,6 +452,7 @@ void dnode_evict_bonus(dnode_t *dn);
 void dnode_free_interior_slots(dnode_t *dn);
 
 void dnode_set_storage_type(dnode_t *dn, dmu_object_type_t type);
+void dnode_set_storage_copies(dnode_t *dn, uint8_t copies);
 
 #define	DNODE_LEVEL_IS_CACHEABLE(_dn, _level)				\
 	((_dn)->dn_objset->os_primary_cache == ZFS_CACHE_ALL ||		\

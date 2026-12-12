@@ -5218,7 +5218,7 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		err = ioctl_err = lzc_receive_with_clonedup(destsnap,
 		    rcvprops, oxprops, wkeydata, wkeylen, origin,
 		    flags->force, flags->resumable, raw, B_TRUE,
-		    infd, drr_noswap,
+		    flags->clonedup_match, infd, drr_noswap,
 		    &read_bytes, &errflags, &cd_cloned, &cd_saved,
 		    &cd_skipped, &cd_reason, &cd_error, &prop_errors);
 	} else {

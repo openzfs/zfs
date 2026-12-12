@@ -2394,18 +2394,27 @@ working on a scrub between TXG flushes.
 Error blocks to be scrubbed in one txg.
 .
 .It Sy zfs_clonedup_scan_mem_max Ns = Ns Sy 0 Ns B Pq u64
-The most memory, in bytes, the clonedup index and the counting filter may
-use together.
-The filter takes at most half of it.
+The most memory, in bytes, that the clonedup index, the counting
+filter, what a run's lookups in the clonedup table keep, the records
+a walk of the whole pool keeps before it writes them to the pool, and
+the sends and receives that use the table may use together.
+The filter takes at most half of it, and the records of a walk of the
+whole pool take what the rest leaves, at least an eighth.
+What sends and receives keep of the table, their hints and the
+entries a receive adds take at most a quarter of it between them.
+Their caches of snapshots and their maps of guids have no limit of
+their own, and can hold every snapshot on the pool.
 Zero derives the limit the way a scrub sizes its queues, from
 .Sy zfs_scan_mem_lim_fact ,
 capped at a twentieth of the space the pool has allocated and floored at
 64 MiB.
-Each partition walks the pool's metadata again.
-A full run walks all of it each time, a quick run only what was written
-since
-.Sy last_clonedup_txg ,
-and a default run makes both walks.
+Each partition walks what was written since
+.Sy last_clonedup_txg
+again.
+A full run walks all of the pool's metadata for each partition, and so
+does a default run without a clonedup table.
+With one, a default run walks all of it at most once, unless memory or
+free space runs short, a read fails or the run restarts.
 .
 .It Sy zfs_clonedup_index_filter Ns = Ns Sy 2 Pq uint
 Whether to count keys in a pre-pass before the index walk, so the
@@ -2417,6 +2426,12 @@ is still 0.
 Any later default run also matches new blocks against older ones, which
 the pass does not count, so that run never takes the pass, whatever this
 is set to.
+A default run with the clonedup table and scope
+.Sy dups
+whose index needs more than one partition counts its new blocks in a
+walk of its own, whatever this is set to.
+That count drops no block from the index.
+It plans the run's partitions and its one walk of the whole pool.
 A run restarted after an export or import does not take it either, and
 neither does a run that replaces a running one.
 .Sy 0
@@ -2445,6 +2460,10 @@ bytes.
 A count whose slots would take more than half of the memory cap is reduced
 until they fit.
 Values from 1 to 15 are taken as 16, and values above 40 as 40.
+That count of a default run with the clonedup table ignores this and
+takes the largest filter that fits a quarter of
+.Sy zfs_clonedup_scan_mem_max ,
+and 16 KiB at least.
 .
 .It Sy zfs_clonedup_apply_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
 Run the clonedup apply thread.
@@ -2462,6 +2481,10 @@ A small pool or a low
 lowers that cap further, but not below 64 unless this value is lower.
 It also caps one take from the index, which holds at least 2 and at most
 1024 entries.
+In a receive's clone batch, the first clone hold of a transaction always goes
+in, and one hold counts at most 434688 bytes of memory.
+A further hold goes in only if the transaction's holds, with it, count no more
+than 131752 bytes for each clone the per-transaction cap allows.
 A transaction waits for the previous transaction group to sync.
 It skips the wait only when its source is a snapshot, its destination is not
 an open volume, no snapshot of the destination can still sync ahead of it, and
@@ -2499,6 +2522,45 @@ The pass holds the locks through the sleep as a reader, so reads of those
 blocks go on and writes wait.
 The sleep does not count toward the time the run sizes its next pass from.
 A sleep in progress ends early once it has lasted as long as a lowered value.
+Intended for use with the test suite to widen race windows.
+.
+.It Sy zfs_clonedup_table_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+Sleep this long before each write of the clonedup table that a run or a
+receive hands to syncing context, before the thread that writes a run's
+table frees the table state of a run that ended, and after each 1024 entries
+that a send reads into its in-core copy of the table.
+The pool's clonedup thread sleeps as long before each write of a base
+rewrite or a merge of the log.
+A sleep before a write ends early when the table work stops.
+A sleep in progress ends early once it has lasted as long as a lowered value.
+Intended for use with the test suite to widen race windows.
+.
+.It Sy zfs_clonedup_table_txg_bytes Ns = Ns Sy 33554432 Ns B Po 32 MiB Pc Pq u64
+The most bytes of clonedup table writes that one transaction group takes
+from a run, from a receive, or from the clonedup thread's rewrite of a
+range's base or merge of the log, counting each copy that the
+.Sy clonedup_table
+property asks for.
+The rewrite splits a range with more entries than this holds into smaller
+ones, and a run joins the ranges of a partition into one only when together
+they hold no more than this.
+A write that needs more waits for the next transaction group to open on its
+own and goes on there.
+So a receive that adds more than this to the table returns only after
+several transaction groups have closed.
+Other receives wait for it before they write to the table.
+Values below 16 KiB act as 16 KiB.
+.
+.It Sy zfs_clonedup_table_prune_pct Ns = Ns Sy 10 Ns % Pq uint
+A clonedup run prunes the clonedup table, with one walk of the whole
+pool, once the data freed since the last prune reaches this percentage
+of what the pool had allocated after that prune.
+.Sy 0
+prunes it in every run.
+A prune that cannot run for want of space stays due for the next run.
+.
+.It Sy zfs_clonedup_recv_assign_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+Sleep this long before a receive's clone batch takes its transaction group.
 Intended for use with the test suite to widen race windows.
 .
 .It Sy zfs_clonedup_yield_timeout_ms Ns = Ns Sy 10000 Ns ms Pq uint

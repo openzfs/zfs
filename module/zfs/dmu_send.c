@@ -49,6 +49,7 @@
 #include <sys/dsl_clonedup.h>
 #include <sys/blkptr.h>
 #include <sys/brt.h>
+#include <sys/dsl_clonedup_hint.h>
 #include <sys/dsl_bookmark.h>
 #include <sys/zfeature.h>
 #include <sys/bqueue.h>
@@ -169,6 +170,10 @@ struct send_range {
 			uint64_t		clone_refguid;
 			uint64_t		clone_refobj;
 			uint64_t		clone_refoff;
+			boolean_t		hint;
+			uint64_t		hint_refguid;
+			uint64_t		hint_refobj;
+			uint64_t		hint_refoff;
 		} data;
 		struct srh {
 			uint32_t		datablksz;
@@ -224,6 +229,9 @@ typedef struct dmu_send_cookie {
 	uint64_t dsc_resume_offset;
 	boolean_t dsc_sent_begin;
 	boolean_t dsc_sent_end;
+	/* the clone hint of the DRR_WRITE being written, or NULL */
+	const struct srd *dsc_hint;
+	dsl_clonedup_send_t *dsc_cd_send;
 } dmu_send_cookie_t;
 
 static int do_dump(dmu_send_cookie_t *dscp, struct send_range *range);
@@ -766,9 +774,19 @@ dmu_dump_write(dmu_send_cookie_t *dscp, dmu_object_type_t type, uint64_t object,
 		DDK_SET_CRYPT(&drrw->drr_key, BP_IS_PROTECTED(bp));
 		drrw->drr_key.ddk_cksum = bp->blk_cksum;
 	}
+	if (dscp->dsc_hint != NULL && !raw) {
+		const struct srd *h = dscp->dsc_hint;
+
+		drrw->drr_flags |= DRR_WRITE_HINT;
+		drrw->drr_hint_refguid = h->hint_refguid;
+		drrw->drr_hint_refobject = h->hint_refobj;
+		drrw->drr_hint_refoffset = h->hint_refoff;
+	}
 
 	if (dump_record(dscp, data, payload_size) != 0)
 		return (SET_ERROR(EINTR));
+	if (dscp->dsc_hint != NULL && !raw)
+		dsl_clonedup_send_hint_sent(dscp->dsc_cd_send);
 	return (0);
 }
 
@@ -1242,10 +1260,12 @@ do_dump(dmu_send_cookie_t *dscp, struct send_range *range)
 				srdp->datablksz -= n;
 			}
 		} else {
+			dscp->dsc_hint = srdp->hint ? srdp : NULL;
 			err = dmu_dump_write(dscp, srdp->obj_type,
 			    range->object, offset,
 			    srdp->datablksz, srdp->datasz, bp,
 			    srdp->io_compressed, data);
+			dscp->dsc_hint = NULL;
 		}
 		return (err);
 	}
@@ -1300,6 +1320,7 @@ range_alloc(enum type type, uint64_t object, uint64_t start_blkid,
 		range->sru.data.io_err = 0;
 		range->sru.data.io_compressed = B_FALSE;
 		range->sru.data.clone = B_FALSE;
+		range->sru.data.hint = B_FALSE;
 	} else if (type == OBJECT) {
 		range->sru.object.spill_range = NULL;
 	}
@@ -1832,6 +1853,7 @@ struct send_reader_thread_arg {
 	uint64_t featureflags;
 	uint64_t toguid;
 	avl_tree_t *clone_table;
+	dsl_clonedup_send_t *cd_send;	/* clone hints, under -k */
 	int error;
 };
 
@@ -1937,6 +1959,18 @@ issue_data_read(struct send_reader_thread_arg *srta, struct send_range *range)
 		return;
 	if (!srta->issue_reads)
 		return;
+	/* the BRT's other blocks may get a hint from the table */
+	if (srta->cd_send != NULL &&
+	    send_clone_candidate(bp, srdp->obj_type,
+	    range->start_blkid,
+	    srdp->datablksz, srta->featureflags) &&
+	    brt_maybe_exists(os->os_spa, bp)) {
+		srdp->hint = dsl_clonedup_send_hint(srta->cd_send, bp,
+		    range->object, range->start_blkid,
+		    srdp->datablksz,
+		    &srdp->hint_refguid, &srdp->hint_refobj,
+		    &srdp->hint_refoff);
+	}
 	if (BP_IS_REDACTED(bp))
 		return;
 	if (send_do_embed(bp, srta->featureflags))
@@ -2494,7 +2528,8 @@ setup_merge_thread(struct send_merge_thread_arg *smt_arg,
 static void
 setup_reader_thread(struct send_reader_thread_arg *srt_arg,
     struct dmu_send_params *dspp, struct send_merge_thread_arg *smt_arg,
-    uint64_t featureflags, avl_tree_t *clone_table)
+    uint64_t featureflags, avl_tree_t *clone_table,
+    dsl_clonedup_send_t *cd_send)
 {
 	VERIFY0(bqueue_init(&srt_arg->q, zfs_send_queue_ff,
 	    MAX(zfs_send_queue_length, 2 * zfs_max_recordsize),
@@ -2504,6 +2539,7 @@ setup_reader_thread(struct send_reader_thread_arg *srt_arg,
 	srt_arg->featureflags = featureflags;
 	srt_arg->toguid = dsl_dataset_phys(dspp->to_ds)->ds_guid;
 	srt_arg->clone_table = clone_table;
+	srt_arg->cd_send = cd_send;
 	(void) thread_create(NULL, 0, send_reader_thread, srt_arg, 0,
 	    curproc, TS_RUN, minclsyspri);
 }
@@ -2746,6 +2782,7 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	redaction_list_t *from_rl = NULL;
 	redaction_list_t *redact_rl = NULL;
 	avl_tree_t *clone_table = NULL;
+	dsl_clonedup_send_t *cd_send = NULL;
 	dsl_dataset_t *clone_from_ds = NULL;
 	boolean_t resuming = (dspp->resumeobj != 0 || dspp->resumeoff != 0);
 	boolean_t book_resuming = resuming;
@@ -2847,6 +2884,17 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	}
 
 	dsl_pool_rele(dp, tag);
+
+	/*
+	 * Hints go with -k and never with a raw stream, resumed sends
+	 * included.  to_ds stays long held, so the pool stays.
+	 */
+	if (dspp->clonesok &&
+	    !(featureflags & DMU_BACKUP_FEATURE_RAW) &&
+	    !dspp->dso->dso_dryrun)
+		cd_send = dsl_clonedup_send_start(dp, to_ds,
+		    dspp->from_dsobj);
+	dsc.dsc_cd_send = cd_send;
 
 	char *payload = NULL;
 	size_t payload_len = 0;
@@ -2955,7 +3003,7 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	setup_redact_list_thread(rlt_arg, dspp, redact_rl, dssp);
 	setup_merge_thread(smt_arg, dspp, from_arg, to_arg, rlt_arg, os);
 	setup_reader_thread(srt_arg, dspp, smt_arg, featureflags,
-	    clone_table);
+	    clone_table, cd_send);
 
 	range = bqueue_dequeue(&srt_arg->q);
 	while (err == 0 && !range->eos_marker) {
@@ -3018,6 +3066,7 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	}
 out:
 	send_clone_table_free(clone_table);
+	dsl_clonedup_send_end(cd_send);
 	if (clone_from_ds != NULL) {
 		dsl_dataset_long_rele(clone_from_ds, FTAG);
 		dsl_dataset_rele(clone_from_ds, FTAG);

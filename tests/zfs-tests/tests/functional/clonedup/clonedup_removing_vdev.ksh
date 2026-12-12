@@ -65,7 +65,8 @@ set -A disks $DISKS
 typeset all="$(clonedup_all_blocks)"
 typeset first keep v
 
-log_must zpool create -f -o feature@clonedup=enabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@clonedup=enabled \
     -O compression=off $TESTPOOL ${disks[0]}
 clonedup_write /$TESTPOOL/a
 clonedup_write /$TESTPOOL/x

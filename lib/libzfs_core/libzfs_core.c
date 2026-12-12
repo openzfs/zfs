@@ -1084,7 +1084,8 @@ recv_impl_ex(const char *snapname, nvlist_t *recvdprops,
     nvlist_t *localprops, uint8_t *wkeydata, uint_t wkeylen,
     const char *origin, boolean_t force, boolean_t heal,
     boolean_t resumable, boolean_t raw, boolean_t clonedup,
-    int input_fd, const dmu_replay_record_t *begin_record,
+    boolean_t clonedup_match, int input_fd,
+    const dmu_replay_record_t *begin_record,
     uint64_t *read_bytes, uint64_t *errflags, uint64_t *cd_cloned,
     uint64_t *cd_saved, int *cd_skipped, uint64_t *cd_skip_reason,
     int *cd_error, nvlist_t **errors)
@@ -1108,6 +1109,8 @@ recv_impl_ex(const char *snapname, nvlist_t *recvdprops,
 		*cd_skip_reason = 0;
 	if (cd_error != NULL)
 		*cd_error = 0;
+	if (clonedup_match && !clonedup)
+		return (EINVAL);
 
 	/* Set 'fsname' to the name of containing filesystem */
 	(void) strlcpy(fsname, snapname, sizeof (fsname));
@@ -1199,6 +1202,9 @@ recv_impl_ex(const char *snapname, nvlist_t *recvdprops,
 
 		if (clonedup)
 			fnvlist_add_boolean(innvl, "clonedup");
+
+		if (clonedup_match)
+			fnvlist_add_boolean(innvl, "clonedup_match");
 
 		error = lzc_ioctl(ZFS_IOC_RECV_NEW, fsname, innvl, &outnvl);
 
@@ -1337,14 +1343,16 @@ recv_impl(const char *snapname, nvlist_t *recvdprops,
 {
 	return (recv_impl_ex(snapname, recvdprops, localprops,
 	    wkeydata, wkeylen, origin, force, heal, resumable, raw,
-	    B_FALSE, input_fd, begin_record, read_bytes, errflags,
-	    NULL, NULL, NULL, NULL, NULL, errors));
+	    B_FALSE, B_FALSE, input_fd, begin_record, read_bytes,
+	    errflags, NULL, NULL, NULL, NULL, NULL, errors));
 }
 
 /*
  * Like lzc_receive_with_cmdprops, with a clonedup pass.  With
  * 'clonedup' set, the kernel clones the received blocks onto each
- * other before it takes the snapshot.
+ * other before it takes the snapshot, and with 'clonedup_match' also
+ * onto the blocks that the pool's clonedup table names.
+ * 'clonedup_match' without 'clonedup' is EINVAL.
  *
  * 'cd_cloned' returns the blocks the pass cloned, and 'cd_saved' the
  * space that saved, in allocated bytes, as zpool status counts it.
@@ -1358,16 +1366,17 @@ int
 lzc_receive_with_clonedup(const char *snapname, nvlist_t *props,
     nvlist_t *cmdprops, uint8_t *wkeydata, uint_t wkeylen,
     const char *origin, boolean_t force, boolean_t resumable,
-    boolean_t raw, boolean_t clonedup, int input_fd,
-    const dmu_replay_record_t *begin_record,
+    boolean_t raw, boolean_t clonedup, boolean_t clonedup_match,
+    int input_fd, const dmu_replay_record_t *begin_record,
     uint64_t *read_bytes, uint64_t *errflags, uint64_t *cd_cloned,
     uint64_t *cd_saved, int *cd_skipped, uint64_t *cd_skip_reason,
     int *cd_error, nvlist_t **errors)
 {
 	return (recv_impl_ex(snapname, props, cmdprops, wkeydata,
 	    wkeylen, origin, force, B_FALSE, resumable, raw, clonedup,
-	    input_fd, begin_record, read_bytes, errflags, cd_cloned,
-	    cd_saved, cd_skipped, cd_skip_reason, cd_error, errors));
+	    clonedup_match, input_fd, begin_record, read_bytes,
+	    errflags, cd_cloned, cd_saved, cd_skipped, cd_skip_reason,
+	    cd_error, errors));
 }
 
 /*

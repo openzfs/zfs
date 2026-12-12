@@ -2740,7 +2740,7 @@
         <var-decl name='drr_toguid' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='drr_write' size-in-bits='1088' is-struct='yes' visibility='default' id='4cc69e4b'>
+    <class-decl name='drr_write' size-in-bits='1280' is-struct='yes' visibility='default' id='4cc69e4b'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='drr_object' type-id='9c313c2d' visibility='default'/>
       </data-member>
@@ -2785,6 +2785,15 @@
       </data-member>
       <data-member access='public' layout-offset-in-bits='928'>
         <var-decl name='drr_mac' type-id='fa9986a5' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1088'>
+        <var-decl name='drr_hint_refguid' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1152'>
+        <var-decl name='drr_hint_refobject' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1216'>
+        <var-decl name='drr_hint_refoffset' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
     <class-decl name='drr_free' size-in-bits='256' is-struct='yes' visibility='default' id='c836cfd2'>
@@ -3908,6 +3917,7 @@
       <parameter type-id='c19b74c3' name='resumable'/>
       <parameter type-id='c19b74c3' name='raw'/>
       <parameter type-id='c19b74c3' name='clonedup'/>
+      <parameter type-id='c19b74c3' name='clonedup_match'/>
       <parameter type-id='95e97e5e' name='input_fd'/>
       <parameter type-id='8341348b' name='begin_record'/>
       <parameter type-id='5d6479ae' name='read_bytes'/>

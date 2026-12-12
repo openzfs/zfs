@@ -372,6 +372,8 @@ ZFS_OBJS := \
 	dsl_pool.o \
 	dsl_prop.o \
 	dsl_clonedup.o \
+	dsl_clonedup_hint.o \
+	dsl_clonedup_table.o \
 	zfs_clonedup_apply.o \
 	dsl_scan.o \
 	dsl_synctask.o \

@@ -3191,7 +3191,8 @@
       <enumerator name='ZPOOL_PROP_SELOG_EXPANDSZ' value='97'/>
       <enumerator name='ZPOOL_PROP_SELOG_FRAGMENTATION' value='98'/>
       <enumerator name='ZPOOL_PROP_LAST_CLONEDUP_TXG' value='99'/>
-      <enumerator name='ZPOOL_NUM_PROPS' value='100'/>
+      <enumerator name='ZPOOL_PROP_CLONEDUP_TABLE' value='100'/>
+      <enumerator name='ZPOOL_NUM_PROPS' value='101'/>
     </enum-decl>
     <typedef-decl name='zpool_prop_t' type-id='af1ba157' id='5d0c23fb'/>
     <typedef-decl name='regoff_t' type-id='95e97e5e' id='54a2a2a8'/>
@@ -7611,7 +7612,7 @@
     </class-decl>
     <typedef-decl name='sendflags_t' type-id='f6aa15be' id='945467e6'/>
     <typedef-decl name='snapfilter_cb_t' type-id='d2a5e211' id='3d3ffb69'/>
-    <class-decl name='recvflags' size-in-bits='480' is-struct='yes' visibility='default' id='34a384dc'>
+    <class-decl name='recvflags' size-in-bits='512' is-struct='yes' visibility='default' id='34a384dc'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='verbose' type-id='c19b74c3' visibility='default'/>
       </data-member>
@@ -7656,6 +7657,9 @@
       </data-member>
       <data-member access='public' layout-offset-in-bits='448'>
         <var-decl name='clonedup' type-id='c19b74c3' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='480'>
+        <var-decl name='clonedup_match' type-id='c19b74c3' visibility='default'/>
       </data-member>
     </class-decl>
     <typedef-decl name='recvflags_t' type-id='34a384dc' id='9e59d1d4'/>
@@ -7899,7 +7903,7 @@
         <var-decl name='drr_toguid' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
-    <class-decl name='drr_write' size-in-bits='1088' is-struct='yes' visibility='default' id='4cc69e4b'>
+    <class-decl name='drr_write' size-in-bits='1280' is-struct='yes' visibility='default' id='4cc69e4b'>
       <data-member access='public' layout-offset-in-bits='0'>
         <var-decl name='drr_object' type-id='9c313c2d' visibility='default'/>
       </data-member>
@@ -7944,6 +7948,15 @@
       </data-member>
       <data-member access='public' layout-offset-in-bits='928'>
         <var-decl name='drr_mac' type-id='fa9986a5' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1088'>
+        <var-decl name='drr_hint_refguid' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1152'>
+        <var-decl name='drr_hint_refobject' type-id='9c313c2d' visibility='default'/>
+      </data-member>
+      <data-member access='public' layout-offset-in-bits='1216'>
+        <var-decl name='drr_hint_refoffset' type-id='9c313c2d' visibility='default'/>
       </data-member>
     </class-decl>
     <class-decl name='drr_free' size-in-bits='256' is-struct='yes' visibility='default' id='c836cfd2'>
@@ -8308,6 +8321,7 @@
       <parameter type-id='ae3e8ca6'/>
       <parameter type-id='3502e3ff'/>
       <parameter type-id='80f4b756'/>
+      <parameter type-id='c19b74c3'/>
       <parameter type-id='c19b74c3'/>
       <parameter type-id='c19b74c3'/>
       <parameter type-id='c19b74c3'/>

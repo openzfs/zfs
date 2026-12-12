@@ -82,6 +82,7 @@
 #include <sys/zfs_ioctl.h>
 #include <sys/dsl_scan.h>
 #include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_table.h>
 #include <sys/zfeature.h>
 #include <sys/dsl_destroy.h>
 #include <sys/zvol.h>
@@ -810,6 +811,13 @@ spa_prop_validate(spa_t *spa, nvlist_t *props)
 		case ZPOOL_PROP_AUTOTRIM:
 			error = nvpair_value_uint64(elem, &intval);
 			if (!error && intval > 1)
+				error = SET_ERROR(EINVAL);
+			break;
+
+		case ZPOOL_PROP_CLONEDUP_TABLE:
+			error = nvpair_value_uint64(elem, &intval);
+			if (!error && intval >
+			    ZPOOL_CLONEDUP_TABLE_MAX)
 				error = SET_ERROR(EINVAL);
 			break;
 
@@ -5596,6 +5604,8 @@ spa_ld_get_props(spa_t *spa)
 	nvlist_free(mos_config);
 
 	spa->spa_delegation = zpool_prop_default_numeric(ZPOOL_PROP_DELEGATION);
+	spa->spa_clonedup_table =
+	    zpool_prop_default_numeric(ZPOOL_PROP_CLONEDUP_TABLE);
 
 	error = spa_dir_prop(spa, DMU_POOL_PROPS, &spa->spa_pool_props_object,
 	    B_FALSE);
@@ -5614,6 +5624,8 @@ spa_ld_get_props(spa_t *spa)
 		    &spa->spa_dedup_table_quota);
 		spa_prop_find(spa, ZPOOL_PROP_MULTIHOST, &spa->spa_multihost);
 		spa_prop_find(spa, ZPOOL_PROP_AUTOTRIM, &spa->spa_autotrim);
+		spa_prop_find(spa, ZPOOL_PROP_CLONEDUP_TABLE,
+		    &spa->spa_clonedup_table);
 		spa->spa_autoreplace = (autoreplace != 0);
 	}
 
@@ -7606,6 +7618,8 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 	spa->spa_autoexpand = zpool_prop_default_numeric(ZPOOL_PROP_AUTOEXPAND);
 	spa->spa_multihost = zpool_prop_default_numeric(ZPOOL_PROP_MULTIHOST);
 	spa->spa_autotrim = zpool_prop_default_numeric(ZPOOL_PROP_AUTOTRIM);
+	spa->spa_clonedup_table =
+	    zpool_prop_default_numeric(ZPOOL_PROP_CLONEDUP_TABLE);
 	spa->spa_dedup_table_quota =
 	    zpool_prop_default_numeric(ZPOOL_PROP_DEDUP_TABLE_QUOTA);
 
@@ -11078,6 +11092,12 @@ spa_sync_props(void *arg, dmu_tx_t *tx)
 				case ZPOOL_PROP_DEDUP_TABLE_QUOTA:
 					spa->spa_dedup_table_quota = intval;
 					break;
+				case ZPOOL_PROP_CLONEDUP_TABLE:
+					spa->spa_clonedup_table =
+					    intval;
+					dsl_clonedup_table_prop_sync(
+					    spa->spa_dsl_pool, tx);
+					break;
 				default:
 					break;
 				}
@@ -11287,6 +11307,7 @@ spa_sync_iterate_to_convergence(spa_t *spa, dmu_tx_t *tx)
 		brt_sync(spa, txg);
 		ddt_sync(spa, txg);
 		dsl_scan_sync(dp, tx);
+		dsl_clonedup_table_sync(dp, tx);
 		dsl_errorscrub_sync(dp, tx);
 		svr_sync(spa, tx);
 		spa_sync_upgrades(spa, tx);

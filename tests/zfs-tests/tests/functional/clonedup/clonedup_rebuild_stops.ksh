@@ -62,7 +62,8 @@ log_must set_tunable32 REBUILD_SCRUB_ENABLED 0
 typeset -a disks=($(clonedup_disks))
 (( ${#disks[@]} >= 2 )) || log_unsupported "needs two disks"
 
-log_must zpool create -f -o feature@clonedup=enabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@clonedup=enabled \
     -O compression=off $TESTPOOL ${disks[0]}
 
 typeset -i n=0

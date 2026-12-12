@@ -604,6 +604,8 @@ dnode_sync_free(dnode_t *dn, dmu_tx_t *tx)
 	dn->dn_free_txg = 0;
 	dn->dn_have_spill = B_FALSE;
 	dn->dn_num_slots = 1;
+	dn->dn_storage_type = DMU_OT_NONE;
+	dn->dn_storage_copies = 0;
 	mutex_exit(&dn->dn_mtx);
 
 	ASSERT(dn->dn_object != DMU_META_DNODE_OBJECT);

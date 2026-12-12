@@ -279,7 +279,12 @@ static const char *pool_clonedup_phase_str[] = {
 	"INDEX",
 	"MATCH",
 	"APPLY",
-	"COUNT"
+	"COUNT",
+	"LOAD",
+	"TABLE",
+	"LOOKUP",
+	"PRUNE",
+	"MERGE"
 };
 
 static const char *vdev_rebuild_state_str[] = {
@@ -9387,6 +9392,7 @@ print_clonedup_status(pool_scan_stat_t *ps, uint_t c)
 	uint64_t phase = POOL_CLONEDUP_NONE;
 	uint64_t part = 0;
 	uint64_t parts = 1;
+	uint64_t walk = 0;
 	double walk_pct = 0;
 	double apply_pct = 0;
 
@@ -9413,6 +9419,8 @@ print_clonedup_status(pool_scan_stat_t *ps, uint_t c)
 		phase = ps->pss_clonedup_phase;
 		part = ps->pss_clonedup_partition;
 		parts = ps->pss_clonedup_partitions;
+		if (POOL_SCAN_STAT_VALID(pss_clonedup_walk, c))
+			walk = ps->pss_clonedup_walk;
 		/*
 		 * Snapshot-held space counts as saved, since the run
 		 * redirected it.  The held part is also printed alone
@@ -9497,6 +9505,13 @@ print_clonedup_status(pool_scan_stat_t *ps, uint_t c)
 			}
 			break;
 		case POOL_CLONEDUP_MATCH:
+			if (walk & POOL_CLONEDUP_WALK_EVERY) {
+				(void) printf("\tmatching against "
+				    "existing data: %s of %s walked "
+				    "(%.2f%%)\n", examined, total,
+				    walk_pct);
+				break;
+			}
 			(void) printf("\tmatching against "
 			    "existing data, partition %llu of %llu: "
 			    "%s of %s walked (%.2f%%)\n",
@@ -9515,6 +9530,30 @@ print_clonedup_status(pool_scan_stat_t *ps, uint_t c)
 			    "cloned", saved,
 			    dryrun ? "reclaimable" :
 			    "saved", held, apply_pct);
+			break;
+		case POOL_CLONEDUP_LOAD:
+			(void) printf("\treading the clonedup "
+			    "table\n");
+			break;
+		case POOL_CLONEDUP_LOOKUP:
+		case POOL_CLONEDUP_TABLE:
+			(void) printf("\t%s the clonedup table, "
+			    "partition %llu of %llu\n",
+			    phase == POOL_CLONEDUP_LOOKUP ?
+			    "looking up new data in" : "updating",
+			    (u_longlong_t)part + 1,
+			    (u_longlong_t)parts);
+			break;
+		case POOL_CLONEDUP_PRUNE:
+			(void) printf("\t%s the clonedup table: "
+			    "%s of %s walked (%.2f%%)\n",
+			    (walk & POOL_CLONEDUP_WALK_FILL) ?
+			    "filling" : "pruning", examined, total,
+			    walk_pct);
+			break;
+		case POOL_CLONEDUP_MERGE:
+			(void) printf("\twriting the pruned clonedup "
+			    "table\n");
 			break;
 		default:
 			break;

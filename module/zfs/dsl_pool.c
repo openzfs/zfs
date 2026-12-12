@@ -24,6 +24,7 @@
 #include <sys/dsl_synctask.h>
 #include <sys/dsl_scan.h>
 #include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_table.h>
 #include <sys/dnode.h>
 #include <sys/dmu_tx.h>
 #include <sys/dmu_objset.h>
@@ -909,6 +910,9 @@ dsl_pool_sync_done(dsl_pool_t *dp, uint64_t txg)
 	dsl_pool_sync_unreserve(dp, UINT64_MAX, txg);
 
 	dsl_pool_wrlog_clear(dp, txg);
+
+	/* the indirect blocks a table free read and held */
+	dsl_clonedup_table_sync_done(dp);
 
 	ASSERT(!dmu_objset_is_dirty(dp->dp_meta_objset, txg));
 }

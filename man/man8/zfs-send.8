@@ -274,6 +274,17 @@ snapshot, unless the send is redacted.
 To find them, the send first reads the snapshot's block tree.
 Blocks shared with other datasets, and shared blocks past what one send can
 track, are sent in full.
+If the pool keeps a clonedup table, see
+.Xr zpool-clonedup 8 ,
+a block of that kind that a snapshot older than the one sent, or
+one of another dataset, holds in the same place on disk goes with a
+clone hint that names the snapshot.
+A receive with
+.Fl k
+or
+.Fl K
+clones the block from that snapshot if it has the snapshot and the data
+checks out, and other receivers ignore the hint.
 The receiving pool needs the
 .Sy block_cloning
 feature enabled, and older ZFS versions reject the stream.
@@ -296,8 +307,8 @@ The size estimate from
 and
 .Fl v
 may count each referenced block as data.
-This flag has no effect on resumed sends or on raw sends of encrypted
-datasets, and
+A resumed send sends no references, only clone hints.
+This flag has no effect on raw sends of encrypted datasets, and
 .Nm zfs Cm receive Fl c
 refuses the stream.
 .It Fl i Ar snapshot
@@ -511,6 +522,17 @@ snapshot, unless the send is redacted.
 To find them, the send first reads the snapshot's block tree.
 Blocks shared with other datasets, and shared blocks past what one send can
 track, are sent in full.
+If the pool keeps a clonedup table, see
+.Xr zpool-clonedup 8 ,
+a block of that kind that a snapshot older than the one sent, or
+one of another dataset, holds in the same place on disk goes with a
+clone hint that names the snapshot.
+A receive with
+.Fl k
+or
+.Fl K
+clones the block from that snapshot if it has the snapshot and the data
+checks out, and other receivers ignore the hint.
 The receiving pool needs the
 .Sy block_cloning
 feature enabled, and older ZFS versions reject the stream.
@@ -533,8 +555,8 @@ The size estimate from
 and
 .Fl v
 may count each referenced block as data.
-This flag has no effect on resumed sends or on raw sends of encrypted
-datasets, and
+A resumed send sends no references, only clone hints.
+This flag has no effect on raw sends of encrypted datasets, and
 .Nm zfs Cm receive Fl c
 refuses the stream.
 .It Fl i Ar snapshot Ns | Ns Ar bookmark

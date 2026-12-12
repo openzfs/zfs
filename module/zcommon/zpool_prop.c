@@ -91,6 +91,44 @@ zpool_prop_init(void)
 		{ NULL }
 	};
 
+	/*
+	 * Class, copies and scope, each optional, in that order.  An
+	 * omitted part is data, sparse or dups.  The shortest form of
+	 * each value comes first, since that is the one zpool get
+	 * prints.
+	 */
+	static const zprop_index_t clonedup_table_table[] = {
+		{ "off",		0 },
+		{ "on",			1 },
+		{ "special",		2 },
+		{ "full",		3 },
+		{ "special,full",	4 },
+		{ "all",		5 },
+		{ "special,all",	6 },
+		{ "full,all",		7 },
+		{ "special,full,all",	8 },
+		{ "data",		1 },
+		{ "sparse",		1 },
+		{ "dups",		1 },
+		{ "data,sparse",	1 },
+		{ "data,dups",		1 },
+		{ "sparse,dups",	1 },
+		{ "data,sparse,dups",	1 },
+		{ "special,sparse",	2 },
+		{ "special,dups",	2 },
+		{ "special,sparse,dups", 2 },
+		{ "data,full",		3 },
+		{ "full,dups",		3 },
+		{ "data,full,dups",	3 },
+		{ "special,full,dups",	4 },
+		{ "data,all",		5 },
+		{ "sparse,all",		5 },
+		{ "data,sparse,all",	5 },
+		{ "special,sparse,all",	6 },
+		{ "data,full,all",	7 },
+		{ NULL }
+	};
+
 	struct zfs_mod_supported_features *sfeatures =
 	    zfs_mod_list_supported(ZFS_SYSFS_POOL_PROPERTIES);
 
@@ -220,6 +258,11 @@ zpool_prop_init(void)
 	zprop_register_index(ZPOOL_PROP_AUTOTRIM, "autotrim",
 	    SPA_AUTOTRIM_OFF, PROP_DEFAULT, ZFS_TYPE_POOL,
 	    "on | off", "AUTOTRIM", boolean_table, sfeatures);
+	zprop_register_index(ZPOOL_PROP_CLONEDUP_TABLE,
+	    "clonedup_table",
+	    ZPOOL_CLONEDUP_TABLE_ON, PROP_DEFAULT, ZFS_TYPE_POOL,
+	    "on | off | [data|special][,sparse|full][,dups|all]",
+	    "CDTABLE", clonedup_table_table, sfeatures);
 
 	/* hidden properties */
 	zprop_register_hidden(ZPOOL_PROP_NAME, "name", PROP_TYPE_STRING,

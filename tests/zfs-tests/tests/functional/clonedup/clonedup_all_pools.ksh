@@ -81,7 +81,8 @@ typeset p
 clonedup_pool_create
 log_must truncate -s $MINVDEVSIZE $vdev
 log_must zpool create -f -o feature@clonedup=enabled \
-    -O recordsize=128k -O compression=off $TESTPOOL1 $vdev
+    -o clonedup_table=$CD_TABLE -O recordsize=128k \
+    -O compression=off $TESTPOOL1 $vdev
 for p in $TESTPOOL $TESTPOOL1; do
 	clonedup_write /$p/a
 	clonedup_dup /$p/a /$p/b

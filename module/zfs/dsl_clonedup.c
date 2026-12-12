@@ -24,8 +24,8 @@
  * data.  Phase three runs in an open-context zthr and, for every
  * group of blocks with equal checksum and properties, byte-verifies
  * and redirects the duplicates onto one surviving block with
- * dmu_brt_clone().  Nothing but the progress struct survives a run;
- * the BRT already tracks the sharing.
+ * dmu_brt_clone().  The progress struct survives a run, and so does
+ * the clonedup table of known duplicates, see dsl_clonedup_table.c.
  *
  * The index is an AVL tree of dsl_clonedup_entry_t, about a hundred
  * bytes per new block.  It is capped by zfs_clonedup_scan_mem_max, or
@@ -37,6 +37,8 @@
  */
 
 #include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_hint.h>
+#include <sys/dsl_clonedup_table.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_scan.h>
 #include <sys/dsl_dataset.h>
@@ -55,6 +57,7 @@
 #include <sys/zio.h>
 #include <sys/txg.h>
 #include <sys/vdev.h>
+#include <sys/metaslab.h>
 #include <sys/dsl_prop.h>
 #include <sys/dsl_dir.h>
 #include <sys/dmu_objset.h>
@@ -83,7 +86,6 @@ static uint_t zfs_clonedup_index_filter_shift = 0;
 #define	DCL_FILTER_MAX_SHIFT		40
 
 #define	DCL_MIN_MEM		(64ULL << 20)
-#define	DCL_MAX_PARTITION_SHIFT	32
 
 static kmem_cache_t *dsl_clonedup_entry_cache;
 
@@ -328,9 +330,26 @@ static const char *const dsl_clonedup_kstat_names[DCK_NUM] = {
 	"key_collisions", "cksum_collisions",
 	"mem_peak", "canceled_runs", "walk_resumes",
 	"count_walks", "filter_dropped", "filter_bytes", "recv_runs",
+	"table_walks", "table_loaded", "table_added", "table_dropped",
+	"table_rehome_set", "table_rehome_moved", "table_spilled",
+	"table_no_entry", "table_bytes", "table_sync_max_us",
+	"table_damaged", "table_abandoned", "table_freed",
+	"table_stuck", "table_lookups", "table_copies",
+	"table_send_bytes", "table_recv_bytes", "table_appends",
+	"table_append_lost", "table_append_run_lost", "table_merges",
+	"table_folds", "table_rewrites", "table_bg_merges",
+	"table_behind", "full_walks", "table_matches",
+	"table_match_stale", "table_prunes_deferred", "spill_bytes",
+	"spill_passes", "spill_stale", "table_takeovers",
+	"table_takeovers_dropped", "table_churn",
+	"send_hints", "send_hint_skips", "send_no_table",
+	"recv_waits", "recv_hint_bad", "recv_hint_lost",
+	"recv_entry_lost",
+	"recv_hint_clones",
+	"recv_table_clones", "recv_miss_none", "recv_miss_headonly",
+	"recv_miss_dead", "recv_miss_rejected", "recv_miss_wait",
+	"recv_miss_unresolved",
 };
-
-#define	DCL_BUMP(dcl, id, n)	wmsum_add(&(dcl)->dcl_wsums[id], (n))
 
 static int
 dsl_clonedup_kstat_update(kstat_t *ksp, int rw)
@@ -391,6 +410,31 @@ dsl_clonedup_kstat_destroy(dsl_clonedup_t *dcl)
  */
 #define	DCD_SRC		1	/* objset, object, blkid */
 #define	DCD_DIR		2	/* dd_object */
+
+/*
+ * A record of S: a block the BRT shares, born in the run's window,
+ * with its dsize, the BRT's count r and the clone pointers the walk
+ * that sums n saw.  32 bytes.
+ */
+typedef struct dsl_clonedup_nsum {
+	uint64_t	dns_vdev;
+	uint64_t	dns_offset;
+	uint64_t	dns_dsize;
+	uint32_t	dns_refs;
+	uint32_t	dns_seen;
+} dsl_clonedup_nsum_t;
+
+static int
+dsl_clonedup_nsum_compare(const void *a, const void *b)
+{
+	const dsl_clonedup_nsum_t *x = a;
+	const dsl_clonedup_nsum_t *y = b;
+	int c = TREE_CMP(x->dns_vdev, y->dns_vdev);
+
+	if (c != 0)
+		return (c);
+	return (TREE_CMP(x->dns_offset, y->dns_offset));
+}
 
 typedef struct dsl_clonedup_dry {
 	avl_node_t	dcd_node;
@@ -530,9 +574,12 @@ dsl_clonedup_init(dsl_pool_t *dp)
 	avl_create(&dcl->dcl_unch, dsl_clonedup_unch_compare,
 	    sizeof (dsl_clonedup_unch_t),
 	    offsetof(dsl_clonedup_unch_t, dcn_node));
+	zfs_btree_create(&dcl->dcl_nsum, dsl_clonedup_nsum_compare,
+	    NULL, sizeof (dsl_clonedup_nsum_t));
 	dsl_clonedup_load_phys(dp, &dcl->dcl_phys);
 	dcl->dcl_phys_written = dcl->dcl_phys;
 	dsl_clonedup_kstat_create(dcl);
+	dsl_clonedup_table_init(dcl);
 	dp->dp_clonedup = dcl;
 	return (0);
 }
@@ -549,6 +596,7 @@ dsl_clonedup_fini(dsl_pool_t *dp)
 	if (dcl == NULL)
 		return;
 	dp->dp_clonedup = NULL;
+	dsl_clonedup_table_fini(dcl);
 	dsl_clonedup_index_destroy(dcl);
 	mutex_enter(&dcl->dcl_lock);
 	dsl_clonedup_filter_destroy(dcl);
@@ -559,6 +607,8 @@ dsl_clonedup_fini(dsl_pool_t *dp)
 	avl_destroy(&dcl->dcl_qdirs);
 	dsl_clonedup_unch_vacate(dcl);
 	avl_destroy(&dcl->dcl_unch);
+	zfs_btree_clear(&dcl->dcl_nsum);
+	zfs_btree_destroy(&dcl->dcl_nsum);
 	dsl_clonedup_kstat_destroy(dcl);
 	cv_destroy(&dcl->dcl_verify_cv);
 	mutex_destroy(&dcl->dcl_verify_lock);
@@ -590,6 +640,56 @@ dsl_clonedup_walk_resumed(dsl_pool_t *dp)
 }
 
 /*
+ * Whether a clonedup walk waits: a cut is pending, or its spill has
+ * no room until the zthr writes a half.  dsl_scan.c suspends the
+ * walk and visits nothing while this holds.
+ */
+boolean_t
+dsl_clonedup_walk_hold(dsl_clonedup_t *dcl)
+{
+	return (dcl->dcl_cut || dsl_clonedup_table_spill_hold(dcl));
+}
+
+/*
+ * Whether the walk ends where it stopped, for the run to count, see
+ * dsl_clonedup_cuts().  The scan callback takes no block meanwhile.
+ */
+boolean_t
+dsl_clonedup_walk_cut(dsl_clonedup_t *dcl)
+{
+	return (dcl != NULL && dcl->dcl_cut);
+}
+
+/*
+ * A run's walk starts at min_txg.  full_walks counts each one that
+ * starts at txg 0, whatever it serves.
+ */
+void
+dsl_clonedup_walk_begins(dsl_clonedup_t *dcl, uint64_t min_txg)
+{
+	if (min_txg == 0)
+		DCL_BUMP(dcl, DCK_FULL_WALKS, 1);
+}
+
+/*
+ * What zpool status tells of the run's walk: the spill walk serves
+ * every partition, and a prune in a fill fills scope all.  dcl_lock
+ * is held.
+ */
+uint64_t
+dsl_clonedup_walk_stat(dsl_clonedup_t *dcl)
+{
+	uint64_t f = 0;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (dcl->dcl_spill_walk)
+		f |= POOL_CLONEDUP_WALK_EVERY;
+	if (dsl_clonedup_table_filling(dcl))
+		f |= POOL_CLONEDUP_WALK_FILL;
+	return (f);
+}
+
+/*
  * A restart after an export or a crash begins the current partition
  * again and keeps nothing finer than these fields, so nothing finer
  * is worth a write.  The counters reach the disk with the state
@@ -606,7 +706,9 @@ dsl_clonedup_phys_moved(const dsl_clonedup_phys_t *a,
 	    a->dclp_partition != b->dclp_partition ||
 	    a->dclp_min_txg != b->dclp_min_txg ||
 	    a->dclp_max_txg != b->dclp_max_txg ||
-	    a->dclp_last_txg != b->dclp_last_txg);
+	    a->dclp_last_txg != b->dclp_last_txg ||
+	    a->dclp_alloc != b->dclp_alloc ||
+	    a->dclp_tflags != b->dclp_tflags);
 }
 
 void
@@ -632,18 +734,26 @@ dsl_clonedup_sync_state(dsl_clonedup_t *dcl, dmu_tx_t *tx)
 	dcl->dcl_phys.dclp_version = DSL_CLONEDUP_PHYS_VERSION;
 	*phys = dcl->dcl_phys;
 	mutex_exit(&dcl->dcl_lock);
+	dcl->dcl_phys_written = *phys;
+	/*
+	 * A restart begins its partition at INDEX whatever the record
+	 * says, so the disk says INDEX from LOAD on, and
+	 * dsl_clonedup_load_phys() takes any later phase for a
+	 * damaged record.
+	 */
+	if (phys->dclp_phase >= POOL_CLONEDUP_LOAD)
+		phys->dclp_phase = POOL_CLONEDUP_INDEX;
 	VERIFY0(zap_update(dp->dp_meta_objset,
 	    DMU_POOL_DIRECTORY_OBJECT, DMU_POOL_CLONEDUP_SCAN,
 	    sizeof (uint64_t), DSL_CLONEDUP_PHYS_NUMINTS,
 	    phys, tx));
-	dcl->dcl_phys_written = *phys;
 	kmem_free(phys, sizeof (*phys));
 }
 
 /*
  * Index memory management.
  */
-static uint64_t
+uint64_t
 dsl_clonedup_mem_max(dsl_clonedup_t *dcl)
 {
 	uint64_t max = zfs_clonedup_scan_mem_max;
@@ -720,7 +830,7 @@ dsl_clonedup_filter_entries(dsl_clonedup_filter_t *f)
  * gets 0, since the space allocated says nothing about how much of
  * it the window holds.
  */
-static uint64_t
+uint64_t
 dsl_clonedup_blocks_estimate(dsl_clonedup_t *dcl, uint64_t min_txg)
 {
 	spa_t *spa = dcl->dcl_dp->dp_spa;
@@ -766,23 +876,11 @@ dsl_clonedup_filter_bytes(dsl_clonedup_t *dcl, uint64_t nblocks)
 	return (bytes > room ? 0 : bytes);
 }
 
-/*
- * Size the filter for nblocks keys, or for an estimate when there is
- * no count.  Only when the smallest filter does not fit does the run
- * go without one.
- */
+/* A filter of bytes, or NULL when the memory is not there. */
 static dsl_clonedup_filter_t *
-dsl_clonedup_filter_create(dsl_clonedup_t *dcl, uint64_t nblocks,
-    uint64_t min_txg)
+dsl_clonedup_filter_alloc(dsl_clonedup_t *dcl, uint64_t bytes)
 {
 	dsl_clonedup_filter_t *f;
-	uint64_t bytes;
-
-	if (nblocks == 0)
-		nblocks = dsl_clonedup_blocks_estimate(dcl, min_txg);
-	bytes = dsl_clonedup_filter_bytes(dcl, nblocks);
-	if (bytes == 0)
-		return (NULL);
 
 	/*
 	 * KM_NOSLEEP: this is one allocation of up to half the run's
@@ -804,6 +902,44 @@ dsl_clonedup_filter_create(dsl_clonedup_t *dcl, uint64_t nblocks,
 	return (f);
 }
 
+/*
+ * Size the filter for nblocks keys, or for an estimate when there is
+ * no count.  Only when the smallest filter does not fit does the run
+ * go without one.
+ */
+static dsl_clonedup_filter_t *
+dsl_clonedup_filter_create(dsl_clonedup_t *dcl, uint64_t nblocks,
+    uint64_t min_txg)
+{
+	uint64_t bytes;
+
+	if (nblocks == 0)
+		nblocks = dsl_clonedup_blocks_estimate(dcl, min_txg);
+	bytes = dsl_clonedup_filter_bytes(dcl, nblocks);
+	if (bytes == 0)
+		return (NULL);
+	return (dsl_clonedup_filter_alloc(dcl, bytes));
+}
+
+/*
+ * The counting filter of a default run that keeps the table, made by
+ * the zthr's LOAD work in open context: the most slots, 2^16 at
+ * least, whose bytes fit a quarter of the cap.  The dups key filter
+ * may take another quarter, and the spill walk's buffers need an
+ * eighth beside both.  NULL when the allocation fails.
+ */
+dsl_clonedup_filter_t *
+dsl_clonedup_count_filter(dsl_clonedup_t *dcl)
+{
+	uint64_t room = dsl_clonedup_mem_max(dcl) / 4;
+	uint_t shift = DCL_FILTER_MIN_SHIFT;
+
+	while (shift < DCL_FILTER_MAX_SHIFT &&
+	    (1ULL << (shift + 1)) / 4 <= room)
+		shift++;
+	return (dsl_clonedup_filter_alloc(dcl, (1ULL << shift) / 4));
+}
+
 static void
 dsl_clonedup_filter_destroy(dsl_clonedup_t *dcl)
 {
@@ -817,15 +953,34 @@ dsl_clonedup_filter_destroy(dsl_clonedup_t *dcl)
 	dcl->dcl_filter = NULL;
 }
 
-/* What the index may use, the cap less the counting filter. */
+/*
+ * What the index may use, the cap less the counting filter when
+ * filter is set, what the table holds for the whole run and a
+ * spill's unsynced writes, what sends and receives hold up to their
+ * share, and in a table run what the table's readers and writers
+ * take.  It never goes below an eighth of the cap.
+ */
+static uint64_t
+dsl_clonedup_index_room(dsl_clonedup_t *dcl, boolean_t filter)
+{
+	uint64_t cap = dsl_clonedup_mem_max(dcl);
+	uint64_t max = cap;
+
+	if (filter && dcl->dcl_filter != NULL)
+		max -= MIN(max, dcl->dcl_filter->dcf_bytes);
+	if (dcl->dcl_tbl != NULL) {
+		max -= MIN(max, dcl->dcl_tbl->dtb_tw.tw_mem_run);
+		max -= MIN(max, dcl->dcl_tbl->dtb_tw.tw_mem_sfly);
+		max -= MIN(max, dsl_clonedup_table_ext(dcl));
+		max -= MIN(max, dsl_clonedup_table_reserve(dcl));
+	}
+	return (MAX(max, cap / 8));
+}
+
 static uint64_t
 dsl_clonedup_index_max(dsl_clonedup_t *dcl)
 {
-	uint64_t max = dsl_clonedup_mem_max(dcl);
-
-	if (dcl->dcl_filter != NULL)
-		max -= MIN(max, dcl->dcl_filter->dcf_bytes);
-	return (max);
+	return (dsl_clonedup_index_room(dcl, B_TRUE));
 }
 
 static void
@@ -856,7 +1011,24 @@ dsl_clonedup_index_create(dsl_clonedup_t *dcl)
 	dcl->dcl_nsrc = 0;
 	dcl->dcl_nrepeat = 0;
 	dcl->dcl_nnext = 0;
-	dcl->dcl_mem_used = 0;
+	dcl->dcl_ngroups = 0;
+	dcl->dcl_nmulti = 0;
+	dcl->dcl_big_bytes = 0;
+	/*
+	 * What the table holds for the partition stays counted, and
+	 * so do writes of the last one that have not synced yet and
+	 * the run's open readers.
+	 */
+	dcl->dcl_mem_used = dcl->dcl_tbl != NULL ?
+	    dcl->dcl_tbl->dtb_tw.tw_mem_part +
+	    dsl_clonedup_table_fly(dcl) +
+	    dsl_clonedup_table_rd(dcl) : 0;
+	if (dcl->dcl_tbl != NULL) {
+		dcl->dcl_tbl->dtb_ext_base =
+		    dsl_clonedup_table_ext(dcl);
+		dcl->dcl_tbl->dtb_look_base =
+		    dcl->dcl_tbl->dtb_tw.tw_mem_look;
+	}
 	dcl->dcl_mem_max = dsl_clonedup_index_max(dcl);
 	dcl->dcl_index_active = B_TRUE;
 }
@@ -869,6 +1041,8 @@ dsl_clonedup_entry_free(dsl_clonedup_t *dcl, dsl_clonedup_entry_t *e)
 		dcl->dcl_nsrc--;
 		dcl->dcl_mem_used -= sizeof (dsl_clonedup_src_t);
 	}
+	if (e->dce_key == dcl->dcl_big_key)
+		dcl->dcl_big_bytes = 0;
 	kmem_cache_free(dsl_clonedup_entry_cache, e);
 	dcl->dcl_nentries--;
 	dcl->dcl_mem_used -= sizeof (*e);
@@ -924,18 +1098,35 @@ dsl_clonedup_index_destroy(dsl_clonedup_t *dcl)
 	atomic_inc_64(&dcl->dcl_gen);
 }
 
-static inline uint64_t
-dsl_clonedup_partition_of(uint64_t key, uint64_t shift)
-{
-	return (shift == 0 ? 0 : key >> (64 - shift));
-}
-
 static boolean_t
 dsl_clonedup_same_group(const dsl_clonedup_entry_t *a,
     const dsl_clonedup_entry_t *b)
 {
 	return (a->dce_key == b->dce_key &&
 	    a->dce_prop == b->dce_prop);
+}
+
+/*
+ * Take an entry a receive's pass cloned from elsewhere out of the
+ * index.  It never holds a source, since the pass has no match walk.
+ */
+void
+dsl_clonedup_index_drop(dsl_clonedup_t *dcl, dsl_clonedup_entry_t *e)
+{
+	dsl_clonedup_entry_t *n;
+	boolean_t repeat = B_FALSE;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	n = AVL_PREV(&dcl->dcl_index, e);
+	if (n != NULL && dsl_clonedup_same_group(n, e))
+		repeat = B_TRUE;
+	n = AVL_NEXT(&dcl->dcl_index, e);
+	if (n != NULL && dsl_clonedup_same_group(n, e))
+		repeat = B_TRUE;
+	if (repeat && dcl->dcl_nrepeat > 0)
+		dcl->dcl_nrepeat--;
+	avl_remove(&dcl->dcl_index, e);
+	dsl_clonedup_entry_free(dcl, e);
 }
 
 /* Does an entry inserted at where join a group in the index? */
@@ -950,6 +1141,28 @@ dsl_clonedup_index_repeat(dsl_clonedup_t *dcl,
 		return (B_TRUE);
 	n = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
 	return (n != NULL && dsl_clonedup_same_group(n, probe));
+}
+
+/* Does an entry inserted at where make a group of one into two? */
+static boolean_t
+dsl_clonedup_index_pairs(dsl_clonedup_t *dcl,
+    const dsl_clonedup_entry_t *probe, avl_index_t where)
+{
+	dsl_clonedup_entry_t *b;
+	dsl_clonedup_entry_t *a;
+	dsl_clonedup_entry_t *n;
+	boolean_t sb;
+	boolean_t sa;
+
+	b = avl_nearest(&dcl->dcl_index, where, AVL_BEFORE);
+	a = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
+	sb = b != NULL && dsl_clonedup_same_group(b, probe);
+	sa = a != NULL && dsl_clonedup_same_group(a, probe);
+	if (sb == sa)
+		return (B_FALSE);
+	n = sb ? AVL_PREV(&dcl->dcl_index, b) :
+	    AVL_NEXT(&dcl->dcl_index, a);
+	return (n == NULL || !dsl_clonedup_same_group(n, probe));
 }
 
 /* a group record and its dcg_next, see dsl_clonedup_gsrc_t */
@@ -983,28 +1196,251 @@ dsl_clonedup_mem_need(uint64_t n, uint64_t r)
 	    r * (sizeof (dsl_clonedup_src_t) + DCL_NEXT_EXTRA));
 }
 
+static boolean_t dsl_clonedup_has_match_walk(uint64_t flags,
+    uint64_t min_txg);
+
 /*
- * Whether add more bytes would take the index past its cap, counting
- * the sources and group records the order pass adds later.
+ * Whether the run is a default run that keeps the table.  -f, -q and
+ * the first fill match nothing older than their window.
  */
 static boolean_t
-dsl_clonedup_mem_over(dsl_clonedup_t *dcl, uint64_t add)
+dsl_clonedup_table_default(dsl_clonedup_t *dcl)
 {
-	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
-	return (dcl->dcl_mem_used + add +
-	    dsl_clonedup_mem_need(0, dcl->dcl_nrepeat) +
-	    dcl->dcl_nnext * DCL_NEXT_BYTES > dcl->dcl_mem_max);
+	return (dsl_clonedup_has_match_walk(dcl->dcl_phys.dclp_flags,
+	    dcl->dcl_phys.dclp_min_txg) &&
+	    dsl_clonedup_table_active(dcl));
 }
 
-/* Raise DCK_MEM_PEAK to what the index and the filter hold now. */
+/*
+ * Whether the index reserves room for what each group may take
+ * later: in a default run that keeps the table and does not seed,
+ * under dups or under all while a fill is pending.
+ */
+static boolean_t
+dsl_clonedup_reserves(dsl_clonedup_t *dcl)
+{
+	return (dsl_clonedup_table_default(dcl) &&
+	    !dsl_clonedup_table_seeding(dcl) &&
+	    dsl_clonedup_table_dups(dcl));
+}
+
+/*
+ * Whether a split becomes the cut: in a run that reserves, at one
+ * partition, before the run counted.  The walk then ends where it
+ * is, and the run counts its keys and plans its partitions, see
+ * dsl_clonedup_walk_done().  A LOOKUP ends the same way.  A dry run
+ * never counts, and a run that counted splits in place.
+ */
+static boolean_t
+dsl_clonedup_cuts(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	return (dsl_clonedup_reserves(dcl) &&
+	    p->dclp_partition_shift == 0 &&
+	    !(p->dclp_flags & DSF_CLONEDUP_DRYRUN) &&
+	    !(p->dclp_tflags & DCLP_TF_COUNTED));
+}
+
+/*
+ * What the index may still take: the sources and group records the
+ * order pass adds later, and the group the table records for each.
+ * A run that reserves counts for each group the source LOOKUP or the
+ * matching walk may attach, less the ones attached, and TABLE's
+ * candidate, and for each group of two entries or more a whole
+ * record.  The counts are of the groups measured: ngroups groups,
+ * nrepeat entries after the first of their group, nmulti groups of
+ * two entries or more, nsrc sources, and nnext groups of two entries
+ * or more with a source.  dcl_lock is held.
+ */
+static uint64_t
+dsl_clonedup_later_n(dsl_clonedup_t *dcl, uint64_t ngroups,
+    uint64_t nrepeat, uint64_t nmulti, uint64_t nsrc, uint64_t nnext)
+{
+	uint64_t later = dsl_clonedup_mem_need(0, nrepeat);
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (dsl_clonedup_reserves(dcl)) {
+		later += (ngroups > nsrc ? ngroups - nsrc : 0) *
+		    sizeof (dsl_clonedup_src_t) + ngroups *
+		    sizeof (dsl_clonedup_tcand_t) + nmulti *
+		    DCL_NEXT_BYTES;
+	} else {
+		later += nnext * DCL_NEXT_BYTES;
+		if (dsl_clonedup_table_active(dcl))
+			later += nrepeat *
+			    sizeof (dsl_clonedup_tcand_t);
+	}
+	return (later);
+}
+
+/* What the index may still take for its groups.  dcl_lock is held. */
+static uint64_t
+dsl_clonedup_index_later(dsl_clonedup_t *dcl)
+{
+	return (dsl_clonedup_later_n(dcl, dcl->dcl_ngroups,
+	    dcl->dcl_nrepeat, dcl->dcl_nmulti, dcl->dcl_nsrc,
+	    dcl->dcl_nnext));
+}
+
+/*
+ * The index's own bytes, which a split may free: its entries and
+ * sources, what dsl_clonedup_index_later() counts for them, and the
+ * partition's places.  dcl_lock is held.
+ */
+static uint64_t
+dsl_clonedup_index_own(dsl_clonedup_t *dcl)
+{
+	uint64_t own = dsl_clonedup_index_later(dcl);
+
+	own += dcl->dcl_nentries * sizeof (dsl_clonedup_entry_t) +
+	    dcl->dcl_nsrc * sizeof (dsl_clonedup_src_t);
+	if (dcl->dcl_tbl != NULL)
+		own += dcl->dcl_tbl->dtb_tw.tw_mem_part;
+	return (own);
+}
+
+/*
+ * The bytes of the largest group of the partition the index has
+ * measured: every entry of one key, with its sources and what
+ * dsl_clonedup_index_later() counts for them.  No split parts a key's
+ * entries.  Unless key's group is the largest already, a walk of the
+ * index measures it, and it becomes the largest when it is larger.
+ * dsl_clonedup_big_grow() adds to the largest as it grows, and the
+ * largest is dropped once an entry of its key leaves the index.
+ * dcl_lock is held.
+ */
+static uint64_t
+dsl_clonedup_big_group(dsl_clonedup_t *dcl, uint64_t key)
+{
+	dsl_clonedup_entry_t probe;
+	dsl_clonedup_entry_t *last = NULL;
+	dsl_clonedup_entry_t *e;
+	dsl_clonedup_entry_t *n;
+	avl_index_t where;
+	uint64_t nent = 0;
+	uint64_t ngroups = 0;
+	uint64_t nmulti = 0;
+	uint64_t nsrc = 0;
+	uint64_t nnext = 0;
+	uint64_t glen = 0;
+	uint64_t bytes;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (dcl->dcl_big_bytes != 0 && dcl->dcl_big_key == key)
+		return (dcl->dcl_big_bytes);
+	memset(&probe, 0, sizeof (probe));
+	probe.dce_key = key;
+	e = avl_find(&dcl->dcl_index, &probe, &where);
+	if (e == NULL)
+		e = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
+	for (; e != NULL && e->dce_key == key; e = n) {
+		boolean_t same = last != NULL &&
+		    dsl_clonedup_same_group(last, e);
+
+		n = AVL_NEXT(&dcl->dcl_index, e);
+		nent++;
+		if (!same) {
+			ngroups++;
+			glen = 1;
+		} else if (++glen == 2) {
+			nmulti++;
+		}
+		if (e->dce_src != NULL && n != NULL &&
+		    dsl_clonedup_same_group(e, n))
+			nnext++;
+		if (e->dce_src != NULL)
+			nsrc++;
+		last = e;
+	}
+	bytes = nent * sizeof (dsl_clonedup_entry_t) +
+	    nsrc * sizeof (dsl_clonedup_src_t) +
+	    dsl_clonedup_later_n(dcl, ngroups, nent - ngroups, nmulti,
+	    nsrc, nnext);
+	if (bytes > dcl->dcl_big_bytes) {
+		dcl->dcl_big_key = key;
+		dcl->dcl_big_bytes = bytes;
+	}
+	return (dcl->dcl_big_bytes);
+}
+
+/*
+ * The largest group grew by an entry or a source.  Add what the
+ * index's own bytes grew by from own, what they were before.
+ * dcl_lock is held.
+ */
 static void
+dsl_clonedup_big_grow(dsl_clonedup_t *dcl, uint64_t own)
+{
+	uint64_t now = dsl_clonedup_index_own(dcl);
+
+	if (now > own)
+		dcl->dcl_big_bytes += now - own;
+}
+
+/* Whether key's group is the largest one measured. */
+static boolean_t
+dsl_clonedup_is_big(const dsl_clonedup_t *dcl, uint64_t key)
+{
+	return (dcl->dcl_big_bytes != 0 && dcl->dcl_big_key == key);
+}
+
+/*
+ * The index's measured use: dcl_mem_used, S, what the index may
+ * still take, see dsl_clonedup_index_later(), and what sends and
+ * receives, and the table's tw_mem_look, took since the cap was set.
+ * The run's open readers, LOOKUP's readers of the spill among them,
+ * and its unsynced writes count only past DCT_IO_RESERVE, which
+ * dsl_clonedup_index_room() takes off the cap for them.  A spill's
+ * unsynced writes come out of the spill's share and do not count
+ * here, see dct_mem_sfly().  dcl_lock is held.
+ */
+static uint64_t
+dsl_clonedup_mem_use(dsl_clonedup_t *dcl)
+{
+	uint64_t used = dcl->dcl_mem_used;
+	uint64_t io;
+	uint64_t ext;
+	uint64_t look;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	io = dsl_clonedup_table_fly(dcl) + dsl_clonedup_table_rd(dcl);
+	used -= MIN(used, MIN(io, dsl_clonedup_table_reserve(dcl)));
+	ext = dsl_clonedup_table_ext(dcl);
+	if (dcl->dcl_tbl != NULL && ext > dcl->dcl_tbl->dtb_ext_base)
+		used += ext - dcl->dcl_tbl->dtb_ext_base;
+	look = dcl->dcl_tbl != NULL ?
+	    dcl->dcl_tbl->dtb_tw.tw_mem_look : 0;
+	if (dcl->dcl_tbl != NULL &&
+	    look > dcl->dcl_tbl->dtb_look_base)
+		used += look - dcl->dcl_tbl->dtb_look_base;
+	return (used + dcl->dcl_nsum_bytes +
+	    dsl_clonedup_index_later(dcl));
+}
+
+/* Whether add more bytes would take the index past its cap. */
+boolean_t
+dsl_clonedup_mem_over(dsl_clonedup_t *dcl, uint64_t add)
+{
+	return (dsl_clonedup_mem_use(dcl) + add > dcl->dcl_mem_max);
+}
+
+/*
+ * Raise DCK_MEM_PEAK to what the index, the filter and the table
+ * hold now.
+ */
+void
 dsl_clonedup_mem_note(dsl_clonedup_t *dcl)
 {
-	uint64_t now = dcl->dcl_mem_used;
+	uint64_t now = dcl->dcl_mem_used + dcl->dcl_nsum_bytes;
 
 	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
 	if (dcl->dcl_filter != NULL)
 		now += dcl->dcl_filter->dcf_bytes;
+	if (dcl->dcl_tbl != NULL)
+		now += dcl->dcl_tbl->dtb_tw.tw_mem_run +
+		    dcl->dcl_tbl->dtb_tw.tw_mem_sfly +
+		    dcl->dcl_tbl->dtb_mem_ext;
 	if (now > dcl->dcl_mem_peak) {
 		DCL_BUMP(dcl, DCK_MEM_PEAK, now - dcl->dcl_mem_peak);
 		dcl->dcl_mem_peak = now;
@@ -1016,7 +1452,7 @@ dsl_clonedup_mem_note(dsl_clonedup_t *dcl)
  * the half of the current partition being kept.  The other half is
  * revisited by a later pass of this run.
  */
-static void
+void
 dsl_clonedup_split(dsl_clonedup_t *dcl)
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
@@ -1024,6 +1460,7 @@ dsl_clonedup_split(dsl_clonedup_t *dcl)
 	dsl_clonedup_entry_t *next;
 	dsl_clonedup_entry_t *last = NULL;
 	uint64_t before = dcl->dcl_nentries;
+	uint64_t glen = 0;
 
 	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
 	if (p->dclp_partition_shift >= DCL_MAX_PARTITION_SHIFT)
@@ -1032,6 +1469,8 @@ dsl_clonedup_split(dsl_clonedup_t *dcl)
 	p->dclp_partition <<= 1;
 	dcl->dcl_nrepeat = 0;
 	dcl->dcl_nnext = 0;
+	dcl->dcl_ngroups = 0;
+	dcl->dcl_nmulti = 0;
 	for (e = avl_first(&dcl->dcl_index); e != NULL; e = next) {
 		next = AVL_NEXT(&dcl->dcl_index, e);
 		if (dsl_clonedup_partition_of(e->dce_key,
@@ -1041,13 +1480,21 @@ dsl_clonedup_split(dsl_clonedup_t *dcl)
 			p->dclp_blocks_indexed--;
 			continue;
 		}
-		if (last != NULL && dsl_clonedup_same_group(last, e))
+		if (last != NULL &&
+		    dsl_clonedup_same_group(last, e)) {
 			dcl->dcl_nrepeat++;
+			if (++glen == 2)
+				dcl->dcl_nmulti++;
+		} else {
+			dcl->dcl_ngroups++;
+			glen = 1;
+		}
 		if (e->dce_src != NULL && next != NULL &&
 		    dsl_clonedup_same_group(e, next))
 			dcl->dcl_nnext++;
 		last = e;
 	}
+	dsl_clonedup_table_trim(dcl);
 	dcl->dcl_splits++;
 	zfs_dbgmsg("clonedup: %s: index over %llu bytes, split into "
 	    "%llu partitions, kept %llu of %llu entries",
@@ -1059,11 +1506,12 @@ dsl_clonedup_split(dsl_clonedup_t *dcl)
 
 /*
  * Whether a split leaves the partition that gets key less to hold:
- * whether an entry of the index falls in the other half from key.
- * No split parts a group from its probe, so without one a split
- * only doubles the partition count.  The index keeps its keys in
- * order, and they share the partition's bits, so its first and last
- * entries tell.  dcl_lock is held.
+ * whether an entry of the index, or a place or candidate of the
+ * table, falls in the other half from key.  No split parts a group
+ * from its probe, so without one a split only doubles the partition
+ * count.  The index keeps its keys in order, and they share the
+ * partition's bits, so its first and last entries tell.  dcl_lock
+ * is held.
  */
 static boolean_t
 dsl_clonedup_split_frees(dsl_clonedup_t *dcl, uint64_t key)
@@ -1083,13 +1531,47 @@ dsl_clonedup_split_frees(dsl_clonedup_t *dcl, uint64_t key)
 	if (e != NULL &&
 	    dsl_clonedup_partition_of(e->dce_key, shift) != half)
 		return (B_TRUE);
-	return (B_FALSE);
+	return (dsl_clonedup_table_parts(dcl, key, shift));
+}
+
+/*
+ * Whether the index splits before add more bytes for key go in.  A
+ * split frees only the index's own bytes, see
+ * dsl_clonedup_index_own().  The rest of what dsl_clonedup_mem_use()
+ * counts stays, so the index splits to fit what the rest leaves of
+ * its cap, and the rest never leaves it less than half.  When add
+ * would not fit that in an empty index, no split makes room, and add
+ * goes in at the partition count the run has.  Once the index is
+ * over that room, the largest group it measured counts as fixed
+ * too, see dsl_clonedup_big_group().  The other keys split to fit
+ * beside it, and the index passes its cap by the group's size.  add
+ * also goes in at the partition count the run has when no split
+ * leaves the partition that gets key less to hold, see
+ * dsl_clonedup_split_frees().  dcl_lock is held.
+ */
+boolean_t
+dsl_clonedup_split_wanted(dsl_clonedup_t *dcl, uint64_t key,
+    uint64_t add)
+{
+	uint64_t max = dcl->dcl_mem_max;
+	uint64_t use = dsl_clonedup_mem_use(dcl);
+	uint64_t own = dsl_clonedup_index_own(dcl);
+	uint64_t fixed;
+	uint64_t room;
+
+	fixed = use > own ? use - own : 0;
+	room = max - MIN(fixed, max / 2);
+	if (add > room || use - fixed + add <= room)
+		return (B_FALSE);
+	fixed += MIN(dsl_clonedup_big_group(dcl, key), use - fixed);
+	return (use - fixed + add > room &&
+	    dsl_clonedup_split_frees(dcl, key));
 }
 
 /*
  * Block keys.
  */
-static uint64_t
+uint64_t
 dsl_clonedup_bp_key(const blkptr_t *bp)
 {
 	const zio_cksum_t *c = &bp->blk_cksum;
@@ -1098,7 +1580,7 @@ dsl_clonedup_bp_key(const blkptr_t *bp)
 	    c->zc_word[3]));
 }
 
-static uint64_t
+uint64_t
 dsl_clonedup_bp_prop(const blkptr_t *bp)
 {
 	uint64_t p = bp->blk_prop & DCE_PROP_BP_MASK;
@@ -1110,6 +1592,18 @@ dsl_clonedup_bp_prop(const blkptr_t *bp)
 	 */
 	DCE_PROP_SET_NDVAS(p, BP_GET_NDVAS(bp));
 	return (p);
+}
+
+/* BP_GET_BIRTH() less the physical birth, see DCE_LBOFF_NONE. */
+int32_t
+dsl_clonedup_bp_lboff(const blkptr_t *bp)
+{
+	int64_t d = (int64_t)BP_GET_BIRTH(bp) -
+	    (int64_t)BP_GET_PHYSICAL_BIRTH(bp);
+
+	if (d <= INT32_MIN || d > INT32_MAX)
+		return (DCE_LBOFF_NONE);
+	return ((int32_t)d);
 }
 
 /*
@@ -1200,6 +1694,7 @@ dsl_clonedup_entry_fill(dsl_clonedup_entry_t *e, const blkptr_t *bp,
 	e->dce_blkszsec = dnp->dn_datablkszsec;
 	e->dce_dntype = dnp->dn_type;
 	e->dce_flags = flags;
+	e->dce_lboff = dsl_clonedup_bp_lboff(bp);
 	if (dnp->dn_type == DMU_OT_ZVOL)
 		e->dce_flags |= DCE_F_ZVOL;
 }
@@ -1218,8 +1713,220 @@ dsl_clonedup_src_fill(dsl_clonedup_src_t *s, const blkptr_t *bp,
 	s->dcs_blkszsec = dnp->dn_datablkszsec;
 	s->dcs_dntype = dnp->dn_type;
 	s->dcs_flags = flags;
+	s->dcs_lboff = dsl_clonedup_bp_lboff(bp);
 	if (dnp->dn_type == DMU_OT_ZVOL)
 		s->dcs_flags |= DCE_F_ZVOL;
+}
+
+/*
+ * Whether the counting filter drops a key it saw once.  In a default
+ * run that keeps the table it drops none, since a key seen once among
+ * the new blocks may match old data.
+ */
+static boolean_t
+dsl_clonedup_filter_drops(dsl_clonedup_t *dcl, uint64_t key)
+{
+	return (dcl->dcl_filter != NULL &&
+	    !dsl_clonedup_table_default(dcl) &&
+	    !dsl_clonedup_filter_repeats(dcl->dcl_filter, key));
+}
+
+/*
+ * The birth a counting walk's block must be above.  In a default run
+ * that keeps the table that is the dataset's cut, as for the index.
+ */
+static uint64_t
+dsl_clonedup_count_cut(dsl_clonedup_t *dcl)
+{
+	if (dsl_clonedup_table_default(dcl))
+		return (dsl_clonedup_table_cut(dcl));
+	return (dcl->dcl_phys.dclp_min_txg);
+}
+
+/*
+ * Whether the walk in progress sums n, see the table: the first
+ * index walk, or the COUNT walk, of a default run that keeps the
+ * table, until the n-final bit is set.  It enters clonedup=off
+ * datasets.  A dry run sums none.
+ */
+boolean_t
+dsl_clonedup_sums_n(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p;
+
+	if (dcl == NULL)
+		return (B_FALSE);
+	p = &dcl->dcl_phys;
+	return ((p->dclp_phase == POOL_CLONEDUP_INDEX ||
+	    p->dclp_phase == POOL_CLONEDUP_COUNT) &&
+	    !(p->dclp_flags & DSF_CLONEDUP_DRYRUN) &&
+	    !(p->dclp_tflags & DCLP_TF_NFINAL) &&
+	    dsl_clonedup_table_default(dcl));
+}
+
+/*
+ * The nodes an add at where, from a find that missed, gives bt: none
+ * when its leaf has room, else the new leaf, a core for each full
+ * core above it, and a new root when the split reaches the root.
+ */
+uint64_t
+dsl_clonedup_bt_nodes(const zfs_btree_t *bt,
+    const zfs_btree_index_t *where)
+{
+	const zfs_btree_hdr_t *h = where->bti_node;
+	uint64_t n = 1;
+
+	if (h == NULL)
+		return (1);
+	if (h->bth_count < bt->bt_leaf_cap)
+		return (0);
+	while (h->bth_parent != NULL &&
+	    h->bth_parent->btc_hdr.bth_count == BTREE_CORE_ELEMS) {
+		h = &h->bth_parent->btc_hdr;
+		n++;
+	}
+	return (h->bth_parent == NULL ? n + 1 : n);
+}
+
+/* Drop S and the sum of the walk that sums n.  dcl_lock is held. */
+static void
+dsl_clonedup_nsum_clear(dsl_clonedup_t *dcl)
+{
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	zfs_btree_clear(&dcl->dcl_nsum);
+	dcl->dcl_nsum_bytes = 0;
+	dcl->dcl_nsum_n = 0;
+	dcl->dcl_nsum_lookups = 0;
+}
+
+/*
+ * The walk that sums n passes a dataset's pointer that is not a hole,
+ * an embedded pointer or the intent log's, see the table's "n".  An
+ * original pointer counts its dsize.  A clone pointer counts it when
+ * no other pointer holds the block, and otherwise goes in S, which
+ * dsl_clonedup_n_final() sums.  S takes a block while its nodes and
+ * the ones the add makes fit a sixteenth of the cap, or one leaf
+ * when that is less.  Of a dedup block only the original counts, as
+ * the DDT counts the rest.  The BRT lookup runs before dcl_lock is
+ * taken.
+ */
+void
+dsl_clonedup_n_visit(dsl_clonedup_t *dcl, const blkptr_t *bp)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+	uint64_t birth = BP_GET_PHYSICAL_BIRTH(bp);
+	dsl_clonedup_nsum_t d;
+	dsl_clonedup_nsum_t *s;
+	zfs_btree_index_t where;
+	uint64_t nodes;
+	uint64_t r = 0;
+
+	if (birth <= p->dclp_min_txg || birth > p->dclp_max_txg)
+		return;
+	d.dns_dsize = bp_get_dsize_sync(spa, bp);
+	if (BP_GET_BIRTH(bp) == birth) {
+		dcl->dcl_nsum_n += d.dns_dsize;
+		return;
+	}
+	if (BP_GET_DEDUP(bp))
+		return;
+	d.dns_vdev = DVA_GET_VDEV(&bp->blk_dva[0]);
+	d.dns_offset = DVA_GET_OFFSET(&bp->blk_dva[0]);
+	s = zfs_btree_find(&dcl->dcl_nsum, &d, &where);
+	if (s != NULL) {
+		if (s->dns_seen < UINT32_MAX)
+			s->dns_seen++;
+		return;
+	}
+	/* a lookup that fails counts the pointer whole */
+	if (brt_maybe_exists(spa, bp)) {
+		dcl->dcl_nsum_lookups++;
+		if (brt_entry_refcount(spa, bp, &r) != 0)
+			r = 0;
+	}
+	if (r == 0) {
+		dcl->dcl_nsum_n += d.dns_dsize;
+		return;
+	}
+	mutex_enter(&dcl->dcl_lock);
+	if ((dcl->dcl_nsum.bt_num_nodes +
+	    dsl_clonedup_bt_nodes(&dcl->dcl_nsum, &where)) *
+	    BTREE_LEAF_SIZE > MAX(dsl_clonedup_mem_max(dcl) / 16,
+	    BTREE_LEAF_SIZE)) {
+		/* past S's budget, the pointer's share */
+		mutex_exit(&dcl->dcl_lock);
+		dcl->dcl_nsum_n += d.dns_dsize / (r + 1);
+		return;
+	}
+	d.dns_refs = MIN(r, UINT32_MAX);
+	d.dns_seen = 1;
+	nodes = dcl->dcl_nsum.bt_num_nodes;
+	zfs_btree_add_idx(&dcl->dcl_nsum, &d, &where);
+	dcl->dcl_nsum_bytes += (dcl->dcl_nsum.bt_num_nodes - nodes) *
+	    BTREE_LEAF_SIZE;
+	dsl_clonedup_mem_note(dcl);
+	mutex_exit(&dcl->dcl_lock);
+}
+
+/*
+ * The walk that sums n has ended.  A block in S with more clone
+ * pointers than the BRT counts lost its original, so its dsize
+ * counts.  With no more, the original is there and counted itself.
+ * n is final then.  dcl_lock is held.
+ */
+static void
+dsl_clonedup_n_final(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	zfs_btree_index_t where;
+	dsl_clonedup_nsum_t *s;
+	uint64_t n = dcl->dcl_nsum_n;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	for (s = zfs_btree_first(&dcl->dcl_nsum, &where); s != NULL;
+	    s = zfs_btree_next(&dcl->dcl_nsum, &where, &where)) {
+		if (s->dns_seen >= (uint64_t)s->dns_refs + 1)
+			n += s->dns_dsize;
+	}
+	p->dclp_new_bytes = n;
+	p->dclp_tflags |= DCLP_TF_NFINAL;
+	zfs_dbgmsg("clonedup: %s: n is %llu bytes, with %llu blocks "
+	    "in S and %llu BRT lookups",
+	    spa_name(dcl->dcl_dp->dp_spa), (u_longlong_t)n,
+	    (u_longlong_t)zfs_btree_numnodes(&dcl->dcl_nsum),
+	    (u_longlong_t)dcl->dcl_nsum_lookups);
+	dsl_clonedup_nsum_clear(dcl);
+}
+
+/*
+ * Put probe in the index at where, with the counts mem_over() reads.
+ * repeat says it joins a group.  dcl_lock is held.
+ */
+static void
+dsl_clonedup_index_add(dsl_clonedup_t *dcl,
+    const dsl_clonedup_entry_t *probe, avl_index_t where,
+    boolean_t repeat)
+{
+	dsl_clonedup_entry_t *e;
+	boolean_t big = dsl_clonedup_is_big(dcl, probe->dce_key);
+	uint64_t own = big ? dsl_clonedup_index_own(dcl) : 0;
+
+	if (!repeat)
+		dcl->dcl_ngroups++;
+	else if (dsl_clonedup_index_pairs(dcl, probe, where))
+		dcl->dcl_nmulti++;
+	e = kmem_cache_alloc(dsl_clonedup_entry_cache, KM_SLEEP);
+	*e = *probe;
+	avl_insert(&dcl->dcl_index, e, where);
+	dcl->dcl_nentries++;
+	if (repeat)
+		dcl->dcl_nrepeat++;
+	dcl->dcl_mem_used += sizeof (*e);
+	dsl_clonedup_mem_note(dcl);
+	dcl->dcl_phys.dclp_blocks_indexed++;
+	if (big)
+		dsl_clonedup_big_grow(dcl, own);
 }
 
 /*
@@ -1237,7 +1944,6 @@ dsl_clonedup_insert(dsl_clonedup_t *dcl, const blkptr_t *bp,
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	dsl_clonedup_entry_t probe;
-	dsl_clonedup_entry_t *e;
 	avl_index_t where;
 	boolean_t repeat;
 
@@ -1246,46 +1952,115 @@ dsl_clonedup_insert(dsl_clonedup_t *dcl, const blkptr_t *bp,
 	    p->dclp_partition_shift) != p->dclp_partition)
 		return;
 	/* A key the counting pass saw only once has no partner. */
-	if (dcl->dcl_filter != NULL &&
-	    !dsl_clonedup_filter_repeats(dcl->dcl_filter,
-	    probe.dce_key)) {
+	if (dsl_clonedup_filter_drops(dcl, probe.dce_key)) {
 		DCL_BUMP(dcl, DCK_FILTER_DROPPED, 1);
 		return;
 	}
 	if (avl_find(&dcl->dcl_index, &probe, &where) != NULL)
 		return;
 	/*
-	 * Split before the entry goes in, so the index holds no more
-	 * than its cap, unless no split leaves the probe's partition
-	 * less to hold, see dsl_clonedup_split_frees().  A split
-	 * drops whole groups, so it cannot change whether the probe
-	 * joins one.
+	 * Split before the entry goes in, see
+	 * dsl_clonedup_split_wanted().  A split drops whole groups,
+	 * so it cannot change whether the probe joins one.
 	 */
 	repeat = dsl_clonedup_index_repeat(dcl, &probe, where);
-	while (dsl_clonedup_mem_over(dcl,
+	while (dsl_clonedup_split_wanted(dcl, probe.dce_key,
 	    dsl_clonedup_mem_need(1, repeat)) &&
-	    dsl_clonedup_split_frees(dcl, probe.dce_key) &&
 	    p->dclp_partition_shift < DCL_MAX_PARTITION_SHIFT) {
+		if (dsl_clonedup_cuts(dcl)) {
+			dcl->dcl_cut = B_TRUE;
+			return;
+		}
 		dsl_clonedup_split(dcl);
 		if (dsl_clonedup_partition_of(probe.dce_key,
 		    p->dclp_partition_shift) != p->dclp_partition)
 			return;
 		(void) avl_find(&dcl->dcl_index, &probe, &where);
 	}
-
-	e = kmem_cache_alloc(dsl_clonedup_entry_cache, KM_SLEEP);
-	*e = probe;
-	avl_insert(&dcl->dcl_index, e, where);
-	dcl->dcl_nentries++;
-	if (repeat)
-		dcl->dcl_nrepeat++;
-	dcl->dcl_mem_used += sizeof (*e);
-	dsl_clonedup_mem_note(dcl);
-	p->dclp_blocks_indexed++;
+	dsl_clonedup_index_add(dcl, &probe, where, repeat);
 }
 
-static boolean_t dsl_clonedup_src_better(
-    const dsl_clonedup_src_t *a, const dsl_clonedup_src_t *b);
+/*
+ * The first entry of the group of (key, prop), or NULL.  dcl_lock is
+ * held.
+ */
+static dsl_clonedup_entry_t *
+dsl_clonedup_group_find(dsl_clonedup_t *dcl, uint64_t key,
+    uint64_t prop)
+{
+	dsl_clonedup_entry_t probe;
+	dsl_clonedup_entry_t *e;
+	avl_index_t where;
+
+	memset(&probe, 0, sizeof (probe));
+	probe.dce_key = key;
+	probe.dce_prop = prop;
+	e = avl_find(&dcl->dcl_index, &probe, &where);
+	if (e == NULL)
+		e = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
+	if (e == NULL || e->dce_key != key || e->dce_prop != prop)
+		return (NULL);
+	return (e);
+}
+
+/*
+ * Make cand the source of the group whose first entry is e, or keep
+ * the better of cand and the group's source.  Returns false when a
+ * split dropped the group, or the run cut instead of a split.
+ * dcl_lock is held.
+ */
+static boolean_t
+dsl_clonedup_src_attach(dsl_clonedup_t *dcl, dsl_clonedup_entry_t *e,
+    const dsl_clonedup_src_t *cand)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_entry_t *n;
+	uint64_t key = e->dce_key;
+	boolean_t two;
+	boolean_t big;
+	uint64_t add;
+	uint64_t own;
+
+	if (e->dce_src != NULL) {
+		if (dsl_clonedup_src_better(cand, e->dce_src))
+			*e->dce_src = *cand;
+		return (B_TRUE);
+	}
+	/*
+	 * Split first, as dsl_clonedup_insert() does.  The group
+	 * shares e's key, so it survives any split that keeps the
+	 * key.  A group of two entries or more with a source may get
+	 * a record, see dsl_clonedup_mem_need().
+	 */
+	n = AVL_NEXT(&dcl->dcl_index, e);
+	two = n != NULL && dsl_clonedup_same_group(e, n);
+	/* a run that reserves has room for both already */
+	add = dsl_clonedup_reserves(dcl) ? 0 : sizeof (*cand) +
+	    (two ? DCL_NEXT_BYTES : 0);
+	while (dsl_clonedup_split_wanted(dcl, key, add) &&
+	    p->dclp_partition_shift < DCL_MAX_PARTITION_SHIFT) {
+		if (dsl_clonedup_cuts(dcl)) {
+			dcl->dcl_cut = B_TRUE;
+			return (B_FALSE);
+		}
+		dsl_clonedup_split(dcl);
+		if (dsl_clonedup_partition_of(key,
+		    p->dclp_partition_shift) != p->dclp_partition)
+			return (B_FALSE);
+	}
+	big = dsl_clonedup_is_big(dcl, key);
+	own = big ? dsl_clonedup_index_own(dcl) : 0;
+	e->dce_src = kmem_zalloc(sizeof (*e->dce_src), KM_SLEEP);
+	*e->dce_src = *cand;
+	dcl->dcl_nsrc++;
+	if (two)
+		dcl->dcl_nnext++;
+	dcl->dcl_mem_used += sizeof (dsl_clonedup_src_t);
+	dsl_clonedup_mem_note(dcl);
+	if (big)
+		dsl_clonedup_big_grow(dcl, own);
+	return (B_TRUE);
+}
 
 /*
  * Phase two: an older block with the same key and properties as a
@@ -1300,87 +2075,174 @@ dsl_clonedup_match(dsl_clonedup_t *dcl, const blkptr_t *bp,
     uint8_t flags)
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
-	dsl_clonedup_entry_t probe;
 	dsl_clonedup_entry_t *e;
-	dsl_clonedup_entry_t *n;
 	dsl_clonedup_src_t cand;
-	avl_index_t where;
-	boolean_t two;
+	uint64_t key;
 
 	if (flags & DCE_F_REMOVED)
 		return;
-	memset(&probe, 0, sizeof (probe));
-	probe.dce_key = dsl_clonedup_bp_key(bp);
-	probe.dce_prop = dsl_clonedup_bp_prop(bp);
-	if (dsl_clonedup_partition_of(probe.dce_key,
+	key = dsl_clonedup_bp_key(bp);
+	if (dsl_clonedup_partition_of(key,
 	    p->dclp_partition_shift) != p->dclp_partition)
 		return;
-
-	e = avl_find(&dcl->dcl_index, &probe, &where);
+	e = dsl_clonedup_group_find(dcl, key,
+	    dsl_clonedup_bp_prop(bp));
 	if (e == NULL)
-		e = avl_nearest(&dcl->dcl_index, where, AVL_AFTER);
-	if (e == NULL || e->dce_key != probe.dce_key ||
-	    e->dce_prop != probe.dce_prop)
 		return;
-
 	dsl_clonedup_src_fill(&cand, bp, zb, dnp, flags);
-	if (e->dce_src != NULL) {
-		if (dsl_clonedup_src_better(&cand, e->dce_src))
-			*e->dce_src = cand;
+	(void) dsl_clonedup_src_attach(dcl, e, &cand);
+}
+
+/*
+ * LOOKUP's source for the group of (key, prop), as the matching walk
+ * attaches one.  Returns false when the group is not in the index,
+ * a split dropped it, or the run cut, see dsl_clonedup_cuts().
+ * dcl_lock is held.
+ */
+boolean_t
+dsl_clonedup_attach(dsl_clonedup_t *dcl, uint64_t key, uint64_t prop,
+    const dsl_clonedup_src_t *cand)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_entry_t *e;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (!dcl->dcl_index_active || dsl_clonedup_partition_of(key,
+	    p->dclp_partition_shift) != p->dclp_partition)
+		return (B_FALSE);
+	if ((e = dsl_clonedup_group_find(dcl, key, prop)) == NULL)
+		return (B_FALSE);
+	return (dsl_clonedup_src_attach(dcl, e, cand));
+}
+
+/*
+ * Drop the group of (key, prop) from the index, with the counts
+ * dsl_clonedup_index_add() keeps.  dcl_lock is held.
+ */
+static void
+dsl_clonedup_group_drop(dsl_clonedup_t *dcl, uint64_t key,
+    uint64_t prop)
+{
+	dsl_clonedup_entry_t *e = dsl_clonedup_group_find(dcl, key,
+	    prop);
+	dsl_clonedup_entry_t *next;
+	uint64_t n = 0;
+
+	while (e != NULL && e->dce_key == key &&
+	    e->dce_prop == prop) {
+		next = AVL_NEXT(&dcl->dcl_index, e);
+		avl_remove(&dcl->dcl_index, e);
+		dsl_clonedup_entry_free(dcl, e);
+		n++;
+		e = next;
+	}
+	if (n == 0)
+		return;
+	if (dcl->dcl_ngroups > 0)
+		dcl->dcl_ngroups--;
+	if (n > 1 && dcl->dcl_nmulti > 0)
+		dcl->dcl_nmulti--;
+	dcl->dcl_nrepeat -= MIN(dcl->dcl_nrepeat, n - 1);
+}
+
+/*
+ * A place of a takeover key on the prune walk, of any birth and in
+ * any partition.  The index holds the takeover keys' places within
+ * the budget the prune gave it, and nothing splits.  A key whose
+ * next place would pass it leaves the index and the takeover set.
+ * Its records wait for the next prune.  The prune drops the key only
+ * when its own places pass the budget, measured as the bytes the
+ * index counted for them and for the next place, as if the key were
+ * alone.  So what other keys, sends, receives or readers take makes
+ * keys wait and drops none.  dcl_lock is held.
+ */
+static void
+dsl_clonedup_tko_insert(dsl_clonedup_t *dcl, const blkptr_t *bp,
+    const zbookmark_phys_t *zb, const dnode_phys_t *dnp,
+    uint8_t flags)
+{
+	dsl_clonedup_entry_t probe;
+	avl_index_t where;
+	boolean_t repeat;
+	boolean_t wait;
+	uint64_t own;
+
+	dsl_clonedup_entry_fill(&probe, bp, zb, dnp, flags);
+	if (avl_find(&dcl->dcl_index, &probe, &where) != NULL)
+		return;
+	repeat = dsl_clonedup_index_repeat(dcl, &probe, where);
+	if (dsl_clonedup_mem_over(dcl,
+	    dsl_clonedup_mem_need(1, repeat))) {
+		own = dsl_clonedup_index_own(dcl);
+		dsl_clonedup_group_drop(dcl, probe.dce_key,
+		    probe.dce_prop);
+		own -= MIN(own, dsl_clonedup_index_own(dcl));
+		wait = own + dsl_clonedup_mem_need(1, repeat) <=
+		    dsl_clonedup_table_tko_room(dcl);
+		dsl_clonedup_table_tko_drop(dcl, probe.dce_key,
+		    probe.dce_prop, wait);
 		return;
 	}
-	/*
-	 * Split first, as dsl_clonedup_insert() does.  e shares the
-	 * probe's key, so e and the rest of its group survive any
-	 * split the probe survives.  A group of two entries or more
-	 * with a source may get a record, see
-	 * dsl_clonedup_mem_need().
-	 */
-	n = AVL_NEXT(&dcl->dcl_index, e);
-	two = n != NULL && dsl_clonedup_same_group(e, n);
-	while (dsl_clonedup_mem_over(dcl, sizeof (cand) +
-	    (two ? DCL_NEXT_BYTES : 0)) &&
-	    dsl_clonedup_split_frees(dcl, probe.dce_key) &&
-	    p->dclp_partition_shift < DCL_MAX_PARTITION_SHIFT) {
-		dsl_clonedup_split(dcl);
-		if (dsl_clonedup_partition_of(probe.dce_key,
-		    p->dclp_partition_shift) != p->dclp_partition)
-			return;
-	}
-	e->dce_src = kmem_zalloc(sizeof (*e->dce_src), KM_SLEEP);
-	*e->dce_src = cand;
-	dcl->dcl_nsrc++;
-	if (two)
-		dcl->dcl_nnext++;
-	dcl->dcl_mem_used += sizeof (dsl_clonedup_src_t);
-	dsl_clonedup_mem_note(dcl);
+	dsl_clonedup_index_add(dcl, &probe, where, repeat);
+}
+
+/*
+ * Whether a counting walk or the spill walk wants the block's key.
+ * A restart that counts again counts and spills only the keys of the
+ * partition it kept and of the ones after it, see
+ * dsl_clonedup_run_setup().
+ */
+static boolean_t
+dsl_clonedup_part_left(dsl_clonedup_t *dcl, const blkptr_t *bp)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	return (!dcl->dcl_recount || p->dclp_partition == 0 ||
+	    dsl_clonedup_partition_of(dsl_clonedup_bp_key(bp),
+	    p->dclp_partition_shift) >= p->dclp_partition);
 }
 
 /*
  * Whether the scan's walk can use a block, judged from its birth and
  * key alone.  The scan callback asks before it looks the block up in
  * the BRT and takes dcl_lock.  Only the walk's own thread changes the
- * fields read here, so no lock is needed.
+ * fields read here, so no lock is needed.  The prune walk wants the
+ * places of the takeover keys, of any birth, and the spill walk the
+ * old blocks whose keys the counting filter holds, in every
+ * partition the run has left.
  */
 boolean_t
 dsl_clonedup_wanted(dsl_clonedup_t *dcl, const blkptr_t *bp)
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	uint64_t birth = BP_GET_PHYSICAL_BIRTH(bp);
+	uint64_t cut = dsl_clonedup_table_cut(dcl);
 	uint64_t key;
 
 	switch (p->dclp_phase) {
 	case POOL_CLONEDUP_COUNT:
 		return (dcl->dcl_filter != NULL &&
-		    birth > p->dclp_min_txg);
+		    birth > dsl_clonedup_count_cut(dcl) &&
+		    dsl_clonedup_part_left(dcl, bp));
 	case POOL_CLONEDUP_INDEX:
-		if (birth <= p->dclp_min_txg)
+		if (birth <= cut)
 			return (B_FALSE);
 		break;
 	case POOL_CLONEDUP_MATCH:
-		if (birth > p->dclp_min_txg)
+		if (birth > cut)
 			return (B_FALSE);
+		if (dcl->dcl_spill_walk) {
+			return (dcl->dcl_filter != NULL &&
+			    dsl_clonedup_part_left(dcl, bp) &&
+			    dsl_clonedup_filter_get(dcl->dcl_filter,
+			    dsl_clonedup_bp_key(bp)) != 0);
+		}
 		break;
+	case POOL_CLONEDUP_PRUNE:
+		return (dcl->dcl_index_active &&
+		    dsl_clonedup_table_tko_has(dcl,
+		    dsl_clonedup_bp_key(bp),
+		    dsl_clonedup_bp_prop(bp)));
 	default:
 		return (B_FALSE);
 	}
@@ -1392,8 +2254,7 @@ dsl_clonedup_wanted(dsl_clonedup_t *dcl, const blkptr_t *bp)
 		return (B_FALSE);
 	/* A key the counting pass saw only once has no partner. */
 	if (p->dclp_phase == POOL_CLONEDUP_INDEX &&
-	    dcl->dcl_filter != NULL &&
-	    !dsl_clonedup_filter_repeats(dcl->dcl_filter, key)) {
+	    dsl_clonedup_filter_drops(dcl, key)) {
 		DCL_BUMP(dcl, DCK_FILTER_DROPPED, 1);
 		return (B_FALSE);
 	}
@@ -1414,29 +2275,50 @@ dsl_clonedup_visit(dsl_clonedup_t *dcl, const blkptr_t *bp,
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	uint64_t birth = BP_GET_PHYSICAL_BIRTH(bp);
+	uint64_t cut = dsl_clonedup_table_cut(dcl);
+	dsl_clonedup_tsrc_t rec;
 
 	mutex_enter(&dcl->dcl_lock);
 	p->dclp_blocks_examined++;
+	if (dcl->dcl_spill_walk) {
+		mutex_exit(&dcl->dcl_lock);
+		/* an old block's source, for every partition */
+		if (p->dclp_phase != POOL_CLONEDUP_MATCH ||
+		    birth > cut || (flags & DCE_F_REMOVED))
+			return;
+		memset(&rec, 0, sizeof (rec));
+		rec.dsr_key = dsl_clonedup_bp_key(bp);
+		rec.dsr_prop = dsl_clonedup_bp_prop(bp);
+		dsl_clonedup_src_fill(&rec.dsr_src[0], bp, zb, dnp,
+		    flags);
+		dsl_clonedup_table_spill_add(dcl, DCT_SP_SOURCE,
+		    &rec);
+		return;
+	}
 	if (dcl->dcl_index_active ||
 	    (p->dclp_phase == POOL_CLONEDUP_COUNT &&
 	    dcl->dcl_filter != NULL)) {
 		switch (p->dclp_phase) {
 		case POOL_CLONEDUP_COUNT:
-			if (birth > p->dclp_min_txg) {
+			if (birth > dsl_clonedup_count_cut(dcl)) {
 				dsl_clonedup_filter_bump(
 				    dcl->dcl_filter,
 				    dsl_clonedup_bp_key(bp));
 			}
 			break;
 		case POOL_CLONEDUP_INDEX:
-			if (birth > p->dclp_min_txg)
+			if (birth > cut)
 				dsl_clonedup_insert(dcl, bp, zb, dnp,
 				    flags);
 			break;
 		case POOL_CLONEDUP_MATCH:
-			if (birth <= p->dclp_min_txg)
+			if (birth <= cut)
 				dsl_clonedup_match(dcl, bp, zb, dnp,
 				    flags);
+			break;
+		case POOL_CLONEDUP_PRUNE:
+			dsl_clonedup_tko_insert(dcl, bp, zb, dnp,
+			    flags);
 			break;
 		default:
 			break;
@@ -1590,7 +2472,8 @@ dsl_clonedup_filter_prepare(dsl_pool_t *dp, uint64_t flags)
 	if (dcl == NULL)
 		return (NULL);
 	if (!(flags & DSF_CLONEDUP_FULL))
-		min_txg = dsl_clonedup_last_txg(dp);
+		min_txg = dsl_clonedup_table_min_txg(dp, flags,
+		    dsl_clonedup_last_txg(dp));
 	if (dsl_clonedup_has_match_walk(flags, min_txg))
 		return (NULL);
 	saved = kmem_alloc(sizeof (*saved), KM_SLEEP);
@@ -1623,11 +2506,40 @@ dsl_clonedup_filter_free(dsl_clonedup_filter_t *f)
  * Run and phase control, driven from dsl_scan_sync().
  */
 /*
+ * A, what the pool holds allocated: the deflated allocations of the
+ * normal, special and dedup classes less their deferred frees, less
+ * the MOS, which holds the table and its spill.  Signed, and 0 at
+ * least.
+ */
+static uint64_t
+dsl_clonedup_alloc_now(dsl_pool_t *dp)
+{
+	spa_t *spa = dp->dp_spa;
+	metaslab_class_t *mc[] = {
+		spa_normal_class(spa), spa_special_class(spa),
+		spa_dedup_class(spa)
+	};
+	int64_t a = 0;
+
+	for (size_t i = 0; i < ARRAY_SIZE(mc); i++) {
+		a += (int64_t)metaslab_class_get_dalloc(mc[i]) -
+		    (int64_t)metaslab_class_get_deferred(mc[i]);
+	}
+	a -= (int64_t)dsl_dir_phys(dp->dp_mos_dir)->dd_used_bytes;
+	return (a > 0 ? (uint64_t)a : 0);
+}
+
+/*
  * Start a run.  A restart after import keeps the partition being
  * worked and the start time.  Every run keeps dclp_last_txg,
  * dclp_scrub_end and dclp_keep_pct; everything else starts over.
  * A counting pass takes its filter from *filterp, see
- * dsl_clonedup_filter_prepare().
+ * dsl_clonedup_filter_prepare().  A new run reads A.  A restart
+ * keeps A, f and the table's flags, and n once it is final.  A
+ * restart of a run that counted counts again with the partitions it
+ * kept: the table's LOAD allocates the filter, and COUNT, the spill
+ * walk and then the kept partition follow, see
+ * dsl_clonedup_count_end().
  */
 void
 dsl_clonedup_run_setup(dsl_clonedup_t *dcl, uint64_t flags,
@@ -1636,12 +2548,16 @@ dsl_clonedup_run_setup(dsl_clonedup_t *dcl, uint64_t flags,
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	dsl_clonedup_phys_t *saved;
+	boolean_t recount;
 
 	saved = kmem_alloc(sizeof (*saved), KM_SLEEP);
 	mutex_enter(&dcl->dcl_lock);
 	*saved = *p;
 	dsl_clonedup_index_destroy(dcl);
 	dsl_clonedup_filter_destroy(dcl);
+	dcl->dcl_cut = B_FALSE;
+	dcl->dcl_spill_walk = B_FALSE;
+	dcl->dcl_spill_prep = B_FALSE;
 	dsl_clonedup_dry_clear(dcl);
 	dsl_clonedup_qdir_vacate(dcl,
 	    spa_last_synced_txg(dcl->dcl_dp->dp_spa));
@@ -1662,7 +2578,18 @@ dsl_clonedup_run_setup(dsl_clonedup_t *dcl, uint64_t flags,
 		p->dclp_partition_shift = saved->dclp_partition_shift;
 		p->dclp_partition = saved->dclp_partition;
 		p->dclp_start_time = saved->dclp_start_time;
+		p->dclp_alloc = saved->dclp_alloc;
+		p->dclp_freed_dsize = saved->dclp_freed_dsize;
+		p->dclp_tflags = saved->dclp_tflags;
+		if (saved->dclp_tflags & DCLP_TF_NFINAL)
+			p->dclp_new_bytes = saved->dclp_new_bytes;
+	} else {
+		p->dclp_alloc = dsl_clonedup_alloc_now(dcl->dcl_dp);
 	}
+	recount = restart && (p->dclp_tflags & DCLP_TF_COUNTED) != 0;
+	dcl->dcl_recount = recount;
+	dsl_clonedup_nsum_clear(dcl);
+	dcl->dcl_flookups = 0;
 	p->dclp_state = DSS_SCANNING;
 	p->dclp_flags = flags;
 	p->dclp_min_txg = min_txg;
@@ -1699,19 +2626,41 @@ dsl_clonedup_run_setup(dsl_clonedup_t *dcl, uint64_t flags,
 			    (u_longlong_t)n, (u_longlong_t)pct);
 		}
 	}
-	if (p->dclp_phase == POOL_CLONEDUP_INDEX)
+	if (p->dclp_phase == POOL_CLONEDUP_INDEX && !recount)
 		DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
 	if (!restart)
 		p->dclp_start_time = gethrestime_sec();
 	/*
 	 * The counting pass has no index.  dsl_clonedup_walk_done()
-	 * creates it when that pass ends.
+	 * creates it when that pass ends.  A restart that counts
+	 * again makes its index when its first index walk starts.
 	 */
-	if (p->dclp_phase != POOL_CLONEDUP_COUNT)
+	if (p->dclp_phase != POOL_CLONEDUP_COUNT && !recount)
 		dsl_clonedup_index_create(dcl);
 	mutex_exit(&dcl->dcl_lock);
 	kmem_free(saved, sizeof (*saved));
+	/* the table is read before the first walk, see LOAD */
+	if (dsl_clonedup_table_run_start(dcl, flags,
+	    p->dclp_phase == POOL_CLONEDUP_COUNT || recount, tx)) {
+		mutex_enter(&dcl->dcl_lock);
+		p->dclp_phase = POOL_CLONEDUP_LOAD;
+		mutex_exit(&dcl->dcl_lock);
+	} else if (recount) {
+		/* without the table it indexes its partition */
+		mutex_enter(&dcl->dcl_lock);
+		dcl->dcl_recount = B_FALSE;
+		DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+		dsl_clonedup_index_create(dcl);
+		mutex_exit(&dcl->dcl_lock);
+	}
 	dsl_clonedup_sync_state(dcl, tx);
+}
+
+/* Whether a run reads the table before it walks. */
+boolean_t
+dsl_clonedup_loading(dsl_clonedup_t *dcl)
+{
+	return (dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_LOAD);
 }
 
 /*
@@ -1725,8 +2674,14 @@ dsl_clonedup_run_done(dsl_clonedup_t *dcl, boolean_t complete,
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	spa_t *spa = dcl->dcl_dp->dp_spa;
 
+	dsl_clonedup_table_run_end(dcl, complete, tx);
 	mutex_enter(&dcl->dcl_lock);
 	dsl_clonedup_filter_destroy(dcl);
+	dcl->dcl_cut = B_FALSE;
+	dcl->dcl_spill_walk = B_FALSE;
+	dcl->dcl_spill_prep = B_FALSE;
+	dcl->dcl_recount = B_FALSE;
+	dsl_clonedup_nsum_clear(dcl);
 	p->dclp_state = complete ? DSS_FINISHED : DSS_CANCELED;
 	if (!complete && !restart)
 		DCL_BUMP(dcl, DCK_CANCELED_RUNS, 1);
@@ -1792,15 +2747,512 @@ dsl_clonedup_partition_done_locked(dsl_clonedup_t *dcl,
 	return (DCLN_FINISH);
 }
 
+/*
+ * Whether a default run that keeps the table looks the partition's
+ * keys up in it.  A run that seeds cannot.
+ */
+static boolean_t
+dsl_clonedup_lookups(dsl_clonedup_t *dcl)
+{
+	return (dsl_clonedup_table_default(dcl) &&
+	    !dsl_clonedup_table_seeding(dcl));
+}
+
+/*
+ * Whether the partition's index walk, or its LOOKUP, is followed by a
+ * match walk.  A run that seeds the table indexes each partition
+ * from txg 0, as -f does.  With the table, scope all matches by the
+ * table alone.  Under dups a run that counted matched in its spill
+ * walk, and a partition walks only when the run has no spill or its
+ * span of the spill did not read, see dsl_clonedup_table_matched().
+ * In a run that has not counted one partition walks when LOOKUP left
+ * a group without a source or a due prune rides the walk, see
+ * dsl_clonedup_ride().  A dups run of more partitions without the
+ * counted bit, such as a dry run, walks in each.
+ */
+static boolean_t
+dsl_clonedup_part_matches(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	if (!dsl_clonedup_has_match_walk(p->dclp_flags,
+	    p->dclp_min_txg) || dsl_clonedup_table_seeding(dcl))
+		return (B_FALSE);
+	if (!dsl_clonedup_table_active(dcl))
+		return (B_TRUE);
+	if (!dsl_clonedup_table_dups(dcl))
+		return (B_FALSE);
+	if (p->dclp_tflags & DCLP_TF_COUNTED)
+		return (!dsl_clonedup_table_matched(dcl));
+	return (p->dclp_partition_shift > 0 ||
+	    (p->dclp_tflags & DCLP_TF_RIDING) ||
+	    dsl_clonedup_table_unserved(dcl));
+}
+
+/*
+ * The txg a partition's index walk starts at.  With the table that
+ * is its floor, and in -f, the first fill and a run that seeds the
+ * walk runs the seeding hook.
+ */
+static uint64_t
+dsl_clonedup_index_from(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	if (!dsl_clonedup_table_active(dcl))
+		return (p->dclp_min_txg);
+	if (!dsl_clonedup_has_match_walk(p->dclp_flags,
+	    p->dclp_min_txg) || dsl_clonedup_table_seeding(dcl))
+		dsl_clonedup_table_walk_start(dcl);
+	return (dsl_clonedup_table_floor(dcl));
+}
+
+/*
+ * The run counts: it drops the index, S and what the table kept for
+ * the partition, and goes to LOAD, where the zthr allocates the
+ * counting filter.  The counted bit keeps it from counting again.
+ * dcl_lock is held.
+ */
+static void
+dsl_clonedup_count_first(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	p->dclp_partition = 0;
+	p->dclp_tflags |= DCLP_TF_COUNTED;
+	dsl_clonedup_nsum_clear(dcl);
+	dsl_clonedup_index_destroy(dcl);
+	p->dclp_phase = POOL_CLONEDUP_LOAD;
+	dsl_clonedup_table_count_start(dcl);
+}
+
+/*
+ * The cut of an index walk, a LOOKUP or a MATCH walk: the run counts
+ * first.  An index walk that needed a split needs two partitions at
+ * least, which the run keeps should it go on without a filter.  The
+ * places of a prune that rode the cut MATCH go with its spill, and
+ * the prune rides the spill walk.  dcl_lock is held.
+ */
+static void
+dsl_clonedup_cut_end(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	zfs_dbgmsg("clonedup: %s: %s cut at %llu index entries, the "
+	    "run counts first", spa_name(dcl->dcl_dp->dp_spa),
+	    p->dclp_phase == POOL_CLONEDUP_INDEX ? "index walk" :
+	    p->dclp_phase == POOL_CLONEDUP_LOOKUP ? "LOOKUP" :
+	    "match walk", (u_longlong_t)dcl->dcl_nentries);
+	dcl->dcl_cut = B_FALSE;
+	if (p->dclp_phase == POOL_CLONEDUP_INDEX)
+		p->dclp_partition_shift = 1;
+	if (p->dclp_phase == POOL_CLONEDUP_MATCH)
+		dsl_clonedup_table_spill_drop(dcl);
+	dsl_clonedup_count_first(dcl);
+}
+
+/*
+ * n is final, and the run has decided whether the prune is due:
+ * whether a due prune rides the run's matching walk.  In a run that
+ * counted, at COUNT's end, it rides the spill walk, which
+ * dsl_clonedup_count_end() takes when the spill has room for both.
+ * At one partition of a run that may still count it rides MATCH,
+ * which then runs even when LOOKUP serves every group, see
+ * dsl_clonedup_part_matches().  That needs room for the index with
+ * what it may still take, the dups key filter of kf bytes and an
+ * eighth of the cap.  Without it the run counts, and the prune rides
+ * the spill walk: the return is B_TRUE then.  A run that matches per
+ * partition, or has no matching walk, does not ride, and its prune
+ * takes its own walk.  dcl_lock is held.
+ */
+static boolean_t
+dsl_clonedup_ride(dsl_clonedup_t *dcl, uint64_t kf)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	uint64_t need;
+	uint64_t room;
+
+	ASSERT(MUTEX_HELD(&dcl->dcl_lock));
+	if (!dsl_clonedup_reserves(dcl) ||
+	    !dsl_clonedup_table_prunes(dcl))
+		return (B_FALSE);
+	if (p->dclp_tflags & DCLP_TF_COUNTED) {
+		if (p->dclp_phase == POOL_CLONEDUP_COUNT)
+			p->dclp_tflags |= DCLP_TF_RIDING;
+		return (B_FALSE);
+	}
+	if (p->dclp_phase != POOL_CLONEDUP_INDEX ||
+	    !dsl_clonedup_cuts(dcl) || dcl->dcl_nentries == 0)
+		return (B_FALSE);
+	p->dclp_tflags |= DCLP_TF_RIDING;
+	need = dsl_clonedup_mem_use(dcl) + kf +
+	    dsl_clonedup_mem_max(dcl) / 8;
+	room = dsl_clonedup_index_room(dcl, B_TRUE);
+	zfs_dbgmsg("clonedup: %s: the prune rides, %llu bytes with "
+	    "the index of %llu, %s", spa_name(dcl->dcl_dp->dp_spa),
+	    (u_longlong_t)need, (u_longlong_t)room, need <= room ?
+	    "the match walk" : "the run counts first");
+	return (need > room);
+}
+
+/*
+ * COUNT's plan in a run with a match walk.  Every block it counted
+ * becomes an index entry, since a key seen once may match old data.
+ * Each group, a filled slot, reserves a source and a candidate, and
+ * each group of two entries or more a record, as
+ * dsl_clonedup_mem_over() counts them, so keys that share a slot
+ * plan as one group.  The budget leaves out the counting filter,
+ * which the run frees before it indexes, and the kf bytes of a
+ * riding prune's dups key filter that the zthr has still to build.
+ * dcl_lock is held.
+ */
+static void
+dsl_clonedup_count_plan(dsl_clonedup_t *dcl, uint64_t kf)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	dsl_clonedup_filter_t *f = dcl->dcl_filter;
+	uint64_t rep = f->dcf_once + f->dcf_extra;
+	uint64_t groups = f->dcf_seen - rep;
+	uint64_t room = dsl_clonedup_index_room(dcl, B_FALSE);
+	uint64_t need;
+	uint64_t parts;
+
+	need = dsl_clonedup_mem_need(f->dcf_seen, rep) + groups *
+	    (sizeof (dsl_clonedup_src_t) +
+	    sizeof (dsl_clonedup_tcand_t)) +
+	    f->dcf_once * DCL_NEXT_BYTES;
+	room -= MIN(kf, room - dsl_clonedup_mem_max(dcl) / 8);
+	parts = dsl_clonedup_parts_for(need, room);
+	p->dclp_partition_shift = 0;
+	while ((1ULL << p->dclp_partition_shift) < parts)
+		p->dclp_partition_shift++;
+	p->dclp_partition = 0;
+	zfs_dbgmsg("clonedup: %s: counted %llu blocks in %llu "
+	    "groups, %llu bytes to index, planning %llu partition(s)",
+	    spa_name(dcl->dcl_dp->dp_spa), (u_longlong_t)f->dcf_seen,
+	    (u_longlong_t)groups, (u_longlong_t)need,
+	    (u_longlong_t)parts);
+}
+
+/*
+ * Whether the matching spill has room.  The filter has one hash, so
+ * the share of old blocks it passes is its measured fill, the filled
+ * slots over all of them, and each block it passes puts a 128-byte
+ * source record in the spill.  The block estimate errs high.  A
+ * prune that rides adds its place records.  dcl_lock is held.
+ */
+static boolean_t
+dsl_clonedup_spill_room(dsl_clonedup_t *dcl)
+{
+	dsl_clonedup_filter_t *f = dcl->dcl_filter;
+	uint64_t filled = f->dcf_seen - f->dcf_once - f->dcf_extra;
+	uint64_t blocks = dsl_clonedup_blocks_estimate(dcl, 0);
+	uint64_t recs;
+
+	recs = blocks / f->dcf_slots * filled;
+	if (filled != 0)
+		recs += blocks % f->dcf_slots /
+		    (f->dcf_slots / filled);
+	return (dsl_clonedup_table_spill_room(dcl,
+	    recs * sizeof (dsl_clonedup_tsrc_t) +
+	    dsl_clonedup_table_ride_bytes(dcl)));
+}
+
+/*
+ * COUNT's end in a run with a match walk.  A run that counted a
+ * block, or whose due prune rides, takes the spill walk from txg 0
+ * when the spill has room, and every partition reads its sources
+ * from that spill.  Under dups the zthr first builds a riding
+ * prune's key filter, and the walk starts when that is done.
+ * Without room each partition runs its own MATCH, and a due prune
+ * takes its own walk.  A run that counted nothing indexes once more
+ * and has nothing to match.  COUNT's plan comes first, with kf, see
+ * dsl_clonedup_count_plan().  A restart that counts again plans
+ * nothing: it keeps its partitions and goes on at the one it kept.
+ * dcl_lock is held.
+ */
+static dsl_clonedup_next_t
+dsl_clonedup_count_end(dsl_clonedup_t *dcl, uint64_t kf,
+    uint64_t *min_txgp)
+{
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
+	boolean_t rides = (p->dclp_tflags & DCLP_TF_RIDING) != 0;
+	boolean_t any = dcl->dcl_filter->dcf_seen != 0 || rides;
+	boolean_t room = any && dsl_clonedup_spill_room(dcl);
+
+	if (any && !room) {
+		zfs_dbgmsg("clonedup: %s: no room for the matching "
+		    "spill, each partition matches",
+		    spa_name(dcl->dcl_dp->dp_spa));
+		p->dclp_tflags &= ~DCLP_TF_RIDING;
+		rides = B_FALSE;
+	}
+	if (dcl->dcl_recount) {
+		zfs_dbgmsg("clonedup: %s: counted %llu blocks again, "
+		    "partition %llu of %llu next",
+		    spa_name(dcl->dcl_dp->dp_spa),
+		    (u_longlong_t)dcl->dcl_filter->dcf_seen,
+		    (u_longlong_t)p->dclp_partition,
+		    (u_longlong_t)(1ULL << p->dclp_partition_shift));
+	} else {
+		dsl_clonedup_count_plan(dcl, rides ? kf : 0);
+	}
+	if (room) {
+		dcl->dcl_spill_walk = B_TRUE;
+		p->dclp_phase = POOL_CLONEDUP_MATCH;
+		DCL_BUMP(dcl, DCK_MATCH_WALKS, 1);
+		*min_txgp = 0;
+		if (rides && dsl_clonedup_table_ride_prep(dcl)) {
+			dcl->dcl_spill_prep = B_TRUE;
+			return (DCLN_APPLY);
+		}
+		return (DCLN_WALK);
+	}
+	if (!any)
+		dsl_clonedup_table_match_set(dcl, B_FALSE);
+	dsl_clonedup_filter_destroy(dcl);
+	p->dclp_phase = POOL_CLONEDUP_INDEX;
+	DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+	dsl_clonedup_index_create(dcl);
+	*min_txgp = dsl_clonedup_index_from(dcl);
+	return (DCLN_WALK);
+}
+
+/*
+ * The spill walk starts, in syncing context, with dcl_lock dropped.
+ * Its spill goes to disk, since index walks come before its readers.
+ * A due prune that rides it adds its places.
+ */
+static void
+dsl_clonedup_spill_walk_start(dsl_clonedup_t *dcl, boolean_t ride)
+{
+	if (ride) {
+		dsl_clonedup_table_ride_start(dcl,
+		    1ULL << DCT_SP_SOURCE, B_FALSE, 0);
+	} else {
+		dsl_clonedup_table_spill_start(dcl,
+		    1ULL << DCT_SP_SOURCE, B_FALSE, 0);
+	}
+}
+
+/*
+ * The zthr's part of a phase is done.  With a table a run starts
+ * with LOAD, and each partition runs its walks, LOOKUP, APPLY and
+ * TABLE.  A run that counts goes through LOAD again for its filter,
+ * then COUNT and the spill walk, whose runs the zthr finishes in
+ * MATCH.  A due prune then has the zthr prepare its walk, walks, and
+ * under scope all runs the takeover APPLY, and MERGE ends the run.
+ * A prune that rode a matching walk goes to MERGE from the last
+ * TABLE.  LOAD, the steps before the spill walk and the prune walk,
+ * the spill walk's end, each LOOKUP, each TABLE and MERGE go through
+ * here like an APPLY does.  A restart of a run that counted gets its
+ * filter in its first LOAD.
+ */
 dsl_clonedup_next_t
 dsl_clonedup_partition_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
     dmu_tx_t *tx)
 {
+	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	dsl_clonedup_next_t next;
+	boolean_t table;
+	boolean_t lookup;
+	boolean_t prune = B_FALSE;
+	boolean_t spill = B_FALSE;
+	boolean_t ride = B_FALSE;
+	boolean_t count;
+	boolean_t tko;
+	uint64_t part;
+	uint64_t shift;
+	uint64_t room;
+	uint64_t leave = 0;
 
 	mutex_enter(&dcl->dcl_lock);
-	next = dsl_clonedup_partition_done_locked(dcl, min_txgp);
+	table = p->dclp_phase == POOL_CLONEDUP_TABLE;
+	lookup = p->dclp_phase == POOL_CLONEDUP_LOOKUP;
+	part = p->dclp_partition;
+	shift = p->dclp_partition_shift;
+	tko = dsl_clonedup_table_prune_walked(dcl);
+	if (p->dclp_phase == POOL_CLONEDUP_APPLY && tko) {
+		zfs_dbgmsg("clonedup: %s: f is %llu bytes after the "
+		    "takeover apply, with %llu BRT lookups",
+		    spa_name(dcl->dcl_dp->dp_spa),
+		    (u_longlong_t)p->dclp_freed_dsize,
+		    (u_longlong_t)dcl->dcl_flookups);
+	} else if (p->dclp_phase == POOL_CLONEDUP_APPLY &&
+	    dsl_clonedup_table_active(dcl)) {
+		zfs_dbgmsg("clonedup: %s: f is %llu bytes after the "
+		    "apply of partition %llu, with %llu BRT lookups",
+		    spa_name(dcl->dcl_dp->dp_spa),
+		    (u_longlong_t)p->dclp_freed_dsize,
+		    (u_longlong_t)part,
+		    (u_longlong_t)dcl->dcl_flookups);
+	}
+	switch (p->dclp_phase) {
+	case POOL_CLONEDUP_LOAD:
+		count = dsl_clonedup_table_count_next(dcl);
+		if (count && dcl->dcl_filter != NULL) {
+			p->dclp_phase = POOL_CLONEDUP_COUNT;
+			*min_txgp = p->dclp_min_txg;
+			if (dsl_clonedup_has_match_walk(p->dclp_flags,
+			    p->dclp_min_txg)) {
+				*min_txgp =
+				    dsl_clonedup_table_floor(dcl);
+				DCL_BUMP(dcl, DCK_COUNT_WALKS, 1);
+				DCL_BUMP(dcl, DCK_FILTER_BYTES,
+				    dcl->dcl_filter->dcf_bytes);
+			}
+		} else {
+			/*
+			 * A count without its filter indexes again,
+			 * and each partition matches on its own, see
+			 * dsl_clonedup_part_matches().  A due prune
+			 * takes its own walk.
+			 */
+			if (count) {
+				zfs_dbgmsg("clonedup: %s: no "
+				    "counting filter, each partition "
+				    "matches",
+				    spa_name(dcl->dcl_dp->dp_spa));
+				p->dclp_tflags &= ~DCLP_TF_RIDING;
+			}
+			if (!dcl->dcl_index_active) {
+				DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+				dsl_clonedup_index_create(dcl);
+			}
+			p->dclp_phase = POOL_CLONEDUP_INDEX;
+			*min_txgp = dsl_clonedup_index_from(dcl);
+		}
+		/* LOAD read what the table holds all run */
+		if (dcl->dcl_index_active) {
+			dcl->dcl_mem_max =
+			    dsl_clonedup_index_max(dcl);
+		}
+		next = DCLN_WALK;
+		break;
+	case POOL_CLONEDUP_LOOKUP:
+		if (dcl->dcl_cut) {
+			/* a split at one partition: the run counts */
+			dsl_clonedup_cut_end(dcl);
+			next = DCLN_APPLY;
+		} else if (dsl_clonedup_part_matches(dcl)) {
+			p->dclp_phase = POOL_CLONEDUP_MATCH;
+			DCL_BUMP(dcl, DCK_MATCH_WALKS, 1);
+			*min_txgp = 0;
+			next = DCLN_WALK;
+			/*
+			 * A due prune rides the one-partition MATCH.
+			 * Its spill leaves the index what it may
+			 * still take.
+			 */
+			if ((p->dclp_tflags & (DCLP_TF_RIDING |
+			    DCLP_TF_COUNTED)) == DCLP_TF_RIDING) {
+				ride = B_TRUE;
+				leave = dsl_clonedup_index_later(dcl);
+			}
+		} else {
+			p->dclp_phase = POOL_CLONEDUP_APPLY;
+			next = DCLN_APPLY;
+		}
+		break;
+	case POOL_CLONEDUP_MATCH:
+		ASSERT(dcl->dcl_spill_walk);
+		if (dcl->dcl_spill_prep) {
+			/* the riding prune's key filter is built */
+			dcl->dcl_spill_prep = B_FALSE;
+			spill = B_TRUE;
+			*min_txgp = 0;
+			next = DCLN_WALK;
+			break;
+		}
+		/* the spill walk's runs are on disk: INDEX */
+		dcl->dcl_spill_walk = B_FALSE;
+		dsl_clonedup_table_match_set(dcl, B_TRUE);
+		p->dclp_phase = POOL_CLONEDUP_INDEX;
+		DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
+		dsl_clonedup_index_create(dcl);
+		*min_txgp = dsl_clonedup_index_from(dcl);
+		next = DCLN_WALK;
+		break;
+	case POOL_CLONEDUP_APPLY:
+		if (tko) {
+			/* the takeover APPLY, after the prune walk */
+			dsl_clonedup_index_destroy(dcl);
+			p->dclp_phase = POOL_CLONEDUP_MERGE;
+			dsl_clonedup_table_part_reset(dcl);
+			next = DCLN_APPLY;
+			break;
+		}
+		if (dsl_clonedup_table_active(dcl)) {
+			p->dclp_phase = POOL_CLONEDUP_TABLE;
+			dsl_clonedup_table_part_reset(dcl);
+			next = DCLN_APPLY;
+			break;
+		}
+		zfs_fallthrough;
+	default:
+		next = dsl_clonedup_partition_done_locked(dcl,
+		    min_txgp);
+		if (next == DCLN_WALK) {
+			*min_txgp = dsl_clonedup_index_from(dcl);
+		} else if (dsl_clonedup_table_prunes(dcl)) {
+			/* the zthr prepares the prune walk */
+			p->dclp_phase = POOL_CLONEDUP_PRUNE;
+			dsl_clonedup_table_part_reset(dcl);
+			next = DCLN_APPLY;
+		} else if (dsl_clonedup_table_rode(dcl)) {
+			/* the prune rode a matching walk */
+			p->dclp_phase = POOL_CLONEDUP_MERGE;
+			dsl_clonedup_table_part_reset(dcl);
+			next = DCLN_APPLY;
+		}
+		break;
+	case POOL_CLONEDUP_PRUNE:
+		/*
+		 * The walk from txg 0, every partition at once.
+		 * Under scope all the index holds the takeover keys'
+		 * places within the budget the takeover set left it.
+		 * A table the run lost meanwhile ends the run.
+		 */
+		if (!dsl_clonedup_table_active(dcl)) {
+			next = DCLN_FINISH;
+			break;
+		}
+		room = dsl_clonedup_table_tko_room(dcl);
+		if (room != 0) {
+			dsl_clonedup_index_create(dcl);
+			dcl->dcl_mem_max = dsl_clonedup_mem_use(dcl) +
+			    room;
+		}
+		prune = B_TRUE;
+		*min_txgp = 0;
+		next = DCLN_WALK;
+		break;
+	case POOL_CLONEDUP_MERGE:
+		/*
+		 * Run end writes the prune's record by this bit.  A
+		 * restart before run end redoes the last partition,
+		 * which must not ride a prune that has merged.
+		 */
+		if (dsl_clonedup_table_merged(dcl)) {
+			p->dclp_tflags |= DCLP_TF_MERGED;
+			p->dclp_tflags &= ~DCLP_TF_RIDING;
+		}
+		next = DCLN_FINISH;
+		break;
+	}
 	mutex_exit(&dcl->dcl_lock);
+	if (prune)
+		dsl_clonedup_table_prune_start(dcl);
+	if (spill)
+		dsl_clonedup_spill_walk_start(dcl, B_TRUE);
+	if (ride)
+		dsl_clonedup_table_ride_start(dcl, 0, B_TRUE, leave);
+	if (lookup)
+		dsl_clonedup_table_lookup_done(dcl, tx);
+	if (table)
+		dsl_clonedup_table_part_end(dcl, part, shift, tx);
 	dsl_clonedup_sync_state(dcl, tx);
 	return (next);
 }
@@ -1811,9 +3263,45 @@ dsl_clonedup_walk_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
 {
 	dsl_clonedup_phys_t *p = &dcl->dcl_phys;
 	dsl_clonedup_next_t next;
+	boolean_t nfinal;
+	boolean_t plan;
+	boolean_t spill = B_FALSE;
+	boolean_t ride = B_FALSE;
+	uint64_t kf = 0;
 
 	dsl_clonedup_unch_vacate(dcl);
+	/* a walk that pruned or spilled hands its spill on */
+	dsl_clonedup_table_prune_end(dcl, tx);
+	if (dcl->dcl_spill_walk)
+		dsl_clonedup_table_src_end(dcl, tx);
 	mutex_enter(&dcl->dcl_lock);
+	if (dcl->dcl_cut) {
+		/* the walk ends where the cut stopped it */
+		dsl_clonedup_cut_end(dcl);
+		mutex_exit(&dcl->dcl_lock);
+		dsl_clonedup_sync_state(dcl, tx);
+		return (DCLN_APPLY);
+	}
+	nfinal = dsl_clonedup_sums_n(dcl);
+	if (nfinal)
+		dsl_clonedup_n_final(dcl);
+	plan = p->dclp_phase == POOL_CLONEDUP_COUNT &&
+	    dsl_clonedup_has_match_walk(p->dclp_flags,
+	    p->dclp_min_txg);
+	mutex_exit(&dcl->dcl_lock);
+	/* the due decision, before the run picks its next phase */
+	if (nfinal)
+		dsl_clonedup_table_due(dcl, tx);
+	if (nfinal || plan)
+		kf = dsl_clonedup_table_kf_bytes(dcl);
+	mutex_enter(&dcl->dcl_lock);
+	if (nfinal && dsl_clonedup_ride(dcl, kf)) {
+		/* no room to ride beside the index: the run counts */
+		dsl_clonedup_count_first(dcl);
+		mutex_exit(&dcl->dcl_lock);
+		dsl_clonedup_sync_state(dcl, tx);
+		return (DCLN_APPLY);
+	}
 	switch (p->dclp_phase) {
 	case POOL_CLONEDUP_COUNT: {
 		dsl_clonedup_filter_t *fl = dcl->dcl_filter;
@@ -1821,10 +3309,18 @@ dsl_clonedup_walk_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
 		uint64_t parts;
 
 		/*
-		 * An import restarts the run at INDEX, so COUNT is
-		 * only ever reached with its filter.
+		 * COUNT starts only with its filter, from run setup
+		 * or from LOAD, a restart's LOAD included.
 		 */
 		ASSERT3P(fl, !=, NULL);
+		if (plan) {
+			next = dsl_clonedup_count_end(dcl, kf,
+			    min_txgp);
+			spill = next == DCLN_WALK &&
+			    dcl->dcl_spill_walk;
+			ride = (p->dclp_tflags & DCLP_TF_RIDING) != 0;
+			break;
+		}
 		entries = dsl_clonedup_filter_entries(fl);
 		parts = dsl_clonedup_parts_for(dsl_clonedup_mem_need(
 		    entries, entries - fl->dcf_once),
@@ -1853,16 +3349,33 @@ dsl_clonedup_walk_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
 		p->dclp_phase = POOL_CLONEDUP_INDEX;
 		DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
 		dsl_clonedup_index_create(dcl);
-		*min_txgp = p->dclp_min_txg;
+		*min_txgp = dsl_clonedup_index_from(dcl);
 		next = DCLN_WALK;
 		break;
 	}
 	case POOL_CLONEDUP_INDEX:
-		if (dcl->dcl_nentries == 0) {
+		dsl_clonedup_table_walk_end(dcl);
+		/*
+		 * A restart of a one-partition run whose prune rode
+		 * MATCH has no MATCH when its index comes out empty,
+		 * so the prune takes its own walk.
+		 */
+		if (dcl->dcl_nentries == 0 &&
+		    (p->dclp_tflags & (DCLP_TF_RIDING |
+		    DCLP_TF_COUNTED)) == DCLP_TF_RIDING)
+			p->dclp_tflags &= ~DCLP_TF_RIDING;
+		if (dcl->dcl_nentries == 0 &&
+		    !dsl_clonedup_table_active(dcl)) {
 			next = dsl_clonedup_partition_done_locked(dcl,
 			    min_txgp);
-		} else if (!dsl_clonedup_has_match_walk(p->dclp_flags,
-		    p->dclp_min_txg)) {
+		} else if (dcl->dcl_nentries != 0 &&
+		    dsl_clonedup_lookups(dcl)) {
+			/* LOOKUP runs in the zthr, as TABLE does */
+			p->dclp_phase = POOL_CLONEDUP_LOOKUP;
+			dsl_clonedup_table_part_reset(dcl);
+			next = DCLN_APPLY;
+		} else if (dcl->dcl_nentries == 0 ||
+		    !dsl_clonedup_part_matches(dcl)) {
 			p->dclp_phase = POOL_CLONEDUP_APPLY;
 			next = DCLN_APPLY;
 		} else {
@@ -1873,7 +3386,29 @@ dsl_clonedup_walk_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
 		}
 		break;
 	case POOL_CLONEDUP_MATCH:
+		if (dcl->dcl_spill_walk) {
+			/*
+			 * The spill walk serves every partition
+			 * left.  The zthr writes its last runs, and
+			 * the next INDEX waits in MATCH.
+			 */
+			dsl_clonedup_filter_destroy(dcl);
+			next = DCLN_APPLY;
+			break;
+		}
+		dsl_clonedup_table_walk_end(dcl);
 		p->dclp_phase = POOL_CLONEDUP_APPLY;
+		next = DCLN_APPLY;
+		break;
+	case POOL_CLONEDUP_PRUNE:
+		/* under scope all the takeover APPLY, then MERGE */
+		if (dcl->dcl_index_active && dcl->dcl_nentries != 0) {
+			p->dclp_phase = POOL_CLONEDUP_APPLY;
+		} else {
+			dsl_clonedup_index_destroy(dcl);
+			p->dclp_phase = POOL_CLONEDUP_MERGE;
+			dsl_clonedup_table_part_reset(dcl);
+		}
 		next = DCLN_APPLY;
 		break;
 	default:
@@ -1889,6 +3424,8 @@ dsl_clonedup_walk_done(dsl_clonedup_t *dcl, uint64_t *min_txgp,
 		break;
 	}
 	mutex_exit(&dcl->dcl_lock);
+	if (spill)
+		dsl_clonedup_spill_walk_start(dcl, ride);
 	dsl_clonedup_sync_state(dcl, tx);
 	return (next);
 }
@@ -1910,10 +3447,21 @@ dsl_clonedup_apply_done(dsl_clonedup_t *dcl, uint64_t txg)
 		mutex_exit(&dcl->dcl_lock);
 		return (B_FALSE);
 	}
-	done = dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_APPLY &&
-	    (!dcl->dcl_index_active || (dcl->dcl_nentries == 0 &&
-	    avl_is_empty(&dcl->dcl_punch))) &&
-	    dcl->dcl_apply_busy == 0;
+	if (dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_LOAD ||
+	    dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_LOOKUP ||
+	    dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_TABLE ||
+	    dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_PRUNE ||
+	    dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_MERGE ||
+	    (dcl->dcl_phys.dclp_phase == POOL_CLONEDUP_MATCH &&
+	    dcl->dcl_spill_walk)) {
+		done = dsl_clonedup_table_done(dcl);
+	} else {
+		done = dcl->dcl_phys.dclp_phase ==
+		    POOL_CLONEDUP_APPLY && (!dcl->dcl_index_active ||
+		    (dcl->dcl_nentries == 0 &&
+		    avl_is_empty(&dcl->dcl_punch))) &&
+		    dcl->dcl_apply_busy == 0;
+	}
 	mutex_exit(&dcl->dcl_lock);
 	return (done);
 }
@@ -2038,7 +3586,35 @@ typedef struct dsl_clonedup_stats {
 	uint64_t	s_busy;
 	uint64_t	s_policy;
 	uint64_t	s_other;
+	uint64_t	s_freed;	/* f, dsl_clonedup_freed() */
+	uint64_t	s_flookups;
 } dsl_clonedup_stats_t;
+
+/*
+ * What f gains when a real apply in a run that keeps the table takes
+ * a pointer to bp's block away: the block's dsize, unless the BRT may
+ * share it and its count is not 0, as another pointer holds it then.
+ * A lookup that fails gives 0.  Callers look before the apply's tx
+ * is assigned and with no range lock held, so the count is the last
+ * synced one and never holds the apply's own frees, however soon its
+ * txg syncs.  See dsl_clonedup_batch_fsize().
+ */
+static uint64_t
+dsl_clonedup_freed(dsl_clonedup_t *dcl, const blkptr_t *bp,
+    dsl_clonedup_stats_t *st)
+{
+	spa_t *spa = dcl->dcl_dp->dp_spa;
+	uint64_t r = 0;
+
+	if (!dsl_clonedup_table_active(dcl))
+		return (0);
+	if (brt_maybe_exists(spa, bp)) {
+		st->s_flookups++;
+		if (brt_entry_refcount(spa, bp, &r) != 0 || r != 0)
+			return (0);
+	}
+	return (bp_get_dsize(spa, bp));
+}
 
 typedef struct dsl_clonedup_dsinfo {
 	uint64_t	di_head;	/* head of the dsl_dir */
@@ -4236,6 +5812,7 @@ dsl_clonedup_entry_to_src(const dsl_clonedup_entry_t *e,
 	s->dcs_blkszsec = e->dce_blkszsec;
 	s->dcs_dntype = e->dce_dntype;
 	s->dcs_flags = e->dce_flags;
+	s->dcs_lboff = e->dce_lboff;
 }
 
 /*
@@ -4281,7 +5858,7 @@ dsl_clonedup_src_better_ranked(int ra, const dsl_clonedup_src_t *a,
 	return (a->dcs_blkid < b->dcs_blkid);
 }
 
-static boolean_t
+boolean_t
 dsl_clonedup_src_better(const dsl_clonedup_src_t *a,
     const dsl_clonedup_src_t *b)
 {
@@ -4526,6 +6103,8 @@ dsl_clonedup_group_take(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 	    e->dce_prop == g->g_prop && g->g_count < g->g_max) {
 		next = AVL_NEXT(&dcl->dcl_index, e);
 		avl_remove(&dcl->dcl_index, e);
+		if (e->dce_key == dcl->dcl_big_key)
+			dcl->dcl_big_bytes = 0;
 		dcl->dcl_nentries--;
 		dcl->dcl_mem_used -= sizeof (*e);
 		if (e->dce_src != NULL) {
@@ -4722,6 +6301,8 @@ dsl_clonedup_stats_add(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 	p->dclp_skipped_busy += st->s_busy;
 	p->dclp_skipped_policy += st->s_policy;
 	p->dclp_skipped_other += st->s_other;
+	p->dclp_freed_dsize += st->s_freed;
+	dcl->dcl_flookups += st->s_flookups;
 }
 
 static void
@@ -4748,6 +6329,8 @@ dsl_clonedup_stats_sum(dsl_clonedup_stats_t *a,
 	a->s_busy += b->s_busy;
 	a->s_policy += b->s_policy;
 	a->s_other += b->s_other;
+	a->s_freed += b->s_freed;
+	a->s_flookups += b->s_flookups;
 }
 
 /*
@@ -4771,7 +6354,7 @@ dsl_clonedup_stats_sum(dsl_clonedup_stats_t *a,
  * at most, see dsl_clonedup_batch_hold().  The first hold always goes
  * in and counts at most 434688.
  */
-static uint_t
+uint_t
 dsl_clonedup_batch_max(dsl_clonedup_t *dcl)
 {
 	uint64_t want = MAX(1, zfs_clonedup_apply_blocks_per_txg);
@@ -4796,7 +6379,7 @@ dsl_clonedup_batch_max(dsl_clonedup_t *dcl)
  * hold, as a file grown since its pair was queued has.  It then also
  * counts a write of the block size.
  */
-static uint64_t
+uint64_t
 dsl_clonedup_hold_mem(uint_t epbs, uint64_t lo, uint64_t hi)
 {
 	uint64_t nl1 = ((hi + 1) >> epbs) - (lo >> epbs) + 1;
@@ -4995,6 +6578,7 @@ dsl_clonedup_punch_one(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 	dsl_clonedup_dsinfo_t di;
 	zfs_clonedup_dst_t *dst;
 	zfs_clonedup_result_t res = ZCR_ERROR;
+	uint64_t freed = 0;
 	objset_t *os;
 	int err;
 
@@ -5029,6 +6613,8 @@ dsl_clonedup_punch_one(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 			st->s_stale++;
 			return;
 		}
+		if (!dryrun)
+			freed = dsl_clonedup_freed(dcl, sbp, st);
 		err = zfs_clonedup_dst_apply(dcl, w, dst, sl->l_blkid,
 		    sbp, os, sl->l_object,
 		    sl->l_blkid, sbp, B_TRUE, dryrun, &res);
@@ -5046,8 +6632,10 @@ dsl_clonedup_punch_one(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 	} else if (res == ZCR_APPLIED) {
 		st->s_applied++;
 		st->s_saved += BP_GET_ASIZE(sbp);
-		if (!dryrun)
+		if (!dryrun) {
 			DCL_BUMP(dcl, DCK_PUNCHED, 1);
+			st->s_freed += freed;
+		}
 	} else if (res == ZCR_SRC_STALE || res == ZCR_DST_STALE) {
 		st->s_stale++;
 	} else if (res == ZCR_SRC_DIRTY || res == ZCR_DST_DIRTY) {
@@ -5923,6 +7511,10 @@ dsl_clonedup_batch_finish(dsl_clonedup_t *dcl,
 			if (tx != NULL)
 				DCL_BUMP(dcl, pd->dcp_punch ?
 				    DCK_PUNCHED : DCK_CLONES, 1);
+			/* once a block: a repeat has no dasize */
+			if (tx != NULL && !held &&
+			    pd->dcp_dasize != 0)
+				st->s_freed += pd->dcp_fsize;
 			break;
 		case ZCR_SRC_STALE:
 		case ZCR_DST_STALE:
@@ -5958,6 +7550,33 @@ next:
 			pd->dcp_src_punch =
 			    dsl_clonedup_dry_first(dcl, w, pd);
 		zfs_clonedup_dst_unlock(lock);
+	}
+}
+
+/*
+ * What f gains from each live pair of a real batch, see
+ * dsl_clonedup_freed(), before the batch's first tx is assigned and
+ * before it takes a range lock, so a BRT lookup that reads from disk
+ * holds neither.  A pair a snapshot holds already adds nothing, and
+ * the apply adds the rest once it takes the pointer away.
+ */
+static void
+dsl_clonedup_batch_fsize(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, uint_t n, dsl_clonedup_stats_t *st)
+{
+	dsl_clonedup_batch_t *b = &w->dcw_batch;
+	uint64_t prev = dsl_dataset_phys(
+	    dmu_objset_ds(b->dcb_os))->ds_prev_snap_txg;
+
+	for (uint_t i = 0; i < n; i++) {
+		dsl_clonedup_pend_t *pd = &b->dcb_pend[i];
+
+		pd->dcp_fsize = 0;
+		if (!pd->dcp_drop && pd->dcp_dasize != 0 &&
+		    BP_GET_BIRTH(&pd->dcp_dbp) > prev) {
+			pd->dcp_fsize = dsl_clonedup_freed(dcl,
+			    &pd->dcp_dbp, st);
+		}
 	}
 }
 
@@ -6077,6 +7696,8 @@ dsl_clonedup_batch_flush(dsl_clonedup_t *dcl,
 
 	dsl_clonedup_batch_verify(dcl, w, &st);
 	n = b->dcb_count;
+	if (!b->dcb_dryrun)
+		dsl_clonedup_batch_fsize(dcl, w, n, &st);
 	for (int round = 0; n != 0 && round < 2; round++) {
 		boolean_t retry = round != 0;
 		uint_t nretry = 0;
@@ -6226,7 +7847,7 @@ release:
  * its data: one with a single DVA, or a gang block whose DVA[1] holds
  * a gang header alone, which its asize shows.
  */
-static boolean_t
+boolean_t
 dsl_clonedup_copies_kept(dsl_clonedup_t *dcl, const blkptr_t *sbp,
     const blkptr_t *dbp)
 {
@@ -6341,6 +7962,7 @@ again:
 	pd->dcp_dasize = dasize;
 	pd->dcp_trusted = trusted;
 	pd->dcp_src_punch = src_punch;
+	pd->dcp_fsize = 0;
 	pd->dcp_punch = B_FALSE;
 	pd->dcp_drop = B_FALSE;
 	pd->dcp_locked = B_FALSE;
@@ -7179,6 +8801,13 @@ dsl_clonedup_group_decide(dsl_clonedup_t *dcl,
 		dsl_clonedup_spec_note(w, &s);
 	}
 	(void) dsl_clonedup_src_kept(dcl, w, g, 0, &src, B_TRUE);
+	/* a known duplicate, whatever the apply makes of it */
+	if (g->g_count >= 2 || g->g_src != NULL)
+		dsl_clonedup_table_group(dcl, w->dcw_gen, g->g_key,
+		    g->g_prop, &src);
+	else if (!more)
+		dsl_clonedup_table_single(dcl, w->dcw_gen,
+		    g->g_entries[0]);
 
 	for (uint_t i = 0; i < g->g_count; i++) {
 		dsl_clonedup_entry_t *e = g->g_entries[i];
@@ -7425,6 +9054,35 @@ dsl_clonedup_gsrc_put(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 }
 
 /*
+ * The copy the apply took for a group whose decided source, at dva
+ * and birth, turned out stale.  The table names that copy instead.
+ */
+boolean_t
+dsl_clonedup_table_lost(dsl_clonedup_t *dcl, uint64_t key,
+    uint64_t prop, const dva_t *dva, uint64_t birth,
+    dsl_clonedup_src_t *src)
+{
+	dsl_clonedup_gsrc_t probe;
+	dsl_clonedup_gsrc_t *gs;
+	boolean_t found = B_FALSE;
+
+	probe.dcg_key = key;
+	probe.dcg_prop = prop;
+	mutex_enter(&dcl->dcl_lock);
+	if (dcl->dcl_index_active && (gs = avl_find(&dcl->dcl_gsrc,
+	    &probe, NULL)) != NULL && gs->dcg_lost != NULL &&
+	    gs->dcg_lost->dcx_birth == birth &&
+	    DVA_EQUAL(&gs->dcg_lost->dcx_dva, dva) &&
+	    !dsl_clonedup_src_is(&gs->dcg_lost->dcx_src, dva,
+	    birth)) {
+		*src = gs->dcg_lost->dcx_src;
+		found = B_TRUE;
+	}
+	mutex_exit(&dcl->dcl_lock);
+	return (found);
+}
+
+/*
  * Apply one decided candidate.  It goes through the unordered path
  * as a group of one whose source is already chosen, so the yield
  * handshake, the batching and every per-destination check are the
@@ -7658,13 +9316,28 @@ dsl_clonedup_apply_check(void *arg, zthr_t *zthr)
 
 	if (dp == NULL || (dcl = dp->dp_clonedup) == NULL)
 		return (B_FALSE);
-	if (!zfs_clonedup_apply_enabled ||
-	    !zfs_clonedup_bclone_enabled() ||
-	    !spa_writeable(spa) ||
-	    spa_shutting_down(spa) ||
+	if (!spa_writeable(spa) || spa_shutting_down(spa) ||
 	    spa_load_state(spa) != SPA_LOAD_NONE)
 		return (B_FALSE);
+	/* a log to merge or a base to rewrite, with no run's work */
+	mutex_enter(&dcl->dcl_lock);
+	work = dsl_clonedup_table_bg_work(dcl);
+	mutex_exit(&dcl->dcl_lock);
+	if (work)
+		return (B_TRUE);
 	if (dsl_scan_is_paused_scrub(dp->dp_scan))
+		return (B_FALSE);
+
+	/* the table clones nothing, so the switches leave it be */
+	mutex_enter(&dcl->dcl_lock);
+	work = dcl->dcl_recv_os == NULL &&
+	    dcl->dcl_phys.dclp_state == DSS_SCANNING &&
+	    dsl_clonedup_table_work(dcl);
+	mutex_exit(&dcl->dcl_lock);
+	if (work)
+		return (B_TRUE);
+	if (!zfs_clonedup_apply_enabled ||
+	    !zfs_clonedup_bclone_enabled())
 		return (B_FALSE);
 
 	mutex_enter(&dcl->dcl_lock);
@@ -7834,6 +9507,25 @@ dsl_clonedup_apply_thread(void *arg, zthr_t *zthr)
 	dsl_clonedup_t *dcl = dp->dp_clonedup;
 
 	mutex_enter(&dcl->dcl_lock);
+	/* first, as a paused run's work waits */
+	if (dsl_clonedup_table_bg_work(dcl)) {
+		mutex_exit(&dcl->dcl_lock);
+		dsl_clonedup_table_bg_clean(dcl);
+		dsl_clonedup_table_log_merge(dcl, zthr);
+		dsl_clonedup_table_rewrite(dcl, zthr);
+		return;
+	}
+	if (dcl->dcl_recv_os == NULL &&
+	    dsl_clonedup_table_work(dcl)) {
+		dcl->dcl_zthr = zthr;
+		atomic_store_32(&dcl->dcl_apply_stop, B_FALSE);
+		mutex_exit(&dcl->dcl_lock);
+		dsl_clonedup_table_zthr(dcl, zthr);
+		mutex_enter(&dcl->dcl_lock);
+		dcl->dcl_zthr = NULL;
+		mutex_exit(&dcl->dcl_lock);
+		return;
+	}
 	if (dcl->dcl_recv_os != NULL || !dcl->dcl_index_active ||
 	    dcl->dcl_phys.dclp_phase != POOL_CLONEDUP_APPLY) {
 		mutex_exit(&dcl->dcl_lock);
@@ -7989,11 +9681,16 @@ dsl_clonedup_recv_skip(dsl_pool_t *dp, objset_t *os,
 /*
  * *skipp says why the pass did not start, and is
  * ZFS_CLONEDUP_SKIP_NONE once it has.  An error after that ended the
- * pass early, and the counts are what it reached.
+ * pass early, and the counts are what it reached.  rc holds the
+ * stream's hints and, under -K, asks for the table's matches.  Each
+ * partition clones what those name before its apply, and what the
+ * pass learns goes into rc for the table.  fromobj is the from-
+ * snapshot, whose blocks the receive holds.
  */
 int
 dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
-    uint64_t *clonedp, uint64_t *savedp, uint64_t *skipp)
+    dsl_clonedup_rctx_t *rc, uint64_t fromobj, uint64_t *clonedp,
+    uint64_t *savedp, uint64_t *skipp)
 {
 	dsl_clonedup_t *dcl = dp->dp_clonedup;
 	spa_t *spa = dp->dp_spa;
@@ -8007,6 +9704,7 @@ dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
 	uint64_t unused;
 	uint64_t part;
 	uint64_t txg;
+	uint64_t ftxg;
 	int err;
 
 	*clonedp = 0;
@@ -8054,6 +9752,9 @@ dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
 	dcl->dcl_dbg_left = 16;
 	DCL_BUMP(dcl, DCK_INDEX_WALKS, 1);
 	dsl_clonedup_index_create(dcl);
+	if (rc != NULL)
+		dsl_clonedup_rctx_start(rc, ds, fromobj);
+	dcl->dcl_recv_cd = rc;
 	mutex_exit(&dcl->dcl_lock);
 	DCL_BUMP(dcl, DCK_RECV_RUNS, 1);
 
@@ -8068,14 +9769,20 @@ dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
 		rrw_exit(&ds->ds_bp_rwlock, FTAG);
 		if (err != 0)
 			break;
+		ftxg = dsl_clonedup_recv_foreign(dcl, os);
 		mutex_enter(&dcl->dcl_lock);
 		if (dcl->dcl_nentries == 0) {
 			next = dsl_clonedup_partition_done_locked(dcl,
 			    &unused);
 			mutex_exit(&dcl->dcl_lock);
-			if (next == DCLN_WALK)
-				continue;
-			break;
+			if (next != DCLN_WALK)
+				break;
+			/* as below, for the foreign clones */
+			if (ftxg != 0 &&
+			    (err = txg_wait_synced_flags(dp,
+			    ftxg, TXG_WAIT_SIGNAL)) != 0)
+				break;
+			continue;
 		}
 		p->dclp_phase = POOL_CLONEDUP_APPLY;
 		dcl->dcl_w.dcw_gen = dcl->dcl_gen;
@@ -8098,7 +9805,7 @@ dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
 		next = dsl_clonedup_partition_done_locked(dcl,
 		    &unused);
 		part = p->dclp_partition;
-		txg = dcl->dcl_apply_txg;
+		txg = MAX(dcl->dcl_apply_txg, ftxg);
 		mutex_exit(&dcl->dcl_lock);
 		if (next != DCLN_WALK)
 			break;
@@ -8134,6 +9841,10 @@ dsl_clonedup_recv(dsl_pool_t *dp, dsl_dataset_t *ds,
 	dsl_clonedup_index_destroy(dcl);
 	*p = *saved;
 	dcl->dcl_recv_saved = NULL;
+	mutex_exit(&dcl->dcl_lock);
+	dsl_clonedup_recv_end(dcl);
+	mutex_enter(&dcl->dcl_lock);
+	dcl->dcl_recv_cd = NULL;
 	dcl->dcl_recv_os = NULL;
 	dcl->dcl_recv_dsobj = 0;
 	mutex_exit(&dcl->dcl_lock);

@@ -944,6 +944,9 @@ typedef struct recvflags {
 
 	/* clonedup received blocks before taking the snapshot (-k) */
 	boolean_t clonedup;
+
+	/* look them up in the pool's clonedup table as well (-K) */
+	boolean_t clonedup_match;
 } recvflags_t;
 
 _LIBZFS_H int zfs_receive(libzfs_handle_t *, const char *, nvlist_t *,

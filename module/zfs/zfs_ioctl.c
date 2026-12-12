@@ -197,6 +197,7 @@
 #include <sys/dmu_recv.h>
 #include <sys/dsl_destroy.h>
 #include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_hint.h>
 #include <sys/dsl_bookmark.h>
 #include <sys/dsl_userhold.h>
 #include <sys/zfeature.h>
@@ -5798,7 +5799,7 @@ static int
 zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
     nvlist_t *recvprops, nvlist_t *localprops, nvlist_t *hidden_args,
     boolean_t force, boolean_t heal, boolean_t resumable,
-    boolean_t clonedup, int input_fd,
+    boolean_t clonedup, boolean_t cd_match, int input_fd,
     dmu_replay_record_t *begin_record, uint64_t *read_bytes,
     uint64_t *errflags, uint64_t *cd_cloned, uint64_t *cd_saved,
     uint64_t *cd_skip, int *cd_err, nvlist_t **errors)
@@ -5815,6 +5816,9 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	boolean_t first_recvd_props = B_FALSE;
 	boolean_t tofs_was_redacted;
 	zfs_file_t *input_fp;
+	dsl_clonedup_rctx_t *cd_rc = NULL;
+	spa_t *cd_spa = NULL;
+	uint64_t cd_skip_now = ZFS_CLONEDUP_SKIP_ERROR;
 
 	*read_bytes = 0;
 	*errflags = 0;
@@ -5840,6 +5844,18 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	 */
 	if (drc.drc_ivset_diverged)
 		*errflags |= ZPROP_ERR_IVSET_DIVERGED;
+
+	/*
+	 * The pass takes the stream's clone hints, and under -K the
+	 * table's matches.  The pool stays open until what the pass
+	 * adds to the table is handed to sync.
+	 */
+	if (clonedup && !drc.drc_raw && !drc.drc_heal &&
+	    spa_open(tofs, &cd_spa, FTAG) == 0) {
+		cd_rc = dsl_clonedup_rctx_create(spa_get_dsl(cd_spa),
+		    cd_match);
+		drc.drc_cd = cd_rc;
+	}
 
 	/*
 	 * Set properties before we receive the stream so that they are applied
@@ -5966,8 +5982,10 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			} else {
 				cerr = dsl_clonedup_recv(
 				    drc.drc_ds->ds_dir->dd_pool,
-				    drc.drc_ds, &cloned,
-				    &saved, &skip);
+				    drc.drc_ds, cd_rc,
+				    drc.drc_fromsnapobj,
+				    &cloned, &saved, &skip);
+				cd_skip_now = skip;
 			}
 			if (skip != ZFS_CLONEDUP_SKIP_NONE) {
 				zfs_dbgmsg("clonedup: receive into "
@@ -6024,6 +6042,20 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			error = dmu_recv_end(&drc, NULL);
 		}
 		dsl_clonedup_yield_end(dy);
+
+		/* the pass's additions name the snapshot's blocks */
+		if (error == 0 && cd_rc != NULL &&
+		    cd_skip_now == ZFS_CLONEDUP_SKIP_NONE) {
+			int aerr = dsl_clonedup_rctx_append(
+			    spa_get_dsl(cd_spa), cd_rc, tofs, tosnap,
+			    begin_record->drr_u.drr_begin.drr_toguid);
+
+			if (aerr != 0 && aerr != ENOTSUP) {
+				zfs_dbgmsg("clonedup: receive into "
+				    "%s: table not updated, err %d",
+				    tofs, aerr);
+			}
+		}
 
 		/* Set delayed properties now, after we're done receiving. */
 		if (recv_delayprops != NULL && error == 0) {
@@ -6163,6 +6195,10 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 		nvlist_free(inheritprops);
 	}
 out:
+	if (cd_spa != NULL) {
+		dsl_clonedup_rctx_destroy(spa_get_dsl(cd_spa), cd_rc);
+		spa_close(cd_spa, FTAG);
+	}
 	zfs_file_put(input_fp);
 	nvlist_free(origrecvd);
 	nvlist_free(origprops);
@@ -6232,7 +6268,7 @@ zfs_ioc_recv(zfs_cmd_t *zc)
 	begin_record.drr_u.drr_begin = zc->zc_begin_record;
 
 	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvdprops, localprops,
-	    NULL, zc->zc_guid, B_FALSE, B_FALSE, B_FALSE,
+	    NULL, zc->zc_guid, B_FALSE, B_FALSE, B_FALSE, B_FALSE,
 	    zc->zc_cookie, &begin_record, &zc->zc_cookie,
 	    &zc->zc_obj, NULL, NULL, NULL, NULL, &errors);
 
@@ -6274,6 +6310,9 @@ out:
  *     (optional) "resumable" -> resumable flag (value ignored)
  *     (optional) "clonedup" -> (value ignored)
  *         presence runs a clonedup pass on the received blocks
+ *     (optional) "clonedup_match" -> (value ignored)
+ *         presence also looks the blocks up in the clonedup table,
+ *         and needs "clonedup"
  *     (optional) "cleanup_fd" -> unused
  *     (optional) "action_handle" -> unused
  *     (optional) "hidden_args" -> { "wkeydata" -> value }
@@ -6303,6 +6342,7 @@ static const zfs_ioc_key_t zfs_keys_recv_new[] = {
 	{"heal",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"resumable",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"clonedup",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"clonedup_match",	DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
 	{"cleanup_fd",		DATA_TYPE_INT32,	ZK_OPTIONAL},
 	{"action_handle",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{"hidden_args",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
@@ -6324,6 +6364,7 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	boolean_t force;
 	boolean_t heal;
 	boolean_t clonedup;
+	boolean_t cd_match;
 	uint64_t cd_cloned = 0;
 	uint64_t cd_saved = 0;
 	uint64_t cd_skip = 0;
@@ -6361,6 +6402,9 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	heal = nvlist_exists(innvl, "heal");
 	resumable = nvlist_exists(innvl, "resumable");
 	clonedup = nvlist_exists(innvl, "clonedup");
+	cd_match = nvlist_exists(innvl, "clonedup_match");
+	if (cd_match && !clonedup)
+		return (SET_ERROR(EINVAL));
 
 	/* we still use "props" here for backwards compatibility */
 	error = nvlist_lookup_nvlist(innvl, "props", &recvprops);
@@ -6376,7 +6420,7 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		goto out;
 
 	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvprops, localprops,
-	    hidden_args, force, heal, resumable, clonedup,
+	    hidden_args, force, heal, resumable, clonedup, cd_match,
 	    input_fd, begin_record, &read_bytes, &errflags,
 	    &cd_cloned, &cd_saved, &cd_skip, &cd_err, &errors);
 

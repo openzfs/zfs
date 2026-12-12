@@ -100,7 +100,8 @@ typeset out
 
 log_must truncate -s 512m $vdev
 log_must zpool create -f -o feature@clonedup=enabled \
-    -O recordsize=128k -O compression=off $TESTPOOL $vdev
+    -o clonedup_table=$CD_TABLE -O recordsize=128k \
+    -O compression=off $TESTPOOL $vdev
 log_must zfs create $TESTPOOL/h
 log_must zfs create -o clonedup=off $TESTPOOL/f
 clonedup_sync

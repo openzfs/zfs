@@ -31,7 +31,8 @@ verify_runnable "global"
 log_assert "zpool clonedup needs feature@clonedup"
 log_onexit clonedup_cleanup
 
-log_must zpool create -f -o feature@clonedup=disabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@clonedup=disabled \
     -O compression=off $TESTPOOL $(clonedup_disks)
 clonedup_write /$TESTPOOL/a
 clonedup_dup /$TESTPOOL/a /$TESTPOOL/b
@@ -58,7 +59,8 @@ log_must [ "$(get_pool_prop feature@clonedup $TESTPOOL)" = "enabled" ]
 
 # clonedup does not drag block_cloning in; without it a run is refused
 log_must zpool destroy -f $TESTPOOL
-log_must zpool create -f -o feature@block_cloning=disabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@block_cloning=disabled \
     -O compression=off $TESTPOOL $(clonedup_disks)
 log_must [ "$(get_pool_prop feature@block_cloning $TESTPOOL)" \
     = "disabled" ]

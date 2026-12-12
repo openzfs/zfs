@@ -32,7 +32,8 @@ log_onexit clonedup_cleanup
 set -A disks $DISKS
 [[ ${#disks[@]} -lt 3 ]] && log_unsupported "need three disks"
 
-log_must zpool create -f -o feature@clonedup=enabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@clonedup=enabled \
     -O compression=off $TESTPOOL mirror ${disks[0]} ${disks[1]}
 clonedup_write /$TESTPOOL/a
 clonedup_dup /$TESTPOOL/a /$TESTPOOL/b

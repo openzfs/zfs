@@ -61,6 +61,7 @@
 #endif
 #include <sys/zfs_file.h>
 #include <sys/dsl_clonedup.h>
+#include <sys/dsl_clonedup_hint.h>
 #include <sys/cred.h>
 #include <sys/fs/zfs.h>
 
@@ -140,6 +141,7 @@ struct receive_writer_arg {
 	uint64_t fromguid;
 	dsl_dataset_t *fromds;
 	objset_t *fromos;
+	struct dsl_clonedup_rctx *cd;	/* clone hints, under -k */
 	receive_write_txg_t write_txgs[TXG_SIZE];
 	uint64_t last_object;
 	uint64_t last_offset;
@@ -230,6 +232,9 @@ byteswap_record(dmu_replay_record_t *drr)
 		ZIO_CHECKSUM_BSWAP(&drr->drr_u.drr_write.drr_key.ddk_cksum);
 		DO64(drr_write.drr_key.ddk_prop);
 		DO64(drr_write.drr_compressed_size);
+		DO64(drr_write.drr_hint_refguid);
+		DO64(drr_write.drr_hint_refobject);
+		DO64(drr_write.drr_hint_refoffset);
 		break;
 	case DRR_WRITE_EMBEDDED:
 		DO64(drr_write_embedded.drr_object);
@@ -2725,6 +2730,48 @@ recv_check_drr_write(const struct drr_write *drrw, spa_t *spa, boolean_t raw,
 }
 
 /*
+ * Validate the clone hint of a DRR_WRITE record that has
+ * DRR_WRITE_HINT.  A bad hint is dropped, and never fails a receive.
+ * The data the hint names is checked before any clone, so this only
+ * keeps nonsense out.
+ */
+int
+recv_check_drr_write_hint(const struct drr_write *drrw, char *errbuf,
+    size_t errbuflen)
+{
+	uint64_t lsize = drrw->drr_logical_size;
+	int err;
+
+	err = recv_check_drr_object_id(drrw->drr_hint_refobject,
+	    errbuf,
+	    errbuflen);
+	if (err != 0)
+		return (err);
+	if (drrw->drr_hint_refguid == 0 ||
+	    drrw->drr_hint_refguid == drrw->drr_toguid) {
+		return (recv_check_fail(EINVAL, errbuf, errbuflen,
+		    "DRR_WRITE hint names no other snapshot"));
+	}
+	if (lsize == 0 || (ISP2(lsize) ?
+	    (!IS_P2ALIGNED(drrw->drr_offset, lsize) ||
+	    !IS_P2ALIGNED(drrw->drr_hint_refoffset, lsize)) :
+	    (drrw->drr_offset != 0 ||
+	    drrw->drr_hint_refoffset != 0))) {
+		return (recv_check_fail(EINVAL, errbuf, errbuflen,
+		    "DRR_WRITE hint offsets %llu/%llu not aligned "
+		    "to %llu",
+		    (u_longlong_t)drrw->drr_offset,
+		    (u_longlong_t)drrw->drr_hint_refoffset,
+		    (u_longlong_t)lsize));
+	}
+	if (recv_u64_add_overflow(drrw->drr_hint_refoffset, lsize)) {
+		return (recv_check_fail(EINVAL, errbuf, errbuflen,
+		    "DRR_WRITE hint offset + length overflows"));
+	}
+	return (0);
+}
+
+/*
  * Validate a DRR_WRITE_EMBEDDED record before reading payload or calling
  * dmu_write_embedded().
  */
@@ -4254,6 +4301,22 @@ receive_process_write_record(struct receive_writer_arg *rwa,
 
 	if (err != 0)
 		return (err);
+
+	/* a hint is kept for the pass, see dsl_clonedup_hint.c */
+	if (rwa->cd != NULL && !rwa->raw &&
+	    (drrw->drr_flags & DRR_WRITE_HINT)) {
+		if (recv_check_drr_write_hint(drrw, NULL, 0) == 0) {
+			dsl_clonedup_rctx_hint(rwa->cd,
+			    drrw->drr_object,
+			    drrw->drr_offset / drrw->drr_logical_size,
+			    drrw->drr_hint_refguid,
+			    drrw->drr_hint_refobject,
+			    drrw->drr_hint_refoffset /
+			    drrw->drr_logical_size);
+		} else {
+			dsl_clonedup_rctx_hint_bad(rwa->cd);
+		}
+	}
 
 	if (rwa->heal) {
 		blkptr_t *bp;
@@ -5912,6 +5975,7 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	rwa->os = drc->drc_os;
 	rwa->byteswap = drc->drc_byteswap;
 	rwa->heal = drc->drc_heal;
+	rwa->cd = drc->drc_cd;
 	rwa->tofs = drc->drc_tofs;
 	rwa->resumable = drc->drc_resumable;
 	rwa->raw = drc->drc_raw;

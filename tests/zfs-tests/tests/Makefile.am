@@ -1751,13 +1751,19 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_receiving_skipped.ksh \
 	functional/clonedup/clonedup_recv.ksh \
 	functional/clonedup/clonedup_recv_ended_early.ksh \
+	functional/clonedup/clonedup_recv_hints.ksh \
 	functional/clonedup/clonedup_recv_interrupt.ksh \
+	functional/clonedup/clonedup_recv_only_pool.ksh \
 	functional/clonedup/clonedup_recv_policy.ksh \
 	functional/clonedup/clonedup_recv_refs_encrypted.ksh \
 	functional/clonedup/clonedup_recv_refs_removed.ksh \
 	functional/clonedup/clonedup_recv_scan_ebusy.ksh \
 	functional/clonedup/clonedup_recv_scrub.ksh \
 	functional/clonedup/clonedup_recv_skips.ksh \
+	functional/clonedup/clonedup_recv_src_removed.ksh \
+	functional/clonedup/clonedup_recv_table_none.ksh \
+	functional/clonedup/clonedup_recv_table_rstream.ksh \
+	functional/clonedup/clonedup_recv_table_txg_bytes.ksh \
 	functional/clonedup/clonedup_recv_zero.ksh \
 	functional/clonedup/clonedup_removed_head_source.ksh \
 	functional/clonedup/clonedup_removed_snap_source.ksh \
@@ -1767,6 +1773,7 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_scrub_clearing.ksh \
 	functional/clonedup/clonedup_scrub_interplay.ksh \
 	functional/clonedup/clonedup_scrub_paused_busy.ksh \
+	functional/clonedup/clonedup_send_hints_failed.ksh \
 	functional/clonedup/clonedup_skipped_data.ksh \
 	functional/clonedup/clonedup_skips_reasons.ksh \
 	functional/clonedup/clonedup_snapheld.ksh \
@@ -1774,6 +1781,15 @@ zfs_tests_scripts = \
 	functional/clonedup/clonedup_stale_dst.ksh \
 	functional/clonedup/clonedup_status.ksh \
 	functional/clonedup/clonedup_stop_guard.ksh \
+	functional/clonedup/clonedup_table_corrupt.ksh \
+	functional/clonedup/clonedup_table_dry_run.ksh \
+	functional/clonedup/clonedup_table_index_from.ksh \
+	functional/clonedup/clonedup_table_match.ksh \
+	functional/clonedup/clonedup_table_modes.ksh \
+	functional/clonedup/clonedup_table_no_walk.ksh \
+	functional/clonedup/clonedup_table_off_midpass.ksh \
+	functional/clonedup/clonedup_table_prop.ksh \
+	functional/clonedup/clonedup_table_prune.ksh \
 	functional/clonedup/clonedup_unchanged_head.ksh \
 	functional/clonedup/clonedup_unmounted_dst.ksh \
 	functional/clonedup/clonedup_verify_error.ksh \

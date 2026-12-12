@@ -413,6 +413,7 @@ typedef struct dmu_buf {
 #define	DMU_POOL_TXG_LOG_TIME_DAYS	"com.klarasystems:txg_log_time:days"
 #define	DMU_POOL_TXG_LOG_TIME_MONTHS	"com.klarasystems:txg_log_time:months"
 #define	DMU_POOL_CLONEDUP_SCAN		"org.openzfs:clonedup_scan"
+#define	DMU_POOL_CLONEDUP_TABLE		"org.openzfs:clonedup_table"
 
 /*
  * Allocate an object from this objset.  The range of object numbers

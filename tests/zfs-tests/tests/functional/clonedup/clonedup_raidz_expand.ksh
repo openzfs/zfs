@@ -75,7 +75,8 @@ for v in ${vdevs[@]} $extra; do
 	log_must truncate -s $MINVDEVSIZE $v
 done
 log_must zpool create -f -o feature@clonedup=enabled \
-    -O recordsize=128k -O compression=off $TESTPOOL raidz1 ${vdevs[@]}
+    -o clonedup_table=$CD_TABLE -O recordsize=128k \
+    -O compression=off $TESTPOOL raidz1 ${vdevs[@]}
 clonedup_write /$TESTPOOL/a
 clonedup_dup /$TESTPOOL/a /$TESTPOOL/b
 clonedup_sync

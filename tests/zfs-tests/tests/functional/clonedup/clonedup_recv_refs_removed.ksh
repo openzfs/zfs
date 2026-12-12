@@ -75,7 +75,8 @@ typeset -i k
 log_must truncate -s 512m $va
 log_must truncate -s $MINVDEVSIZE $vb
 log_must zpool create -f -o feature@clonedup=enabled \
-    -O recordsize=128k -O compression=off $TESTPOOL $va $vb
+    -o clonedup_table=$CD_TABLE -O recordsize=128k \
+    -O compression=off $TESTPOOL $va $vb
 log_must zfs create $TESTPOOL/src
 log_must eval "echo $pass | zfs create -o encryption=on" \
     "-o keyformat=passphrase $TESTPOOL/enc"

@@ -292,6 +292,8 @@ SRCS+=	abd.c \
 	dsl_pool.c \
 	dsl_prop.c \
 	dsl_clonedup.c \
+	dsl_clonedup_hint.c \
+	dsl_clonedup_table.c \
 	zfs_clonedup_apply.c \
 	dsl_scan.c \
 	dsl_synctask.c \

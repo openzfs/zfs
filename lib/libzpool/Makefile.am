@@ -111,6 +111,8 @@ nodist_libzpool_la_SOURCES = \
 	module/zfs/dsl_pool.c \
 	module/zfs/dsl_prop.c \
 	module/zfs/dsl_clonedup.c \
+	module/zfs/dsl_clonedup_hint.c \
+	module/zfs/dsl_clonedup_table.c \
 	module/zfs/dsl_scan.c \
 	module/zfs/dsl_synctask.c \
 	module/zfs/dsl_userhold.c \
