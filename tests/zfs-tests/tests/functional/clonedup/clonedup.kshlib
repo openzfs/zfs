@@ -113,6 +113,56 @@ function clonedup_bounded # secs cmd...
 	log_fail "$* did not return within $secs seconds"
 }
 
+#
+# Wait up to secs seconds for background job pid to exit.  A job
+# still running then is killed and waited for as long again, and one
+# that outlives that too is blocked in the kernel, so the cleanup
+# leaves the pool alone, as for clonedup_bounded.  Returns the job's
+# exit status, or 1 for a job that had to be killed.
+#
+function clonedup_reap # pid secs
+{
+	typeset -i pid=$1 secs=$2 i
+
+	for ((i = 0; i < secs * 10; i++)); do
+		kill -0 $pid 2>/dev/null || break
+		sleep 0.1
+	done
+	kill -0 $pid 2>/dev/null || { wait $pid; return; }
+	log_note "pid $pid still runs after $secs seconds, killing it"
+	kill -9 $pid 2>/dev/null
+	for ((i = 0; i < secs * 10; i++)); do
+		kill -0 $pid 2>/dev/null || break
+		sleep 0.1
+	done
+	if kill -0 $pid 2>/dev/null; then
+		CD_WEDGED_PID=$pid
+	else
+		wait $pid
+	fi
+	return 1
+}
+
+#
+# Run a command in the background and fail unless it exits 0 within
+# secs seconds.  A late command is still waited for, up to ten times
+# as long, see clonedup_reap.
+#
+function clonedup_timed # secs cmd...
+{
+	typeset -i secs=$1 rc
+	typeset -F t0=$SECONDS took
+
+	shift
+	"$@" &
+	clonedup_reap $! $((secs * 10))
+	rc=$?
+	(( took = SECONDS - t0 ))
+	log_note "$* exited $rc after $took seconds"
+	(( rc == 0 )) || log_fail "$* exited $rc"
+	(( took < secs )) || log_fail "$* took $took seconds"
+}
+
 function clonedup_cleanup
 {
 	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 0
@@ -161,8 +211,8 @@ function clonedup_dump_stats
 	log_note "scan_stats: $(zpool status -j --json-int $TESTPOOL |
 	    jq -c --arg p $TESTPOOL '.pools[$p].scan_stats')"
 	log_note "kstat: clones $(clonedup_kstat clones)" \
-	    "dst mounted/owned $(clonedup_kstat dst_mounted)/" \
-	    "$(clonedup_kstat dst_owned)" \
+	    "dst mounted/zvol/owned $(clonedup_kstat dst_mounted)/" \
+	    "$(clonedup_kstat dst_zvol)/$(clonedup_kstat dst_owned)" \
 	    "yields $(clonedup_kstat yields)"
 	log_note "status: $(zpool status $TESTPOOL | grep -A3 scan:)"
 }
@@ -268,8 +318,18 @@ function clonedup_check_shared # ds1 file1 ds2 file2 expected [key]
 	log_must [ "$got" = "$5" ]
 }
 
-# The L0 block addresses of a file, found by path within its dataset,
-# one per line, indexed from 0.
+# The L0 block addresses of a volume's data object, one per line,
+# indexed from 0.  zdb takes the dataset name and object 1; naming
+# the pool alone would dump the meta-objset instead.
+function clonedup_vol_blocks # vol
+{
+	typeset out
+
+	out=$(zdb -dddddd $1 1) || return 1
+	print -r -- "$out" | awk '/ L0 / { print l++ " " $3 }'
+}
+
+# The same for a file, found by path within its dataset.
 function clonedup_file_blocks # ds file
 {
 	typeset out
@@ -292,6 +352,28 @@ function clonedup_blk_asize # ds file
 	printf "%d\n" 0x${dva##*:}
 }
 
+# Assert a file and a volume share exactly the given block list.
+function clonedup_check_shared_vol # ds file vol expected
+{
+	typeset out1=$(mktemp) out2=$(mktemp)
+	typeset got
+
+	if ! clonedup_file_blocks $1 $2 > $out1 ||
+	    ! clonedup_vol_blocks $3 > $out2; then
+		rm -f $out1 $out2
+		log_fail "zdb failed on $1/$2 or $3"
+	fi
+	if [[ ! -s $out1 || ! -s $out2 ]]; then
+		rm -f $out1 $out2
+		log_fail "zdb listed no blocks for $1/$2 or $3"
+	fi
+	got=$(echo $(sort -n $out1 $out2 | uniq -d | cut -f1 -d' '))
+	rm -f $out1 $out2
+	log_note "shared blocks of $1/$2 and $3: '$got' (want '$4')"
+	[[ "$got" == "$4" ]] || clonedup_dump_stats
+	log_must [ "$got" = "$4" ]
+}
+
 # Delay every write to the pool's disks, one at a time, so each txg
 # takes long to sync.  zinject -c all removes it.
 function clonedup_delay_writes # ms
@@ -301,6 +383,65 @@ function clonedup_delay_writes # ms
 	for d in $(get_disklist $TESTPOOL); do
 		log_must zinject -d $d -D $1:1 -T write $TESTPOOL
 	done
+}
+
+# Create a volume of CD_BLOCKS blocks of CD_BS bytes and wait for its
+# device node.
+function clonedup_zvol_create # name [zfs create options...]
+{
+	typeset name=$1
+
+	shift
+	log_must zfs create -V $((CD_BS * CD_BLOCKS)) -b $CD_BS "$@" \
+	    $name
+	block_device_wait $ZVOL_DEVDIR/$name
+}
+
+#
+# The volmode that lets the apply own a closed volume.  FreeBSD's GEOM
+# tastes a closed volume in volmode=geom whenever it has cause to, and
+# a taste must never wait for the apply, so the apply never owns one.
+#
+function clonedup_ownable_volmode
+{
+	if is_freebsd; then
+		echo "-o volmode=dev"
+	fi
+}
+
+# Read a volume from ZFS, not from the page cache.  On Linux, drop
+# the device's cached pages first.  FreeBSD has no page cache on a
+# volume.
+function clonedup_zvol_read # name
+{
+	if is_linux; then
+		blockdev --flushbufs $ZVOL_DEVDIR/$1 || return
+	fi
+	dd if=$ZVOL_DEVDIR/$1 bs=$CD_BS count=$CD_BLOCKS status=none
+}
+
+# Wait up to 30 seconds for a volume's device to open for writing.
+# On FreeBSD it can still be missing, or refuse the write, after
+# block_device_wait has given up.
+function clonedup_zvol_ready # name
+{
+	typeset -i i
+
+	for ((i = 0; i < 300; i++)); do
+		dd if=/dev/zero of=$ZVOL_DEVDIR/$1 bs=512 count=0 \
+		    conv=notrunc,fsync status=none 2>/dev/null &&
+		    return 0
+		sleep 0.1
+	done
+	log_fail "$ZVOL_DEVDIR/$1 never opened for writing"
+}
+
+# Write a file's content into a volume and flush it to ZFS.
+function clonedup_zvol_fill # file name
+{
+	clonedup_zvol_ready $2
+	log_must dd if=$1 of=$ZVOL_DEVDIR/$2 bs=$CD_BS \
+	    conv=notrunc,fsync status=none
 }
 
 # Wait for a run to reach the apply phase.
@@ -315,6 +456,20 @@ function clonedup_wait_applying # [timeout]
 		sleep 0.1
 	done
 	log_fail "clonedup did not reach the apply phase" \
+	    "in $timeout seconds"
+}
+
+# Wait until the apply workers have taken n entries.
+function clonedup_wait_apply_done # n [timeout]
+{
+	typeset -i n=$1 timeout=${2:-120} i got
+
+	for ((i = 0; i < timeout * 10; i++)); do
+		got=$(clonedup_jstat clonedup_apply_done)
+		(( got >= n )) && return 0
+		sleep 0.1
+	done
+	log_fail "the apply did not take $n entries" \
 	    "in $timeout seconds"
 }
 

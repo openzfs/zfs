@@ -143,15 +143,16 @@ See
 Datasets in the middle of a
 .Nm zfs Cm receive .
 .It
-Embedded and redacted blocks, and every block that is not file data.
+Embedded and redacted blocks, and every block that is not file or volume
+data.
 .It
 Blocks written with
 .Sy checksum Ns = Ns Sy off
 or
 .Sy checksum Ns = Ns Sy noparity .
 .It
-File systems that nothing has mounted and whose intent log still needs
-replaying.
+File systems and volumes that nothing has mounted or open and whose intent
+log still needs replaying.
 .It
 Immutable files.
 .It
@@ -180,8 +181,8 @@ says.
 A gang block has as many copies as its gang header.
 With
 .Sy redundant_metadata Ns = Ns Sy all ,
-the default, the gang header of file data has one copy more than the data,
-up to three.
+the default, the gang header of file or volume data has one copy more than
+the data, up to three.
 There a gang copy pairs with a copy that is not a gang block only when that
 copy has one more copy of the data, or when both have three.
 The run redirects a block onto a gang block only when the block holds a
@@ -192,9 +193,9 @@ It skips clones into a dataset at its quota or refquota, or into a pool that
 is out of space.
 A run queues the pairs it finds without locking them, so their blocks stay
 free to read and write while a batch fills.
-In mounted filesystems it compares a pair while it holds the range locks of
-both blocks as a reader, and clones it while it holds the destination's range
-lock as a writer, for that one block alone.
+In mounted filesystems and open volumes it compares a pair while it holds
+the range locks of both blocks as a reader, and clones it while it holds the
+destination's range lock as a writer, for that one block alone.
 A reader of the block waits for one clone at most.
 A clone that finds that lock taken waits up to 100 ms for it, and then the
 pair counts as busy.
@@ -230,9 +231,9 @@ A second miss skips the pair as busy.
 The run stops waiting when an operation asks it to let go.
 Before it waits to clone a block, it tries the lock again a few times, for at
 most 16 ms in each transaction.
-The apply thread owns an unmounted filesystem while it writes to it, the way
-a mount owns a dataset.
-It never reads a source in a filesystem that one of its own workers owns that
+The apply thread owns an unmounted filesystem or a closed volume while it
+writes to it, the way a mount or a volume open owns a dataset.
+It never reads a source in a dataset that one of its own workers owns that
 way, and waits for that worker to let go of it instead.
 While a batch reads a source in a dataset that nothing owns, no other
 worker takes that dataset, and a worker that wants it waits for the batch
@@ -240,6 +241,16 @@ to finish.
 A worker also waits when another worker owns the destination it wants.
 A destination that stays busy for a second counts as busy, and the worker
 skips its pairs as busy for one more second without trying it again.
+On
+.Fx
+it never owns a closed volume in
+.Sy volmode Ns = Ns Sy geom ,
+since GEOM tastes such a volume whenever it has cause to, and a taste must not
+wait for the run.
+The run skips that volume's pairs as busy and rewrites it only while something
+else holds it open.
+It still reads the volume as a surviving copy, under the volume's range lock
+as a reader, and keeps no open out of it while it reads.
 Each
 .Nm zfs Cm destroy
 of a file system or volume, each
@@ -268,18 +279,24 @@ One that comes while it compares a batch waits for the rounds in flight to
 land.
 The thread then clones the pairs it has compared if it can do so without
 waiting for a transaction group, skips the rest as busy and lets go.
-Into a file system that nothing has mounted, letting go also waits for the
-transaction group of those clones to sync.
-On
+Into a dataset that the thread owns or an open volume, letting go also waits
+for the transaction group of those clones to sync.
+The removal of a volume's device, as by
+.Nm zfs Cm set Sy volmode Ns = Ns Sy none ,
+counts as such a request, and so do the first write to a volume since it was
+opened, which opens the volume's intent log, and an unmount on
 .Fx
-an unmount of a file system the thread holds counts as such a request.
-While the run reads a source in a file system that nothing has mounted, a
-mount of that file system waits for the rounds of reads in flight to land,
+of a file system the thread holds.
+While the run reads a source in a dataset that nothing has mounted or open, a
+mount or an open of that dataset waits for the rounds of reads in flight
+to land,
 without asking the thread to let go, and the thread starts no further round
 on it.
 A mount that still waits after
 .Sy zfs_clonedup_yield_timeout_ms
 asks the thread to let go.
+Opening a volume, or resizing one that is not open, asks without waiting and
+retries until the thread lets go, and fails with EBUSY if that takes longer.
 After letting go, the thread holds nothing until the operation has
 completed.
 .Pp
@@ -456,6 +473,10 @@ the run skips the candidate as stale.
 If either one holds changes not yet written, the run skips it as
 dirty.
 Otherwise the run skips it as other.
+The verify reads of a volume are ordinary reads as well.
+.Nm zfs Cm set Sy volsize
+frees the blocks past the new size only under their range lock, and so waits
+for the round of compare reads that holds one of them.
 Any other failed read or error the apply meets also skips the
 candidate as other.
 .Nm zpool Cm status Fl j

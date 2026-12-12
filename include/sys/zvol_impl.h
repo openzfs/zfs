@@ -50,6 +50,9 @@ typedef struct zvol_state {
 	list_node_t		zv_remove_node;	/* node on removal list */
 	struct zvol_state_os	*zv_zso;	/* private platform state */
 	boolean_t		zv_threading;	/* volthreading property */
+	uint32_t		zv_remove_wanted; /* removal waits */
+	uint32_t		zv_suspend_wanted; /* writers wait */
+	uint32_t		zv_clonedup_opens; /* apply's opens */
 } zvol_state_t;
 
 /*
@@ -98,9 +101,12 @@ extern zv_taskq_t zvol_taskqs;
  */
 zvol_state_t *zvol_find_by_name_hash(const char *name,
     uint64_t hash, int mode);
+zvol_state_t *zvol_tryfind_by_name_hash(const char *name,
+    uint64_t hash);
 int zvol_first_open(zvol_state_t *zv, boolean_t readonly);
 uint64_t zvol_name_hash(const char *name);
 void zvol_last_close(zvol_state_t *zv);
+void zvol_suspend_lock_writer(zvol_state_t *zv);
 void zvol_insert(zvol_state_t *zv);
 void zvol_log_truncate(zvol_state_t *zv, dmu_tx_t *tx, uint64_t off,
     uint64_t len);

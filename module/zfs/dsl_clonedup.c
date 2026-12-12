@@ -42,6 +42,7 @@
 #include <sys/dmu_tx.h>
 #include <sys/dnode.h>
 #include <sys/zap.h>
+#include <sys/zvol.h>
 #include <sys/spa.h>
 #include <sys/spa_impl.h>
 #include <sys/vdev_impl.h>
@@ -281,7 +282,7 @@ static const char *const dsl_clonedup_kstat_names[DCK_NUM] = {
 	"verify_recheck_other", "verify_lock_waits", "sibling_waits",
 	"clones",
 	"yields", "yield_waits", "index_walks", "match_walks",
-	"dst_mounted", "dst_owned", "batches",
+	"dst_mounted", "dst_zvol", "dst_owned", "batches",
 	"key_collisions", "cksum_collisions",
 	"mem_peak", "canceled_runs", "walk_resumes",
 };
@@ -763,7 +764,8 @@ dsl_clonedup_bp_eligible(spa_t *spa, const blkptr_t *bp,
 	if (zb->zb_blkid == DMU_SPILL_BLKID ||
 	    zb->zb_blkid == DMU_BONUS_BLKID)
 		return (B_FALSE);
-	if (dnp->dn_type != DMU_OT_PLAIN_FILE_CONTENTS)
+	if (dnp->dn_type != DMU_OT_PLAIN_FILE_CONTENTS &&
+	    dnp->dn_type != DMU_OT_ZVOL)
 		return (B_FALSE);
 	if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp) ||
 	    BP_IS_REDACTED(bp) || BP_GET_DEDUP(bp) ||
@@ -821,6 +823,8 @@ dsl_clonedup_entry_fill(dsl_clonedup_entry_t *e, const blkptr_t *bp,
 	e->dce_blkszsec = dnp->dn_datablkszsec;
 	e->dce_dntype = dnp->dn_type;
 	e->dce_flags = flags;
+	if (dnp->dn_type == DMU_OT_ZVOL)
+		e->dce_flags |= DCE_F_ZVOL;
 }
 
 static void
@@ -837,6 +841,8 @@ dsl_clonedup_src_fill(dsl_clonedup_src_t *s, const blkptr_t *bp,
 	s->dcs_blkszsec = dnp->dn_datablkszsec;
 	s->dcs_dntype = dnp->dn_type;
 	s->dcs_flags = flags;
+	if (dnp->dn_type == DMU_OT_ZVOL)
+		s->dcs_flags |= DCE_F_ZVOL;
 }
 
 /*
@@ -1260,8 +1266,9 @@ static uint_t zfs_clonedup_apply_threads = 0;
 #define	DCL_GROUP_MAX		1024
 
 /*
- * A destination that is being mounted or unmounted answers EBUSY
- * for a few ticks.  The open is retried this often, this far apart.
+ * A destination that is being mounted, unmounted or opened as a
+ * volume answers EBUSY for a few ticks.  The open is retried this
+ * often, this far apart.
  */
 #define	DCL_OPEN_RETRIES	100
 #define	DCL_OPEN_RETRY_MS	10
@@ -1696,10 +1703,14 @@ dsl_clonedup_verify_settle(dsl_clonedup_t *dcl, uint64_t bytes,
  * then repairs.  Nothing can free either block of a pair while its
  * read is out.  The pass holds a file's range lock as a reader, which
  * keeps writers off its block, and the apply owns a dataset that
- * nothing has mounted.  A source in another dataset is long held,
- * which keeps a destroy or a rollback off it, and while the reads of
- * a batch are out dmu_objset_own() refuses to mount a head that the
- * batch reads with no range lock, see dsl_clonedup_window_open().
+ * nothing has mounted or open.  zfs set volsize frees a volume's
+ * blocks under their range lock, see zvol_update_volsize().  A
+ * source in another dataset is long held, which keeps a destroy or a
+ * rollback off it, and while the reads of a batch are out
+ * dmu_objset_own() refuses to mount or open a head that the batch
+ * reads with no range lock, see dsl_clonedup_window_open().  A
+ * closed volume that GEOM can taste gets no window, and the pass
+ * holds its range lock instead, see zfs_clonedup_src_ref().
  */
 static void
 dsl_clonedup_verify_read(dsl_clonedup_t *dcl, zio_t *pio,
@@ -2668,25 +2679,29 @@ dsl_clonedup_idle_held(dsl_clonedup_t *dcl)
 /*
  * The apply thread publishes the datasets it holds, or is about to
  * hold, under dcl_yield_lock.  An operation that a long hold would
- * make fail (destroy, rollback, receive, mount)
+ * make fail (destroy, rollback, receive, mount, volume open)
  * brackets itself with dsl_clonedup_yield_begin() and _end(): begin
  * asks the thread to let go of everything and waits for that, and
  * the thread holds nothing again until the last such operation has
  * ended.  The pause counts operations, not txgs, because the
  * thread's own txg waits push txgs through in milliseconds on a
- * quiet pool.
+ * quiet pool.  An owner that holds a lock the thread could need to
+ * let go cannot wait, and uses dsl_clonedup_yield_nudge() instead.
  */
 static boolean_t
 dsl_clonedup_yield_pending(dsl_clonedup_t *dcl)
 {
 	return (atomic_load_32(&dcl->dcl_yield_pause) != 0 ||
-	    dsl_clonedup_idle_held(dcl));
+	    dsl_clonedup_idle_held(dcl) ||
+	    ddi_get_lbolt64() < (int64_t)atomic_load_64(
+	    (volatile uint64_t *)&dcl->dcl_yield_lease));
 }
 
 /*
  * Whether the worker must let go of what it holds, as for a yield:
- * one is pending, or an unmount waits for a file system the worker
- * holds, see zfs_clonedup_held_wanted().
+ * one is pending, or an unmount or the removal of a volume's minor
+ * waits for a dataset the worker holds, see
+ * zfs_clonedup_held_wanted().
  */
 static boolean_t
 dsl_clonedup_let_go(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w)
@@ -2739,8 +2754,10 @@ dsl_clonedup_hold_begin(dsl_clonedup_t *dcl, dsl_clonedup_worker_t *w,
 			waited = B_TRUE;
 			DCL_BUMP(dcl, DCK_YIELD_WAITS, 1);
 			zfs_dbgmsg("clonedup hold %llu waits for %u "
-			    "operations", (u_longlong_t)dsobj,
-			    dcl->dcl_yield_pause);
+			    "operations and a lease of %lld ticks",
+			    (u_longlong_t)dsobj, dcl->dcl_yield_pause,
+			    (longlong_t)MAX(0, dcl->dcl_yield_lease -
+			    ddi_get_lbolt64()));
 		}
 		(void) cv_timedwait(&dcl->dcl_yield_cv,
 		    &dcl->dcl_yield_lock, ddi_get_lbolt() + hz);
@@ -2913,6 +2930,60 @@ dsl_clonedup_yield_begin_name(const char *name)
 	dcl = dsl_clonedup_yield_begin(spa);
 	spa_close(spa, FTAG);
 	return (dcl);
+}
+
+/*
+ * For an owner that holds a lock the apply could need to let go, a
+ * volume's state lock or spa_namespace_lock, and so cannot wait in
+ * dsl_clonedup_yield_begin().  Keep the workers off for a moment
+ * without waiting for them.  The request lapses by itself.  The
+ * caller drops its locks, tries again, and nudges again for as long
+ * as the dataset stays busy.  B_TRUE says a worker still holds a
+ * dataset, so a retry can succeed.  After
+ * zfs_clonedup_yield_timeout_ms of nudges the answer is B_FALSE, as
+ * for a yield that times out.
+ */
+boolean_t
+dsl_clonedup_yield_nudge(spa_t *spa)
+{
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	dsl_clonedup_t *dcl;
+	int64_t now = ddi_get_lbolt64();
+	boolean_t lapsed;
+	boolean_t held;
+
+	if (dp == NULL || (dcl = dp->dp_clonedup) == NULL)
+		return (B_FALSE);
+
+	mutex_enter(&dcl->dcl_yield_lock);
+	lapsed = now >= dcl->dcl_yield_lease;
+	if (lapsed)
+		dcl->dcl_yield_since = now;
+	held = dsl_clonedup_any_held(dcl) &&
+	    now - dcl->dcl_yield_since <
+	    MSEC_TO_TICK(zfs_clonedup_yield_timeout_ms);
+	if (held) {
+		if (lapsed)
+			DCL_BUMP(dcl, DCK_YIELDS, 1);
+		atomic_store_64(
+		    (volatile uint64_t *)&dcl->dcl_yield_lease,
+		    now + MSEC_TO_TICK(100));
+	}
+	mutex_exit(&dcl->dcl_yield_lock);
+	if (held)
+		dsl_clonedup_apply_wakeup(spa);
+	return (held);
+}
+
+/*
+ * How long an owner that dsl_clonedup_yield_nudge() keeps sending
+ * back may go on trying, zfs_clonedup_yield_timeout_ms, in
+ * nanoseconds.
+ */
+hrtime_t
+dsl_clonedup_yield_timeout(void)
+{
+	return (MSEC2NSEC(zfs_clonedup_yield_timeout_ms));
 }
 
 /*
@@ -4461,13 +4532,18 @@ again:
  * which panics on a default system.  Bound every read by what the
  * object holds now, sources and destinations alike: a file rewritten
  * smaller keeps a length the destination checks pass, while its one
- * block is no longer the size the scan recorded.
+ * block is no longer the size the scan recorded.  A volume's size in
+ * its ZAP shrinks before zvol_update_volsize() frees the blocks past
+ * it, so a block past that size is stale too.  A verify pass that
+ * locks such a block then lets go of it at once, and the shrink waits
+ * for no pass that started after it wrote the size.
  */
 int
 dsl_clonedup_src_in_range(objset_t *os, uint64_t object,
     uint64_t blkid, uint64_t blksz)
 {
 	dmu_object_info_t doi;
+	uint64_t volsize;
 	int err;
 
 	err = dmu_object_info(os, object, &doi);
@@ -4475,6 +4551,11 @@ dsl_clonedup_src_in_range(objset_t *os, uint64_t object,
 		return (err);
 	if (doi.doi_data_block_size != blksz ||
 	    (blkid + 1) * blksz > doi.doi_max_offset)
+		return (SET_ERROR(ESTALE));
+	if (dmu_objset_type(os) == DMU_OST_ZVOL &&
+	    object == ZVOL_OBJ &&
+	    zap_lookup(os, ZVOL_ZAP_OBJ, "size", 8, 1,
+	    &volsize) == 0 && (blkid + 1) * blksz > volsize)
 		return (SET_ERROR(ESTALE));
 	return (0);
 }

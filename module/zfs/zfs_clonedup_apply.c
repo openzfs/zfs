@@ -15,13 +15,14 @@
 
 /*
  * Destination side of "zpool clonedup".  A destination is one object
- * in one dataset, reached one of two ways: a file in a mounted
- * filesystem through its znode, or any object of a dataset nobody
- * else has open by owning the dataset.  The first excludes concurrent
- * writers with the object's range lock; ownership excludes them
- * outright, since mount and receive need ownership too.  Everything
- * that needs a znode lives here; dsl_clonedup.c stays at the DMU
- * level.
+ * in one dataset, reached one of three ways: a file in a mounted
+ * filesystem through its znode, a block of an open volume through
+ * its zvol_state_t, or any object of a dataset nobody else has open
+ * by owning the dataset.  The first two exclude concurrent writers
+ * with the object's range lock; ownership excludes them outright,
+ * since mount, volume open and receive all need ownership too.
+ * Everything that needs a znode or a zvol_state_t lives here;
+ * dsl_clonedup.c stays at the DMU level.
  */
 
 #include <sys/stat.h>
@@ -46,6 +47,9 @@
 #include <sys/zfs_vnops.h>
 #include <sys/blkptr.h>
 #include <sys/brt.h>
+#include <sys/zap.h>
+#include <sys/zvol.h>
+#include <sys/zvol_impl.h>
 
 /*
  * Ownership of a dataset is exclusive, so the handles on one
@@ -74,6 +78,8 @@ struct zfs_clonedup_dst {
 	zfsvfs_t	*zcd_zfsvfs;	/* file: zfs_vfs_ref() pin */
 	zfs_clonedup_enter_t *zcd_enter; /* file: the zfs_enter() */
 	znode_t		*zcd_zp;
+	zvol_state_t	*zcd_zv;	/* volume: one open count */
+	uint64_t	zcd_txg;	/* volume: last txg written */
 	objset_t	*zcd_os;	/* owned dataset */
 	dnode_t		*zcd_dn;	/* owned: the object */
 	zfs_clonedup_own_t *zcd_own;	/* owned: the ownership */
@@ -87,12 +93,13 @@ struct zfs_clonedup_dst {
 static char zfs_clonedup_tag;
 
 /*
- * Hold the dataset just long enough to learn its type.  Snapshots
- * are never destinations.
+ * Hold the dataset just long enough to learn its type and, for a
+ * volume, its name, which the caller frees.  Snapshots are never
+ * destinations.
  */
 static int
 zfs_clonedup_dst_lookup(dsl_pool_t *dp, uint64_t dsobj,
-    dmu_objset_type_t *typep)
+    dmu_objset_type_t *typep, char **namep)
 {
 	dsl_dataset_t *ds;
 	objset_t *os = NULL;
@@ -107,6 +114,11 @@ zfs_clonedup_dst_lookup(dsl_pool_t *dp, uint64_t dsobj,
 			err = dmu_objset_from_ds(ds, &os);
 		if (err == 0)
 			*typep = dmu_objset_type(os);
+		if (err == 0 && *typep == DMU_OST_ZVOL) {
+			*namep = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN,
+			    KM_SLEEP);
+			dsl_dataset_name(ds, *namep);
+		}
 		dsl_dataset_rele(ds, FTAG);
 	}
 	dsl_pool_config_exit(dp, FTAG);
@@ -220,6 +232,144 @@ zfs_clonedup_file_open(spa_t *spa, uint64_t dsobj, uint64_t object,
 }
 
 /*
+ * Whether a thread waits for zv_suspend_lock as a writer, which a
+ * batch holds as a reader from its first block to its commit, or the
+ * volume is open with O_EXCL.  zvol_remove_minors_impl() sets
+ * zv_remove_wanted before it waits, and so does the FreeBSD
+ * zvol_wait_close() before the removal that follows it.
+ * zvol_suspend_lock_writer() counts the other writers in
+ * zv_suspend_wanted.  zvol_suspend() runs inside a yield.  Only
+ * FreeBSD sets ZVOL_EXCL, for an O_EXCL open, and its opens refuse
+ * every other opener while the flag is set, so the apply takes no
+ * count then and lets go of one it holds.  The fields are read with
+ * no lock, since a verify pass asks while it holds range locks of the
+ * volume, and zfs set volsize holds zv_state_lock while it waits for
+ * one of them.
+ */
+static boolean_t
+zfs_clonedup_zvol_wanted(zvol_state_t *zv)
+{
+	return (atomic_load_32(&zv->zv_remove_wanted) != 0 ||
+	    atomic_load_32(&zv->zv_suspend_wanted) != 0 ||
+	    (atomic_load_32(&zv->zv_flags) & ZVOL_EXCL) != 0);
+}
+
+/*
+ * An open volume is held the way a block device opener holds it: one
+ * count in zv_open_count under zv_state_lock, with zv_suspend_lock as
+ * reader until the apply lets go.  The count is what keeps zv_objset
+ * and zv_dn alive; a last close by the real opener would otherwise
+ * disown the objset under us.  A closed volume, or one
+ * without a minor, is EBUSY here and is written through ownership,
+ * unless GEOM can taste it, see zfs_clonedup_zvol_tasted().
+ * A worker may hold another volume's zv_suspend_lock, so the lookup
+ * only tries zvol_state_lock and zv_suspend_lock, and a volume whose
+ * locks are not free at once is EBUSY too.
+ */
+static int
+zfs_clonedup_zvol_open(const char *name, uint64_t dsobj,
+    uint64_t object, zfs_clonedup_dst_t **dstp)
+{
+	zvol_state_t *zv;
+	zfs_clonedup_dst_t *dst;
+	int err = 0;
+
+	if (object != ZVOL_OBJ)
+		return (SET_ERROR(ENOENT));
+
+	zv = zvol_tryfind_by_name_hash(name, zvol_name_hash(name));
+	if (zv == NULL)
+		return (SET_ERROR(EBUSY));
+	if (zv->zv_dsobj != dsobj ||
+	    (zv->zv_flags & ZVOL_REMOVING) != 0 ||
+	    !rw_tryenter(&zv->zv_suspend_lock, RW_READER)) {
+		mutex_exit(&zv->zv_state_lock);
+		return (SET_ERROR(EBUSY));
+	}
+
+	/*
+	 * A volume open with O_EXCL owns its objset, so the fallback
+	 * to ownership is refused too, and such a volume is never
+	 * deduped, see zfs_clonedup_zvol_wanted().
+	 */
+	if (zv->zv_open_count == 0 ||
+	    zfs_clonedup_zvol_wanted(zv)) {
+		err = SET_ERROR(EBUSY);
+	} else if (zv->zv_flags & ZVOL_RDONLY) {
+		err = SET_ERROR(EROFS);
+	} else {
+		zv->zv_open_count++;
+		zv->zv_clonedup_opens++;
+	}
+	if (err != 0) {
+		rw_exit(&zv->zv_suspend_lock);
+		mutex_exit(&zv->zv_state_lock);
+		return (err);
+	}
+	mutex_exit(&zv->zv_state_lock);
+
+	dst = kmem_zalloc(sizeof (*dst), KM_SLEEP);
+	dst->zcd_object = object;
+	dst->zcd_zv = zv;
+	*dstp = dst;
+	return (0);
+}
+
+/*
+ * The mirror of zvol_release(): the last count out shuts the zvol.
+ * zv_clonedup_opens keeps the apply's counts apart, since a FreeBSD
+ * rename of a volume in volmode=dev drops every other count.  The
+ * count, not zv_suspend_lock, keeps zv_objset owned, so the lock goes
+ * first.  That rename holds zv_state_lock while destroy_dev() waits
+ * for a write that waits for the lock as a writer.  The count stays
+ * until txg has synced, since zvol_shutdown_zv() waits only for a
+ * volume whose own writes opened the ZIL.  The last count takes the
+ * lock again in zvol_release()'s order, but drops it before
+ * zv_state_lock.  Once the count is gone, only zv_state_lock keeps
+ * zv from being freed.
+ */
+static void
+zfs_clonedup_zvol_close(zvol_state_t *zv, uint64_t txg)
+{
+	dsl_pool_t *dp = dmu_objset_pool(zv->zv_objset);
+	boolean_t locked = B_FALSE;
+
+	ASSERT(RW_READ_HELD(&zv->zv_suspend_lock));
+	rw_exit(&zv->zv_suspend_lock);
+	if (txg != 0) {
+		(void) txg_wait_synced_flags(dp, txg,
+		    TXG_WAIT_SUSPEND);
+	}
+
+	mutex_enter(&zv->zv_state_lock);
+	if (zv->zv_open_count == 1) {
+		locked = B_TRUE;
+		if (!rw_tryenter(&zv->zv_suspend_lock, RW_READER)) {
+			mutex_exit(&zv->zv_state_lock);
+			rw_enter(&zv->zv_suspend_lock, RW_READER);
+			mutex_enter(&zv->zv_state_lock);
+			if (zv->zv_open_count != 1) {
+				rw_exit(&zv->zv_suspend_lock);
+				locked = B_FALSE;
+			}
+		}
+	}
+	ASSERT3U(zv->zv_clonedup_opens, >, 0);
+	ASSERT3U(zv->zv_open_count, >=, zv->zv_clonedup_opens);
+	zv->zv_clonedup_opens--;
+	zv->zv_open_count--;
+	if (zv->zv_open_count == 0) {
+		zvol_last_close(zv);
+#ifdef __FreeBSD__
+		wakeup(zv);
+#endif
+	}
+	if (locked)
+		rw_exit(&zv->zv_suspend_lock);
+	mutex_exit(&zv->zv_state_lock);
+}
+
+/*
  * The quotas of an owned filesystem, read into a zfsvfs the way
  * zfsvfs_hold() reads them for a filesystem nobody has mounted.
  * zfsvfs_create_impl() drops holds tagged with the zfsvfs when it
@@ -307,6 +457,39 @@ zfs_clonedup_own_attrs(zfs_clonedup_dst_t *dst,
 }
 
 /*
+ * FreeBSD's GEOM tastes a volume in volmode=geom whenever it has
+ * cause to: on a resize, a rename, the last close of a writer, a
+ * class load or a new partition table.  A taste opens the volume, and
+ * the open of a volume the apply owns waits for the apply to let go,
+ * with every other GEOM event queued behind it, and fails after
+ * zfs_clonedup_yield_timeout_ms.  So the apply never owns a closed
+ * volume that has a GEOM provider, and reads one as a source without
+ * a window, see zfs_clonedup_src_ref().
+ */
+static boolean_t
+zfs_clonedup_zvol_tasted(dsl_pool_t *dp, uint64_t dsobj)
+{
+#ifdef __FreeBSD__
+	dsl_dataset_t *ds;
+	uint64_t mode = ZFS_VOLMODE_DEFAULT;
+
+	if (zvol_inhibit_dev)
+		return (B_FALSE);
+	if (dsl_dataset_hold_obj(dp, dsobj, FTAG, &ds) != 0)
+		return (B_FALSE);
+	(void) dsl_prop_get_int_ds(ds,
+	    zfs_prop_to_name(ZFS_PROP_VOLMODE), &mode);
+	dsl_dataset_rele(ds, FTAG);
+	if (mode == ZFS_VOLMODE_DEFAULT)
+		mode = zvol_volmode;
+	return (mode == ZFS_VOLMODE_GEOM);
+#else
+	(void) dp, (void) dsobj;
+	return (B_FALSE);
+#endif
+}
+
+/*
  * Who owns ds: 0 for nobody, EALREADY for another apply worker, which
  * owns a dataset only as its destination, and EBUSY for anybody else.
  */
@@ -325,12 +508,16 @@ zfs_clonedup_owner(dsl_dataset_t *ds)
 }
 
 /*
- * A file system nobody has mounted is owned for the duration of the
- * hold.  Ownership is what a mount and a receive take, so no writer
- * can appear and no range lock is needed.  EBUSY means somebody else
- * owns it already, or its log has not been replayed yet and the
- * blocks on disk are not the final content.  EALREADY means that
- * another worker owns it, see dsl_clonedup_dst_hold().
+ * A dataset nobody has mounted or open is owned for the duration of
+ * the hold.  Ownership is what a mount, a volume open and a receive
+ * take, so no writer can appear and no range lock is needed.  EBUSY
+ * means somebody else owns it already, or its log has not been
+ * replayed yet and the blocks on disk are not the final content.
+ * EALREADY means that another worker owns it, see
+ * dsl_clonedup_dst_hold().
+ * EAGAIN is a closed volume that GEOM can taste, see
+ * zfs_clonedup_zvol_tasted(), which counts as busy and is not tried
+ * again.
  */
 static int
 zfs_clonedup_own_open(spa_t *spa, uint64_t dsobj, uint64_t object,
@@ -347,6 +534,11 @@ zfs_clonedup_own_open(spa_t *spa, uint64_t dsobj, uint64_t object,
 	int err;
 
 	dsl_pool_config_enter(dp, FTAG);
+	if (type == DMU_OST_ZVOL &&
+	    zfs_clonedup_zvol_tasted(dp, dsobj)) {
+		dsl_pool_config_exit(dp, FTAG);
+		return (SET_ERROR(EAGAIN));
+	}
 	err = dmu_objset_own_obj(dp, dsobj, type, B_FALSE, B_FALSE,
 	    &zfs_clonedup_tag, &os);
 	if (err == 0) {
@@ -371,7 +563,8 @@ zfs_clonedup_own_open(spa_t *spa, uint64_t dsobj, uint64_t object,
 		goto fail;
 	}
 	err = dmu_object_info(os, object, &doi);
-	if (err == 0 && doi.doi_type != DMU_OT_PLAIN_FILE_CONTENTS)
+	if (err == 0 && doi.doi_type != (type == DMU_OST_ZVOL ?
+	    DMU_OT_ZVOL : DMU_OT_PLAIN_FILE_CONTENTS))
 		err = SET_ERROR(ENOENT);
 	if (err != 0)
 		goto fail;
@@ -445,7 +638,7 @@ zfs_clonedup_file_share(zfs_clonedup_dst_t *dst, uint64_t object,
  * Another object of a dataset that dst holds.  A second owner would
  * be refused, so a handle on an owned dataset shares dst's
  * ownership and the dataset stays owned until both close.  A file
- * handle shares dst's zfs_enter().
+ * handle shares dst's zfs_enter().  A volume has no other object.
  */
 int
 zfs_clonedup_dst_share(zfs_clonedup_dst_t *dst, uint64_t object,
@@ -488,10 +681,10 @@ zfs_clonedup_dst_share(zfs_clonedup_dst_t *dst, uint64_t object,
 }
 
 /*
- * The mounted path is tried first, ownership second, and the mounted
- * path once more if the file system was mounted between the two.
- * Whatever is left is EBUSY, or EALREADY for a file system that
- * another worker owns.
+ * The mounted or open path is tried first, ownership second, and the
+ * first path once more if the dataset was mounted or opened between
+ * the two.  Whatever is left is EBUSY, or EALREADY for a dataset
+ * that another worker owns.
  */
 int
 zfs_clonedup_dst_open(spa_t *spa, uint64_t dsobj, uint64_t object,
@@ -499,14 +692,24 @@ zfs_clonedup_dst_open(spa_t *spa, uint64_t dsobj, uint64_t object,
 {
 	dsl_pool_t *dp = spa_get_dsl(spa);
 	dmu_objset_type_t type = DMU_OST_NONE;
+	char *name = NULL;
 	int err;
 
 	*dstp = NULL;
-	err = zfs_clonedup_dst_lookup(dp, dsobj, &type);
+	err = zfs_clonedup_dst_lookup(dp, dsobj, &type, &name);
 	if (err != 0)
-		return (err);
+		goto out;
 
-	if (type == DMU_OST_ZFS) {
+	if (type == DMU_OST_ZVOL) {
+		err = zfs_clonedup_zvol_open(name, dsobj, object,
+		    dstp);
+		if (err == EBUSY)
+			err = zfs_clonedup_own_open(spa, dsobj,
+			    object, type, dstp);
+		if (err == EBUSY)
+			err = zfs_clonedup_zvol_open(name, dsobj,
+			    object, dstp);
+	} else if (type == DMU_OST_ZFS) {
 		err = zfs_clonedup_file_open(spa, dsobj, object,
 		    dstp);
 		if (err == EBUSY)
@@ -518,6 +721,9 @@ zfs_clonedup_dst_open(spa_t *spa, uint64_t dsobj, uint64_t object,
 	} else {
 		err = SET_ERROR(ENOENT);
 	}
+out:
+	if (name != NULL)
+		kmem_free(name, ZFS_MAX_DATASET_NAME_LEN);
 	return (err);
 }
 
@@ -533,7 +739,9 @@ zfs_clonedup_wait_written(objset_t *os, uint64_t txg)
 void
 zfs_clonedup_dst_close(zfs_clonedup_dst_t *dst)
 {
-	if (dst->zcd_os != NULL) {
+	if (dst->zcd_zv != NULL) {
+		zfs_clonedup_zvol_close(dst->zcd_zv, dst->zcd_txg);
+	} else if (dst->zcd_os != NULL) {
 		zfs_clonedup_own_t *own = dst->zcd_own;
 
 		dnode_rele(dst->zcd_dn, &zfs_clonedup_tag);
@@ -563,6 +771,8 @@ zfs_clonedup_dst_close(zfs_clonedup_dst_t *dst)
 objset_t *
 zfs_clonedup_dst_objset(zfs_clonedup_dst_t *dst)
 {
+	if (dst->zcd_zv != NULL)
+		return (dst->zcd_zv->zv_objset);
 	if (dst->zcd_os != NULL)
 		return (dst->zcd_os);
 	return (dst->zcd_zfsvfs->z_os);
@@ -574,9 +784,21 @@ zfs_clonedup_dst_object(zfs_clonedup_dst_t *dst)
 	return (dst->zcd_object);
 }
 
+static dmu_object_type_t
+zfs_clonedup_dst_type(zfs_clonedup_dst_t *dst)
+{
+	if (dst->zcd_zv != NULL)
+		return (DMU_OT_ZVOL);
+	if (dst->zcd_os != NULL)
+		return (dst->zcd_dn->dn_type);
+	return (DMU_OT_PLAIN_FILE_CONTENTS);
+}
+
 dsl_clonedup_kstat_id_t
 zfs_clonedup_dst_kind(zfs_clonedup_dst_t *dst)
 {
+	if (dst->zcd_zv != NULL)
+		return (DCK_DST_ZVOL);
 	if (dst->zcd_os != NULL)
 		return (DCK_DST_OWNED);
 	return (DCK_DST_MOUNTED);
@@ -585,7 +807,8 @@ zfs_clonedup_dst_kind(zfs_clonedup_dst_t *dst)
 /*
  * True when this handle holds the dataset through dmu_objset_own(),
  * which no second worker can hold.  A mounted filesystem is pinned
- * by a reference, and several workers can hold it at once.
+ * by a reference and an open volume by a reader, and several
+ * workers can hold either at once.
  */
 boolean_t
 zfs_clonedup_dst_exclusive(zfs_clonedup_dst_t *dst)
@@ -601,7 +824,7 @@ zfs_clonedup_bclone_enabled(void)
 }
 
 /*
- * The two check functions run the checks of their kind and confirm
+ * The three check functions run the checks of their kind and confirm
  * the block still exists at that size.  The rest of the checks are
  * zfs_clonedup_dst_clone_check()'s.  They return a policy errno, or
  * 0 with *resp ZCR_QUEUED when the block may be written, and
@@ -626,6 +849,55 @@ zfs_clonedup_file_check(zfs_clonedup_dst_t *dst, uint64_t off,
 	if (zp->z_blksz == blksz && off < zp->z_size)
 		*resp = ZCR_QUEUED;
 	return (0);
+}
+
+static int
+zfs_clonedup_zvol_check(zfs_clonedup_dst_t *dst, uint64_t off,
+    uint64_t blksz, zfs_clonedup_result_t *resp)
+{
+	zvol_state_t *zv = dst->zcd_zv;
+
+	*resp = ZCR_DST_STALE;
+	if (zv->zv_flags & ZVOL_RDONLY)
+		return (SET_ERROR(EROFS));
+	if (zv->zv_volblocksize == blksz && off < zv->zv_volsize)
+		*resp = ZCR_QUEUED;
+	return (0);
+}
+
+/*
+ * zvol_update_volsize() writes the new size, waits for its txg to
+ * sync, and then frees the blocks past it under their range lock as
+ * a writer.  zv_volsize changes only after the free, and the free
+ * never lowers the in-core dn_maxblkid, so neither shows a shrink in
+ * progress.  The size in the volume's ZAP does.  A shrink that comes
+ * after this read frees the block once the clone lets go of its
+ * lock, in the clone's txg or a later one, and frees the clone too.
+ * A shrink and a regrow that both came after the block was queued
+ * leave a size that covers the block, while the block itself is
+ * gone.  Reading the block pointer again catches that.
+ */
+static int
+zfs_clonedup_zvol_recheck(zfs_clonedup_dst_t *dst, uint64_t off,
+    const blkptr_t *dexp)
+{
+	objset_t *os = dst->zcd_zv->zv_objset;
+	uint64_t blksz = BP_GET_LSIZE(dexp);
+	uint64_t volsize;
+	blkptr_t bp;
+	size_t nb = 1;
+	int err;
+
+	err = zap_lookup(os, ZVOL_ZAP_OBJ, "size", 8, 1, &volsize);
+	if (err == 0 && off >= volsize)
+		err = SET_ERROR(ESTALE);
+	if (err == 0)
+		err = dmu_read_l0_bps(os, ZVOL_OBJ, off, blksz, &bp,
+		    &nb);
+	if (err == 0 && (nb != 1 ||
+	    !zfs_dedupe_bp_same_block(&bp, dexp)))
+		err = SET_ERROR(ESTALE);
+	return (err);
 }
 
 static int
@@ -693,6 +965,11 @@ zfs_clonedup_tx_hold_clone(dmu_tx_t *tx, zfs_clonedup_dst_t *dst,
 {
 	dmu_buf_impl_t *db;
 
+	if (dst->zcd_zv != NULL) {
+		dmu_tx_hold_clone_by_dnode(tx, dst->zcd_zv->zv_dn,
+		    off, len, blksz);
+		return;
+	}
 	if (dst->zcd_os != NULL) {
 		dmu_tx_hold_clone_by_dnode(tx, dst->zcd_dn, off,
 		    len, blksz);
@@ -727,7 +1004,9 @@ zfs_clonedup_dst_check(zfs_clonedup_dst_t *dst, uint64_t blkid,
 	size_t nb = 1;
 	int err;
 
-	if (dst->zcd_os != NULL)
+	if (dst->zcd_zv != NULL)
+		err = zfs_clonedup_zvol_check(dst, off, blksz, resp);
+	else if (dst->zcd_os != NULL)
 		err = zfs_clonedup_own_check(dst, off, blksz, resp);
 	else
 		err = zfs_clonedup_file_check(dst, off, blksz, resp);
@@ -790,6 +1069,8 @@ zfs_clonedup_dst_tx_hold(dmu_tx_t *tx, zfs_clonedup_dst_t *dst,
 static zfs_rangelock_t *
 zfs_clonedup_dst_rangelock(zfs_clonedup_dst_t *dst)
 {
+	if (dst->zcd_zv != NULL)
+		return (&dst->zcd_zv->zv_rangelock);
 	if (dst->zcd_os != NULL)
 		return (NULL);
 	return (&dst->zcd_zp->z_rangelock);
@@ -876,12 +1157,14 @@ zfs_clonedup_dst_unlock(void *lock)
 
 struct zfs_clonedup_spin {
 	zfsvfs_t	*zsp_zfsvfs;
+	zvol_state_t	*zsp_zv;
+	boolean_t	zsp_closed;	/* zv: no open count */
 };
 
 /*
  * What locks the source of a pair: the range lock of its znode, which
- * the reference keeps, and the locked range while a verify pass holds
- * it.
+ * the reference keeps, or of the volume that a pin or the destination
+ * holds, and the locked range while a verify pass holds it.
  */
 typedef struct zfs_clonedup_sref {
 	zfs_rangelock_t		*zsr_rl;
@@ -896,6 +1179,8 @@ zfs_clonedup_dst_pinned(const zfs_clonedup_dst_t *dst)
 {
 	if (dst == NULL || dst->zcd_os != NULL)
 		return (0);
+	if (dst->zcd_zv != NULL)
+		return ((uintptr_t)dst->zcd_zv);
 	return ((uintptr_t)dst->zcd_zfsvfs);
 }
 
@@ -917,39 +1202,125 @@ zfs_clonedup_src_unowned(objset_t *sos)
 }
 
 /*
- * Whether an unmount waits for a file system that dst or pin keeps
- * busy.  FreeBSD's dounmount() sets MNTK_UNMOUNT and then waits for
- * every vfs_busy() count, and a batch holds one from its first block
- * to its commit.
+ * Whether an unmount or a writer of a volume's zv_suspend_lock waits
+ * for what dst or pin holds.  FreeBSD's dounmount() sets MNTK_UNMOUNT
+ * and then waits for every vfs_busy() count, and for a volume see
+ * zfs_clonedup_zvol_wanted().
  */
 boolean_t
 zfs_clonedup_held_wanted(zfs_clonedup_dst_t *dst,
     struct zfs_clonedup_spin *pin)
 {
-	if (dst != NULL && dst->zcd_os == NULL &&
-	    zfs_get_vfs_flag_unmounted(dst->zcd_zfsvfs->z_os))
-		return (B_TRUE);
-	return (pin != NULL &&
-	    zfs_get_vfs_flag_unmounted(pin->zsp_zfsvfs->z_os));
+	boolean_t wanted = B_FALSE;
+
+	if (dst != NULL && dst->zcd_zv != NULL)
+		wanted = zfs_clonedup_zvol_wanted(dst->zcd_zv);
+	else if (dst != NULL && dst->zcd_os == NULL)
+		wanted = zfs_get_vfs_flag_unmounted(
+		    dst->zcd_zfsvfs->z_os);
+	if (wanted || pin == NULL)
+		return (wanted);
+	if (pin->zsp_zv != NULL)
+		return (zfs_clonedup_zvol_wanted(pin->zsp_zv));
+	return (zfs_get_vfs_flag_unmounted(pin->zsp_zfsvfs->z_os));
+}
+
+static zvol_state_t *
+zfs_clonedup_zvol_pin(const char *name, uint64_t dsobj,
+    uintptr_t want)
+{
+	zvol_state_t *zv;
+
+	zv = zvol_tryfind_by_name_hash(name, zvol_name_hash(name));
+	if (zv == NULL)
+		return (NULL);
+	if ((uintptr_t)zv != want || zv->zv_dsobj != dsobj ||
+	    zv->zv_open_count == 0 ||
+	    (zv->zv_flags & ZVOL_REMOVING) != 0 ||
+	    zfs_clonedup_zvol_wanted(zv) ||
+	    !rw_tryenter(&zv->zv_suspend_lock, RW_READER)) {
+		mutex_exit(&zv->zv_state_lock);
+		return (NULL);
+	}
+	zv->zv_open_count++;
+	zv->zv_clonedup_opens++;
+	mutex_exit(&zv->zv_state_lock);
+	return (zv);
+}
+
+static boolean_t zfs_clonedup_src_tasted(objset_t *sos);
+
+/*
+ * A closed volume that GEOM can taste is read with no ownership and
+ * no window, see zfs_clonedup_zvol_tasted(), and with no open count,
+ * since a count would make GEOM's open of the volume skip
+ * zvol_first_open().  The pin holds zv_suspend_lock as a reader
+ * instead, found and tried as the other volume pins find and try it,
+ * and the volume's range lock keeps a writer off a block while a
+ * verify pass reads it.  zvol_remove_minors_impl() takes
+ * zv_suspend_lock as a writer before it frees the zvol_state_t, so
+ * the pin keeps the zv and its range lock alive.  A resize frees a
+ * block of the volume only under its range lock, and an opener
+ * writes one only under that lock.
+ */
+static int
+zfs_clonedup_zvol_pin_closed(objset_t *sos,
+    struct zfs_clonedup_spin **pinp)
+{
+	dsl_dataset_t *ds = dmu_objset_ds(sos);
+	dsl_pool_t *dp = dmu_objset_pool(sos);
+	struct zfs_clonedup_spin *pin;
+	zvol_state_t *zv;
+	char *name;
+
+	name = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
+	dsl_pool_config_enter(dp, FTAG);
+	dsl_dataset_name(ds, name);
+	dsl_pool_config_exit(dp, FTAG);
+	zv = zvol_tryfind_by_name_hash(name, zvol_name_hash(name));
+	kmem_free(name, ZFS_MAX_DATASET_NAME_LEN);
+	if (zv == NULL)
+		return (SET_ERROR(EBUSY));
+	if (zv->zv_dsobj != ds->ds_object ||
+	    (zv->zv_flags & ZVOL_REMOVING) != 0 ||
+	    zfs_clonedup_zvol_wanted(zv) ||
+	    !rw_tryenter(&zv->zv_suspend_lock, RW_READER)) {
+		mutex_exit(&zv->zv_state_lock);
+		return (SET_ERROR(EBUSY));
+	}
+	mutex_exit(&zv->zv_state_lock);
+	pin = kmem_zalloc(sizeof (*pin), KM_SLEEP);
+	pin->zsp_zv = zv;
+	pin->zsp_closed = B_TRUE;
+	*pinp = pin;
+	return (0);
 }
 
 int
 zfs_clonedup_src_pin(objset_t *sos, zfs_clonedup_dst_t *dst,
     struct zfs_clonedup_spin **pinp)
 {
+	dsl_dataset_t *ds = dmu_objset_ds(sos);
+	dsl_pool_t *dp = dmu_objset_pool(sos);
 	uintptr_t below = zfs_clonedup_dst_pinned(dst);
 	struct zfs_clonedup_spin *pin;
 	zfsvfs_t *zfsvfs = NULL;
+	zvol_state_t *zv = NULL;
+	uintptr_t at = 0;
+	char *name;
 	int owner;
 
 	*pinp = NULL;
 	if (dst != NULL && zfs_clonedup_dst_objset(dst) == sos)
 		return (0);
-	owner = zfs_clonedup_owner(dmu_objset_ds(sos));
-	if (owner == 0)
-		return (0);
+	owner = zfs_clonedup_owner(ds);
 	if (owner == EALREADY)
 		return (SET_ERROR(EALREADY));
+	if (owner == 0) {
+		if (!zfs_clonedup_src_tasted(sos))
+			return (0);
+		return (zfs_clonedup_zvol_pin_closed(sos, pinp));
+	}
 	if (dmu_objset_type(sos) == DMU_OST_ZFS &&
 	    zfs_clonedup_vfs_hold(sos, &zfsvfs) != 0)
 		zfsvfs = NULL;
@@ -963,11 +1334,34 @@ zfs_clonedup_src_pin(objset_t *sos, zfs_clonedup_dst_t *dst,
 			zfs_vfs_rele(zfsvfs);
 			return (SET_ERROR(EBUSY));
 		}
+	} else if (dmu_objset_type(sos) == DMU_OST_ZVOL) {
+		name = kmem_alloc(ZFS_MAX_DATASET_NAME_LEN, KM_SLEEP);
+		dsl_pool_config_enter(dp, FTAG);
+		dsl_dataset_name(ds, name);
+		dsl_pool_config_exit(dp, FTAG);
+		zv = zvol_tryfind_by_name_hash(name,
+		    zvol_name_hash(name));
+		if (zv != NULL) {
+			if (zv->zv_dsobj == ds->ds_object &&
+			    zv->zv_open_count > 0 &&
+			    (zv->zv_flags & ZVOL_REMOVING) == 0 &&
+			    !zfs_clonedup_zvol_wanted(zv))
+				at = (uintptr_t)zv;
+			mutex_exit(&zv->zv_state_lock);
+		}
+		zv = NULL;
+		if (at != 0 && at > below)
+			zv = zfs_clonedup_zvol_pin(name,
+			    ds->ds_object, at);
+		kmem_free(name, ZFS_MAX_DATASET_NAME_LEN);
+		if (at != 0 && at < below)
+			return (SET_ERROR(EDEADLK));
 	}
-	if (zfsvfs == NULL)
+	if (zfsvfs == NULL && zv == NULL)
 		return (SET_ERROR(EBUSY));
 	pin = kmem_zalloc(sizeof (*pin), KM_SLEEP);
 	pin->zsp_zfsvfs = zfsvfs;
+	pin->zsp_zv = zv;
 	*pinp = pin;
 	return (0);
 }
@@ -977,22 +1371,47 @@ zfs_clonedup_src_unpin(struct zfs_clonedup_spin *pin)
 {
 	if (pin == NULL)
 		return;
-	zfs_exit(pin->zsp_zfsvfs, &zfs_clonedup_tag);
-	zfs_vfs_rele(pin->zsp_zfsvfs);
+	if (pin->zsp_zv != NULL && pin->zsp_closed) {
+		rw_exit(&pin->zsp_zv->zv_suspend_lock);
+	} else if (pin->zsp_zv != NULL) {
+		zfs_clonedup_zvol_close(pin->zsp_zv, 0);
+	} else {
+		zfs_exit(pin->zsp_zfsvfs, &zfs_clonedup_tag);
+		zfs_vfs_rele(pin->zsp_zfsvfs);
+	}
 	kmem_free(pin, sizeof (*pin));
 }
 
 /*
  * Find what locks the source of a pair: the range lock of its file in
- * a mounted filesystem, reached through pin or through dst, or none.
- * A source in a dataset nobody owns needs none, and *windowp
- * then says the verify must keep owners off the dataset while it
- * reads, see dsl_clonedup_window_open().  The znode stays held until
- * zfs_clonedup_src_rele(), so a remove frees the block only once the
- * batch is done with it.  The pointer is checked here with no lock,
- * and again under the lock.  EBUSY is a source that another owner has
- * and pin does not reach, and EALREADY one that another worker owns.
+ * a mounted filesystem or of its volume, reached through pin or
+ * through dst, or none.  A source in a dataset nobody owns needs
+ * none, and *windowp then says the verify must keep owners off the
+ * dataset while it reads, see dsl_clonedup_window_open().  A closed
+ * volume that GEOM can taste gets no window, since a taste must
+ * never wait, see zfs_clonedup_zvol_tasted(), and pin locks it
+ * instead, see zfs_clonedup_zvol_pin_closed().  The znode stays held
+ * until zfs_clonedup_src_rele(), so a remove frees the block only
+ * once the batch is done with it.  The pointer is checked here with
+ * no lock, and again under the lock.  EBUSY is a source that another
+ * owner has, or a closed volume GEOM can taste, that pin does not
+ * reach.  EALREADY is one that another worker owns.
  */
+static boolean_t
+zfs_clonedup_src_tasted(objset_t *sos)
+{
+	dsl_pool_t *dp = dmu_objset_pool(sos);
+	boolean_t tasted;
+
+	if (dmu_objset_type(sos) != DMU_OST_ZVOL)
+		return (B_FALSE);
+	dsl_pool_config_enter(dp, FTAG);
+	tasted = zfs_clonedup_zvol_tasted(dp,
+	    dmu_objset_ds(sos)->ds_object);
+	dsl_pool_config_exit(dp, FTAG);
+	return (tasted);
+}
+
 int
 zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
     zfs_clonedup_dst_t *dst, objset_t *sos, uint64_t sobj,
@@ -1003,6 +1422,7 @@ zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
 	boolean_t same = dst != NULL &&
 	    zfs_clonedup_dst_objset(dst) == sos;
 	zfs_clonedup_sref_t *sr;
+	zfs_rangelock_t *rl = NULL;
 	zfsvfs_t *zfsvfs = NULL;
 	znode_t *zp = NULL;
 	blkptr_t bp;
@@ -1012,13 +1432,19 @@ zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
 	*windowp = B_FALSE;
 	*resp = ZCR_ERROR;
 	if (pin != NULL) {
+		if (pin->zsp_zv != NULL)
+			rl = &pin->zsp_zv->zv_rangelock;
 		zfsvfs = pin->zsp_zfsvfs;
+	} else if (same && dst->zcd_zv != NULL) {
+		rl = &dst->zcd_zv->zv_rangelock;
 	} else if (same) {
 		if (dst->zcd_os == NULL)
 			zfsvfs = dst->zcd_zfsvfs;
 	} else if ((err = zfs_clonedup_owner(
 	    dmu_objset_ds(sos))) != 0) {
 		return (SET_ERROR(err));
+	} else if (zfs_clonedup_src_tasted(sos)) {
+		return (SET_ERROR(EBUSY));
 	} else {
 		*windowp = B_TRUE;
 	}
@@ -1030,6 +1456,7 @@ zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
 		}
 		if (err != 0)
 			return (err);
+		rl = &zp->z_rangelock;
 	}
 	err = zfs_clonedup_src_validate(sos, sobj, sblkid, sexp, &bp,
 	    resp);
@@ -1039,10 +1466,10 @@ zfs_clonedup_src_ref(struct zfs_clonedup_spin *pin,
 		return (err);
 	}
 	*resp = ZCR_QUEUED;
-	if (zp == NULL)
+	if (rl == NULL)
 		return (0);
 	sr = kmem_alloc(sizeof (*sr), KM_SLEEP);
-	sr->zsr_rl = &zp->z_rangelock;
+	sr->zsr_rl = rl;
 	sr->zsr_lr = NULL;
 	sr->zsr_zp = zp;
 	sr->zsr_off = sblkid * sblksz;
@@ -1057,7 +1484,7 @@ zfs_clonedup_src_lock(void *ref)
 {
 	zfs_clonedup_sref_t *sr = ref;
 
-	if (sr == NULL)
+	if (sr == NULL || sr->zsr_rl == NULL)
 		return (0);
 	ASSERT0P(sr->zsr_lr);
 	sr->zsr_lr = zfs_rangelock_tryenter(sr->zsr_rl, sr->zsr_off,
@@ -1175,6 +1602,8 @@ zfs_clonedup_dst_wrote(zfs_clonedup_dst_t *dst, dmu_tx_t *tx)
 
 	if (own != NULL)
 		own->zco_txg = MAX(own->zco_txg, txg);
+	else if (dst->zcd_zv != NULL)
+		dst->zcd_txg = MAX(dst->zcd_txg, txg);
 }
 
 /*
@@ -1182,7 +1611,8 @@ zfs_clonedup_dst_wrote(zfs_clonedup_dst_t *dst, dmu_tx_t *tx)
  * already waited out the previous txg for.  The caller has just taken
  * the destination's range lock, or owns its dataset, so the block is
  * checked again here, and the source has been checked by the caller
- * when sval is set.  A dry run passes no tx.  It gets the same
+ * when sval is set.  A volume that shrank behind the range lock needs
+ * its size read again too.  A dry run passes no tx.  It gets the same
  * checks, and nothing changes.
  */
 int
@@ -1229,6 +1659,26 @@ zfs_clonedup_dst_finish(zfs_clonedup_dst_t *dst, uint64_t blkid,
 		*resp = ZCR_SRC_STALE;
 		return (0);
 	}
+	err = dst->zcd_zv == NULL ? 0 :
+	    zfs_clonedup_zvol_recheck(dst, off, dexp);
+	if (err == EAGAIN) {
+		*resp = ZCR_DST_DIRTY;
+		return (0);
+	}
+	if (err != 0 && !dsl_clonedup_err_moved(err)) {
+		*resp = ZCR_ERROR;
+		return (err);
+	}
+	if (err != 0) {
+		*resp = ZCR_DST_STALE;
+		return (0);
+	}
+	/*
+	 * A pointer's type names the object holding it, so the copy a
+	 * volume takes of a file's block, or a file of a volume's,
+	 * carries the destination's.  The data and checksum are one.
+	 */
+	BP_SET_TYPE(&bp, zfs_clonedup_dst_type(dst));
 	/*
 	 * dmu_brt_clone() holds the destination's buffer under
 	 * VERIFY0.  The indirect above it may have left the cache

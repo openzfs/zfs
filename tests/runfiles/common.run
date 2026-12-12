@@ -791,7 +791,9 @@ tests = ['clonedup_all_pools', 'clonedup_bad_options',
     'clonedup_stale_dst', 'clonedup_status', 'clonedup_stop_guard',
     'clonedup_unmounted_dst', 'clonedup_verify_error',
     'clonedup_verify_self_heal', 'clonedup_yield_send',
-    'clonedup_yield_timeout']
+    'clonedup_yield_timeout', 'clonedup_zvol_dst',
+    'clonedup_zvol_open_yield', 'clonedup_zvol_skips',
+    'clonedup_zvol_verify_stale']
 pre =
 post =
 tags = ['functional', 'clonedup']

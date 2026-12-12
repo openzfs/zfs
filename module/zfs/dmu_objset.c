@@ -894,7 +894,9 @@ dmu_objset_own_type_differs(dsl_pool_t *dp, const char *name,
  * The clonedup apply may own the dataset, or be reading it to verify
  * a clone source.  With may_wait set the caller holds no lock the
  * apply needs to let go, and the own waits for such reads to land
- * and for the apply to let go once.  Without, the own does not wait.
+ * and for the apply to let go once.  Without, the apply is only
+ * asked, and ERESTART tells the caller to drop its locks and try
+ * again.
  * With obj set the own finds the dataset by its object number, and
  * name only finds the pool.
  */
@@ -908,6 +910,7 @@ dmu_objset_own_common(const char *name, uint64_t obj,
 	dsl_clonedup_t *dy = NULL;
 	int err;
 	boolean_t yielded = B_FALSE;
+	boolean_t retried = B_FALSE;
 	ds_hold_flags_t flags;
 
 	ASSERT(obj == 0 || !may_wait);
@@ -946,20 +949,36 @@ dmu_objset_own_common(const char *name, uint64_t obj,
 		if ((err == EBUSY || err == ERESTART) &&
 		    dmu_objset_own_type_differs(dp, name, obj, type))
 			err = SET_ERROR(EINVAL);
+		if (err == EBUSY && !may_wait) {
+			spa_t *spa = dp->dp_spa;
+			boolean_t held;
+
+			spa_open_ref(spa, FTAG);
+			dsl_pool_rele(dp, FTAG);
+			held = dsl_clonedup_yield_nudge(spa);
+			spa_close(spa, FTAG);
+			if (held)
+				return (SET_ERROR(ERESTART));
+			if (!retried) {
+				retried = B_TRUE;
+				continue;
+			}
+			return (err);
+		}
 		dsl_pool_rele(dp, FTAG);
 		/*
 		 * A clonedup verify is reading the dataset, which
-		 * ends on its own.  Wait unless the caller cannot.
+		 * ends on its own.  Wait unless the caller cannot,
+		 * and a caller that holds locks retries, with no need
+		 * to ask the apply to let go.
 		 */
-		if (err == ERESTART && may_wait &&
-		    !spa_namespace_held()) {
-			delay(MSEC_TO_TICK(10));
-			continue;
-		}
-		if (err == ERESTART)
+		if (err == ERESTART && may_wait) {
+			if (!spa_namespace_held()) {
+				delay(MSEC_TO_TICK(10));
+				continue;
+			}
 			err = SET_ERROR(EBUSY);
-		if (err == EBUSY && !may_wait)
-			return (err);
+		}
 		/* never wait with spa_namespace_lock held */
 		if (err != EBUSY || yielded || spa_namespace_held()) {
 			dsl_clonedup_yield_end(dy);
@@ -1017,8 +1036,9 @@ dmu_objset_own(const char *name, dmu_objset_type_t type,
 }
 
 /*
- * dmu_objset_own() without the wait for the clonedup apply, for a
- * caller that holds a volume's zv_state_lock or spa_namespace_lock.
+ * dmu_objset_own() for a caller that holds a lock the clonedup apply
+ * could need to let go, such as a volume's zv_state_lock or
+ * spa_namespace_lock.  ERESTART asks it to drop them and try again.
  */
 int
 dmu_objset_own_nowait(const char *name, dmu_objset_type_t type,
