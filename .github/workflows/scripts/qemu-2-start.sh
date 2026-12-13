@@ -207,7 +207,10 @@ while true; do test -b $DISK && break; sleep 1; done
 # around the occasional "ERROR 502: Bad Gateway" errors.  axel can stall
 # without exiting, so bound it with timeout, and let curl give up on a
 # stalled transfer.  Remove a partial file so it isn't taken as a download.
-AXEL="timeout -k 1m 20m axel"
+# Keep the axel bound well inside the "Start build machine" step limit in
+# zfs-qemu.yml: FreeBSD fetches both the image and src.txz with it, and
+# curl must still have time to run after them.
+AXEL="timeout -k 1m 8m axel"
 CURL="curl --fail -LSs --speed-limit 10240 --speed-time 60"
 IMG="/mnt/tests/cloud-image"
 for cmd in "$AXEL -q -o" "$CURL -o" ; do
