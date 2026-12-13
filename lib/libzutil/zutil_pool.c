@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <time.h>
 #include <sys/nvpair.h>
 #include <sys/fs/zfs.h>
 #include <sys/sysmacros.h>
@@ -182,4 +184,33 @@ zpool_getenv_int(const char *env, int default_val)
 		val = default_val;
 	}
 	return (val);
+}
+
+/*
+ * Convert a date as "zpool scrub -S/-E" take it, "YYYY-MM-DD" or
+ * "YYYY-MM-DD HH:MM" in local time, to seconds since the epoch.  With
+ * rounding, the result is the end of that day or minute, so that a date used
+ * as the end of a range includes it.  Returns 0, or EINVAL if the date
+ * cannot be parsed.
+ */
+int
+zpool_date_string_to_sec(const char *timestr, boolean_t rounding,
+    time_t *secp)
+{
+	struct tm tm = {0};
+	int adjustment = rounding ? 1 : 0;
+
+	/* Allow mktime to determine timezone. */
+	tm.tm_isdst = -1;
+
+	if (strptime(timestr, "%Y-%m-%d %H:%M", &tm) == NULL) {
+		if (strptime(timestr, "%Y-%m-%d", &tm) == NULL)
+			return (EINVAL);
+		adjustment *= 24 * 60 * 60;
+	} else {
+		adjustment *= 60;
+	}
+
+	*secp = mktime(&tm) + adjustment;
+	return (0);
 }

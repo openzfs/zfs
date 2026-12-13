@@ -430,6 +430,7 @@
     <elf-symbol name='zpool_collect_unsup_feat' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zpool_condense' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zpool_create' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
+    <elf-symbol name='zpool_date_string_to_sec' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zpool_ddt_prune' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zpool_default_search_paths' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
     <elf-symbol name='zpool_destroy' type='func-type' binding='global-binding' visibility='default-visibility' is-defined='yes'/>
@@ -10028,6 +10029,12 @@
     <function-decl name='zpool_getenv_int' mangled-name='zpool_getenv_int' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='zpool_getenv_int'>
       <parameter type-id='80f4b756' name='env'/>
       <parameter type-id='95e97e5e' name='default_val'/>
+      <return type-id='95e97e5e'/>
+    </function-decl>
+    <function-decl name='zpool_date_string_to_sec' mangled-name='zpool_date_string_to_sec' visibility='default' binding='global' size-in-bits='64' elf-symbol-id='zpool_date_string_to_sec'>
+      <parameter type-id='80f4b756' name='timestr'/>
+      <parameter type-id='c19b74c3' name='rounding'/>
+      <parameter type-id='b2eb2c3f' name='secp'/>
       <return type-id='95e97e5e'/>
     </function-decl>
   </abi-instr>
