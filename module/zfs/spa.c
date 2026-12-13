@@ -10243,6 +10243,124 @@ spa_scan_range(spa_t *spa, pool_scan_func_t func, uint64_t txgstart,
 }
 
 /*
+ * Validate a scan request: scan type, command bits, flags, and optional
+ * date range must be mutually consistent.
+ */
+int
+spa_scan_validate(uint64_t scan_type, uint64_t scan_cmd,
+    uint64_t scan_flags, uint64_t date_start, uint64_t date_end)
+{
+	/* Reject invalid scan_types */
+	if (scan_type >= POOL_SCAN_FUNCS)
+		return (SET_ERROR(EINVAL));
+
+	/* Reject undefined bits in scan_cmd. */
+	if (scan_cmd != 0 &&
+	    (scan_cmd & ~(POOL_SCRUB_PAUSE | POOL_SCRUB_FROM_LAST_TXG)) != 0)
+		return (SET_ERROR(EINVAL));
+
+	/* Reject undefined bits in scan_flags. */
+	if (scan_flags != 0 &&
+	    (scan_flags & ~POOL_SCRUB_THOROUGH) != 0)
+		return (SET_ERROR(EINVAL));
+
+	/* PAUSE must not be combined with any other scrub command. */
+	if ((scan_cmd & POOL_SCRUB_PAUSE) != 0 && scan_cmd != POOL_SCRUB_PAUSE)
+		return (SET_ERROR(EINVAL));
+
+	/* Pause has no date range; dates must be zero. */
+	if (scan_cmd == POOL_SCRUB_PAUSE &&
+	    (date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	/* Scan flags only apply to scrubs. */
+	if (scan_flags != 0 && scan_type != POOL_SCAN_SCRUB)
+		return (SET_ERROR(EINVAL));
+
+	/* Pause and stop must not carry scrub flags. */
+	if (scan_flags != 0 &&
+	    (scan_cmd == POOL_SCRUB_PAUSE || scan_type == POOL_SCAN_NONE))
+		return (SET_ERROR(EINVAL));
+
+	/* If it's not a scrub the dates should not be set */
+	if (scan_type != POOL_SCAN_SCRUB &&
+	    (date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	/* From last TXG scrub only valid for scrubs */
+	if (scan_type != POOL_SCAN_SCRUB &&
+	    (scan_cmd & POOL_SCRUB_FROM_LAST_TXG))
+		return (SET_ERROR(EINVAL));
+
+	/* From last TXG scrub should not have dates set */
+	if ((scan_cmd & POOL_SCRUB_FROM_LAST_TXG) &&
+	    (date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	/* Resilver should have cmd set to normal and not have dates set */
+	if (scan_type == POOL_SCAN_RESILVER && (scan_cmd != POOL_SCRUB_NORMAL ||
+	    date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	/* Scrub stop should not have scan cmd nor dates set */
+	if (scan_type == POOL_SCAN_NONE && (scan_cmd != 0 ||
+	    date_start != 0 || date_end != 0))
+		return (SET_ERROR(EINVAL));
+
+	return (0);
+}
+
+/*
+ * Carry out a validated scan request, as "zpool scrub" makes it: pause, stop,
+ * or start a scan, optionally limited to the txgs since the last scrub or to
+ * those written between two dates.
+ */
+int
+spa_scan_request(spa_t *spa, uint64_t scan_type, uint64_t scan_cmd,
+    uint64_t scan_flags, uint64_t date_start, uint64_t date_end)
+{
+	int error;
+
+	if ((error = spa_scan_validate(scan_type, scan_cmd, scan_flags,
+	    date_start, date_end)) != 0)
+		return (error);
+
+	if (scan_cmd == POOL_SCRUB_PAUSE) {
+		error = spa_scrub_pause_resume(spa, POOL_SCRUB_PAUSE);
+	} else if (scan_type == POOL_SCAN_NONE) {
+		error = spa_scan_stop(spa);
+	} else {
+		uint64_t txg_start = 0, txg_end = 0;
+
+		if (scan_cmd & POOL_SCRUB_FROM_LAST_TXG) {
+			ASSERT0(date_start);
+			ASSERT0(date_end);
+			txg_start = spa_get_last_scrubbed_txg(spa);
+		}
+
+		if (date_start != 0 || date_end != 0) {
+			ASSERT0(scan_cmd & POOL_SCRUB_FROM_LAST_TXG);
+			mutex_enter(&spa->spa_txg_log_time_lock);
+			if (date_start != 0) {
+				txg_start = dbrrd_query(&spa->spa_txg_log_time,
+				    date_start, DBRRD_FLOOR);
+			}
+
+			if (date_end != 0) {
+				txg_end = dbrrd_query(&spa->spa_txg_log_time,
+				    date_end, DBRRD_CEILING);
+			}
+			mutex_exit(&spa->spa_txg_log_time_lock);
+		}
+
+		error = spa_scan_range(spa, scan_type, txg_start, txg_end,
+		    scan_flags);
+	}
+
+	return (error);
+}
+
+/*
  * ==========================================================================
  * SPA async task processing
  * ==========================================================================

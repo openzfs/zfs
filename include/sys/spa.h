@@ -870,6 +870,10 @@ extern int spa_scan_range(spa_t *spa, pool_scan_func_t func, uint64_t txgstart,
     uint64_t txgend, pool_scrub_flags_t flags);
 extern int spa_scan_stop(spa_t *spa);
 extern int spa_scrub_pause_resume(spa_t *spa, pool_scrub_cmd_t flag);
+extern int spa_scan_validate(uint64_t scan_type, uint64_t scan_cmd,
+    uint64_t scan_flags, uint64_t date_start, uint64_t date_end);
+extern int spa_scan_request(spa_t *spa, uint64_t scan_type, uint64_t scan_cmd,
+    uint64_t scan_flags, uint64_t date_start, uint64_t date_end);
 
 /* spa syncing */
 extern void spa_sync(spa_t *spa, uint64_t txg); /* only for DMU use */
