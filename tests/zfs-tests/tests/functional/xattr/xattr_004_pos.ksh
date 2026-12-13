@@ -79,7 +79,7 @@ else
 	if is_linux; then
 		options="-o user_xattr"
 	fi
-	log_must mount ${options:+""} \
+	log_must mount $options \
 	    $ZVOL_DEVDIR/$TESTPOOL/$TESTFS/zvol /tmp/$NEWFS_DEFAULT_FS.$$
 
 	# Create files in ext, and set some xattrs on them.
