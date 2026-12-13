@@ -661,6 +661,27 @@ zpl_write_cache_pages(struct address_space *mapping,
 			folio_lock(folio);
 
 			/*
+			 * If writeback is already in progress, wait for it to
+			 * finish, but with the folio unlocked. A syncing
+			 * writeback only ends when zil_commit() has written
+			 * its log record, and that commit may first need the
+			 * range lock for an earlier write to this file (in
+			 * zfs_get_data()). zfs_write() holds that range lock,
+			 * and an assigned tx, while update_pages() takes the
+			 * folio lock, so waiting here with the folio locked
+			 * deadlocks the file and stops the txg from
+			 * quiescing. Our reference keeps the folio while it
+			 * is unlocked; recheck it once it's locked again.
+			 */
+			while (folio->mapping == mapping &&
+			    folio_test_dirty(folio) &&
+			    folio_test_writeback(folio)) {
+				folio_unlock(folio);
+				folio_wait_bit(folio, PG_writeback);
+				folio_lock(folio);
+			}
+
+			/*
 			 * If the folio has been remapped, or is no longer
 			 * dirty, then there's nothing to do.
 			 */
@@ -669,15 +690,6 @@ zpl_write_cache_pages(struct address_space *mapping,
 				folio_unlock(folio);
 				continue;
 			}
-
-			/*
-			 * If writeback is already in progress, wait for it to
-			 * finish. We continue after this even if the page
-			 * ends up clean; zfs_putpage() will skip it if no
-			 * further work is required.
-			 */
-			while (folio_test_writeback(folio))
-				folio_wait_bit(folio, PG_writeback);
 
 			/*
 			 * Write it out and collect any error. zfs_putpage()
