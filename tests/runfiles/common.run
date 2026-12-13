@@ -914,7 +914,7 @@ tags = ['functional', 'migration']
 tests = ['mmap_mixed', 'mmap_read_001_pos', 'mmap_seek_001_pos',
     'mmap_write_001_pos', 'mmap_ftruncate',
     'mmap_read_truncate', 'mmap_eof_extend', 'mmap_cached_rollback',
-    'mmap_cached_receive']
+    'mmap_cached_receive', 'mmap_fdatasync_pwrite']
 tags = ['functional', 'mmap']
 
 [tests/functional/mount]
