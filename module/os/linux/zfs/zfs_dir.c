@@ -802,6 +802,7 @@ zfs_link_create(zfs_dirlock_t *dl, znode_t *zp, dmu_tx_t *tx, int flag)
 	int zp_is_dir = S_ISDIR(ZTOI(zp)->i_mode);
 	sa_bulk_attr_t bulk[6];
 	uint64_t mtime[2], ctime[2];
+	inode_timespec_t now;
 	uint64_t links;
 	int count = 0;
 	int error;
@@ -887,6 +888,21 @@ zfs_link_create(zfs_dirlock_t *dl, znode_t *zp, dmu_tx_t *tx, int flag)
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL,
 	    &dzp->z_pflags, sizeof (dzp->z_pflags));
 	zfs_tstamp_update_setup(dzp, CONTENT_MODIFIED, mtime, ctime);
+	if (flag & ZNEW) {
+		/*
+		 * Give the directory the new object's creation time, which
+		 * zfs_mknode() also used for the object's ctime. ZIL replay
+		 * recreates the object with the creation time from its log
+		 * record, so the directory gets the same times again.
+		 */
+		VERIFY0(sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs), ctime,
+		    sizeof (uint64_t) * 2));
+		mtime[0] = ctime[0];
+		mtime[1] = ctime[1];
+		ZFS_TIME_DECODE(&now, ctime);
+		zpl_inode_set_mtime_to_ts(ZTOI(dzp), now);
+		zpl_inode_set_ctime_to_ts(ZTOI(dzp), now);
+	}
 	ZFS_PERSIST_SEQ(dzp, bulk, count);
 	ASSERT3S(count, <=, ARRAY_SIZE(bulk));
 	error = sa_bulk_update(dzp->z_sa_hdl, bulk, count, tx);
