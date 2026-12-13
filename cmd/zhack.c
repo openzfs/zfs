@@ -58,6 +58,14 @@ static boolean_t g_readonly;
 static boolean_t g_dump_dbgmsg;
 
 /*
+ * Most subcommands exist to edit pools that this zhack may not fully
+ * understand, so feature checks are off when they import and open a pool.
+ * A subcommand that writes ordinary pool data, such as scrub repairs, sets
+ * this to refuse pools with read-write features this zhack doesn't support.
+ */
+static boolean_t g_check_features;
+
+/*
  * In readonly imports, metaslab space maps are not opened unless this is set.
  * We temporarily enable it for leak scan/dry-run so referenced space maps are
  * accounted for accurately.
@@ -255,7 +263,7 @@ zhack_import(char *target, boolean_t readonly)
 		    zpool_prop_to_name(ZPOOL_PROP_READONLY), 1);
 	}
 
-	zfeature_checks_disable = B_TRUE;
+	zfeature_checks_disable = !g_check_features;
 	error = spa_import(target, config, props,
 	    (readonly ? ZFS_IMPORT_SKIP_MMP : ZFS_IMPORT_NORMAL));
 	fnvlist_free(config);
@@ -276,7 +284,7 @@ zhack_spa_open(char *target, boolean_t readonly, const void *tag, spa_t **spa)
 
 	zhack_import(target, readonly);
 
-	zfeature_checks_disable = B_TRUE;
+	zfeature_checks_disable = !g_check_features;
 	err = spa_open(target, spa, tag);
 	zfeature_checks_disable = B_FALSE;
 
@@ -2248,6 +2256,7 @@ zhack_do_scrub(int argc, char **argv)
 	else if (is_stop)
 		scan_type = POOL_SCAN_NONE;
 
+	g_check_features = B_TRUE;
 	zhack_spa_open(target, B_FALSE, FTAG, &spa);
 	dp = spa_get_dsl(spa);
 
