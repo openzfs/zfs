@@ -163,6 +163,8 @@ _LIBZUTIL_H int zpool_history_unpack(char *, uint64_t, uint64_t *, nvlist_t ***,
     uint_t *);
 _LIBZUTIL_H void fsleep(float sec);
 _LIBZUTIL_H int zpool_getenv_int(const char *env, int default_val);
+_LIBZUTIL_H int zpool_date_string_to_sec(const char *timestr,
+    boolean_t rounding, time_t *secp);
 
 struct zfs_cmd;
 
