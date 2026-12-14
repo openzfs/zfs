@@ -20,6 +20,7 @@
 # This script must remain compatible with Python 3.6+.
 #
 
+import atexit
 import os
 import sys
 import ctypes
@@ -36,9 +37,12 @@ from subprocess import PIPE
 from subprocess import Popen
 from subprocess import check_output
 from subprocess import run
+from subprocess import TimeoutExpired
 from threading import Timer
 from time import time, CLOCK_MONOTONIC
 from os.path import exists
+from shutil import rmtree
+from tempfile import mkdtemp
 
 BASEDIR = '/var/tmp/test_results'
 TESTDIR = '/usr/share/zfs/'
@@ -50,6 +54,11 @@ LOG_FILE = 'LOG_FILE'
 LOG_OUT = 'LOG_OUT'
 LOG_ERR = 'LOG_ERR'
 LOG_FILE_OBJ = None
+LEAKS_FILE = 'leaks'
+# Run argv[2:] after writing its process group to argv[1].
+RECORD_PGID = ('import os, sys\n'
+               'open(sys.argv[1], "w").write("%d\\n" % os.getpgrp())\n'
+               'os.execvp(sys.argv[2], sys.argv[2:])')
 
 try:
     from time import monotonic as monotonic_time
@@ -174,6 +183,7 @@ class Cmd(object):
         self.user = user or ''
         self.killed = False
         self.reran = None
+        self.pgid = None
         self.result = Result()
 
         if self.timeout is None:
@@ -265,15 +275,19 @@ echo "##### /proc/sysrq-trigger stack #####"
         do_sudo = len(self.user) != 0
         signal = '-TERM'
 
-        cmd = [SUDO, KILL, signal, str(proc.pid)]
-        if not do_sudo:
-            del cmd[0]
+        # The test runs in a process group of its own; signal all of it.
+        # A process stopped reading the terminal from that background group
+        # (sudo asking for a password) handles the signal once continued.
+        for sig in (signal, '-CONT'):
+            cmd = [SUDO, KILL, sig, '--', '-%d' % proc.pid]
+            if not do_sudo:
+                del cmd[0]
 
-        try:
-            kp = Popen(cmd)
-            kp.wait()
-        except Exception:
-            pass
+            try:
+                kp = Popen(cmd)
+                kp.wait()
+            except Exception:
+                pass
 
         """
         If this is not a user-initiated kill and the test has not been
@@ -289,11 +303,12 @@ echo "##### /proc/sysrq-trigger stack #####"
                 self.run(options, dryrun=False, kmemleak=kmemleak)
                 self.reran = True
 
-    def update_cmd_privs(self, cmd, user):
+    def update_cmd_privs(self, cmd, user, pgidfile=None):
         """
         If a user has been specified to run this Cmd and we're not already
         running as that user, prepend the appropriate sudo command to run
-        as that user.
+        as that user.  With pgidfile, write the process group that the
+        command runs in there.
         """
         me = getpwuid(os.getuid())
 
@@ -314,6 +329,10 @@ echo "##### /proc/sysrq-trigger stack #####"
         # if set, arrange for it to be reset before running the target cmd
         tmpdir = os.getenv('TMPDIR')
         ret = [SUDO, '--preserve-env=' + ','.join(os.environ), '-u', user]
+        if pgidfile:
+            # In a terminal, sudo may run the command in a session and
+            # process group of its own (use_pty).
+            ret.extend([sys.executable, '-c', RECORD_PGID, pgidfile])
         if tmpdir:
             ret.extend(['env', 'TMPDIR=%s' % tmpdir])
         ret.append(cmd)
@@ -352,7 +371,14 @@ echo "##### /proc/sysrq-trigger stack #####"
         if kmemleak is None:
             kmemleak = options.kmemleak
 
-        privcmd = self.update_cmd_privs(self.pathname, self.user)
+        pgidfile = None
+        if options.leakcheck:
+            pgidfile = leakstate('pgid')
+            try:
+                os.unlink(pgidfile)
+            except FileNotFoundError:
+                pass
+        privcmd = self.update_cmd_privs(self.pathname, self.user, pgidfile)
         try:
             old = os.umask(0)
             if not os.path.isdir(self.outputdir):
@@ -391,7 +417,10 @@ echo "##### /proc/sysrq-trigger stack #####"
             cmd = f'{SUDO} sh -c "echo clear > {KMEMLEAK_FILE}"'
             check_output(cmd, shell=True)
 
-        proc = Popen(privcmd, stdout=PIPE, stderr=PIPE)
+        # A process group of its own, so that the leak check (-L) can find
+        # the processes the test leaves behind.  It stays in this session,
+        # where sudo accepts a password that it remembers for this terminal.
+        proc = Popen(privcmd, stdout=PIPE, stderr=PIPE, preexec_fn=os.setpgrp)
         # Allow a special timeout value of 0 to mean infinity
         if int(self.timeout) == 0:
             self.timeout = sys.maxsize / (10 ** 9)
@@ -416,6 +445,14 @@ echo "##### /proc/sysrq-trigger stack #####"
             fail('\nRun terminated at user request.')
         finally:
             t.cancel()
+
+        self.pgid = proc.pid
+        if pgidfile:
+            try:
+                with open(pgidfile) as f:
+                    self.pgid = int(f.read())
+            except (OSError, ValueError):
+                pass
 
         if self.reran is not False:
             self.result.done(proc, self.killed, self.reran)
@@ -578,11 +615,13 @@ Tags: %s
                        timeout=self.timeout, user=self.post_user)
 
         cont = True
+        leakcheck(options, LEAKS_GROUP, self.pathname, start=True)
         if len(pretest.pathname):
             pretest.run(options, kmemleak=False)
             cont = pretest.result.result == 'PASS'
             pretest.log(options)
 
+        leakcheck(options, LEAKS_TEST, self.pathname, start=True)
         if cont:
             test.run(options, kmemleak=kmemleak)
             if test.result.result == 'KILLED' and len(failsafe.pathname):
@@ -592,10 +631,12 @@ Tags: %s
             test.skip()
 
         test.log(options)
+        leakcheck(options, LEAKS_TEST, test.pathname, pgid=test.pgid)
 
         if len(posttest.pathname):
             posttest.run(options, kmemleak=False)
             posttest.log(options)
+        leakcheck(options, LEAKS_GROUP, posttest.pathname or self.pathname)
 
 
 class TestGroup(Test):
@@ -689,11 +730,13 @@ Tags: %s
                        user=self.post_user, identifier=self.identifier)
 
         cont = True
+        leakcheck(options, LEAKS_GROUP, self.pathname, start=True)
         if len(pretest.pathname):
             pretest.run(options, dryrun=dryrun, kmemleak=False)
             cont = pretest.result.result == 'PASS'
             pretest.log(options)
 
+        leakcheck(options, LEAKS_TEST, self.pathname, start=True)
         for fname in self.tests:
             odir = os.path.join(self.outputdir, fname)
             test = Cmd(os.path.join(self.pathname, fname), outputdir=odir,
@@ -711,10 +754,12 @@ Tags: %s
                 test.skip()
 
             test.log(options)
+            leakcheck(options, LEAKS_TEST, test.pathname, pgid=test.pgid)
 
         if len(posttest.pathname):
             posttest.run(options, dryrun=dryrun, kmemleak=False)
             posttest.log(options)
+        leakcheck(options, LEAKS_GROUP, posttest.pathname or self.pathname)
 
 
 class TestRun(object):
@@ -1040,6 +1085,9 @@ class TestRun(object):
         print('Percent passed:\t%.1f%%' % ((float(Result.runresults['PASS']) /
                                             float(Result.total)) * 100))
         print('Log directory:\t%s' % self.outputdir)
+        if Leaks.found:
+            print('Leaked state:\t%d (see %s)' % (len(Leaks.found),
+                  os.path.join(self.outputdir, LEAKS_FILE)))
 
         if Result.runresults['FAIL'] > 0:
             return 1
@@ -1068,6 +1116,81 @@ def write_log(msg, target):
         os.write(LOG_FILE_OBJ.fileno(), msg)
     else:
         fail('log_msg called with unknown target "%s"' % target)
+
+
+class Leaks(object):
+    # Tests, setup and cleanup scripts that leaked state.
+    found = set()
+    # Where the leak check keeps its statefiles.
+    statedir = None
+
+
+LEAKS_GROUP = 'group'
+LEAKS_TEST = 'test'
+
+
+def leakstate(name):
+    """
+    The path of a leak check statefile.  The leak check runs as root and
+    writes it, so it is in a directory that only this user can write, not
+    in the output directory, which anyone can write.
+    """
+    if Leaks.statedir is None:
+        Leaks.statedir = mkdtemp(prefix='zts-leakcheck.')
+        atexit.register(rmtree, Leaks.statedir, True)
+    return os.path.join(Leaks.statedir, name)
+
+
+def leakcheck(options, statefile, label, start=False, pgid=None):
+    """
+    Run the leak check script (-L) as root after a test, setup or cleanup
+    script.  It compares things that tests must leave as they were (pools,
+    tunables, zinject handlers, ...) with the state it saved in statefile,
+    undoes the changes that are safe to undo, and saves the current state.
+    Log each change it reports with the name of the script that made it.
+    With start, only save the state.  With pgid (a test), also report the
+    processes the test left running in its process group, and pass the
+    group's statefile.  sudo -n fails instead of asking for a password,
+    which the script's process group, in the background, cannot read.
+    """
+    if not options.leakcheck or options.dryrun:
+        return
+    statefile = leakstate(statefile)
+    cmd = [SUDO, '-n', '-E', options.leakcheck]
+    if start:
+        cmd += ['record', statefile]
+    else:
+        cmd += ['check', statefile, label]
+    if pgid:
+        cmd += [str(pgid), leakstate(LEAKS_GROUP)]
+    try:
+        p = Popen(cmd, stdout=PIPE, preexec_fn=os.setpgrp)
+        try:
+            out = p.communicate(timeout=600)[0]
+        except TimeoutExpired:
+            # Kill the script and what it started.  A command stuck in
+            # the kernel can't be killed and keeps the pipe open, so
+            # don't wait long for it.
+            Popen([SUDO, KILL, '-KILL', '--', '-%d' % p.pid]).wait()
+            try:
+                out = p.communicate(timeout=10)[0]
+            except TimeoutExpired:
+                out = b''
+            out += b'leak check timed out\n'
+        out = out.decode('utf-8', 'replace')
+        if p.returncode:
+            out += 'leak check exited %d\n' % p.returncode
+    except OSError as e:
+        out = 'leak check failed: %s\n' % e
+    for line in out.splitlines():
+        if not line.startswith(label + ': '):
+            line = '%s: %s' % (label, line)
+        Leaks.found.add(label)
+        msg = 'Leaked state: %s\n' % line
+        write_log(msg, LOG_OUT)
+        write_log(bytearray(msg, encoding='utf-8'), LOG_FILE)
+        with open(LEAKS_FILE, 'a') as f:
+            f.write(line + '\n')
 
 
 def verify_file(pathname):
@@ -1189,7 +1312,8 @@ def kmemleak_cb(option, opt_str, value, parser):
 
 
 def options_cb(option, opt_str, value, parser):
-    path_options = ['outputdir', 'template', 'testdir', 'logfile']
+    path_options = ['outputdir', 'template', 'testdir', 'logfile',
+                    'leakcheck']
 
     if opt_str in parser.rargs:
         fail('%s may only be specified once.' % opt_str)
@@ -1219,6 +1343,10 @@ def parse_args():
                       default=None, dest='logfile', metavar='logfile',
                       type='string',
                       help='Read logfile and re-run tests which failed.')
+    parser.add_option('-L', action='callback', callback=options_cb,
+                      default='', dest='leakcheck',
+                      metavar='script', type='string',
+                      help='Report state each test leaks with this script.')
     parser.add_option('-g', action='store_true', default=False,
                       dest='do_groups', help='Make directories TestGroups.')
     parser.add_option('-o', action='callback', callback=options_cb,

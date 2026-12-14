@@ -1895,6 +1895,10 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/history/history_009_pos.ksh \
 	functional/history/history_010_pos.ksh \
 	functional/history/setup.ksh \
+	functional/hygiene/cleanup.ksh \
+	functional/hygiene/hygiene_001_pos.ksh \
+	functional/hygiene/hygiene_002_pos.ksh \
+	functional/hygiene/setup.ksh \
 	functional/inheritance/cleanup.ksh \
 	functional/inheritance/inherit_001_pos.ksh \
 	functional/inuse/inuse_001_pos.ksh \
