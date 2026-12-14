@@ -4,8 +4,9 @@ dnl # 6.9 API change
 dnl # super_set_uuid() was added to set sb->s_uuid and sb->s_uuid_len.
 dnl # The VFS serves the FS_IOC_GETFSUUID ioctl on all filesystems that
 dnl # have a non-zero sb->s_uuid_len, before it calls the ioctl handler
-dnl # of the filesystem.  On older kernels ZFS sets sb->s_uuid directly
-dnl # and serves the ioctl itself, in zpl_ioctl().
+dnl # of the filesystem.  On older kernels ZFS sets sb->s_uuid directly.
+dnl # Stable kernels backported super_set_uuid() without the VFS handler,
+dnl # so ZFS serves the ioctl itself, in zpl_ioctl(), on all kernels.
 dnl #
 AC_DEFUN([ZFS_AC_KERNEL_SRC_SUPER_SET_UUID], [
 	ZFS_LINUX_TEST_SRC([super_set_uuid], [
