@@ -783,7 +783,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	 * grow the dbuf, we avoid doing Direct I/O here as that would cause
 	 * data written to disk to be overwritten by data in the ARC during
 	 * the sync phase. Besides writing data twice to disk, we also
-	 * want to avoid consistency concerns between data in the the ARC and
+	 * want to avoid consistency concerns between data in the ARC and
 	 * on disk while growing the file's blocksize.
 	 *
 	 * We will only temporarily remove Direct I/O and put it back after

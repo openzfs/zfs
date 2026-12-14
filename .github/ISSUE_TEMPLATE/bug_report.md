@@ -44,7 +44,7 @@ freebsd-version -r	# FreeBSD
 ### Include any warning/errors/backtraces from the system logs
 <!--
 *IMPORTANT* - Please mark logs and text output from terminal commands
-or else Github will not display them correctly.
+or else GitHub will not display them correctly.
 An example is provided below.
 
 Example:

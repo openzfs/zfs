@@ -802,7 +802,7 @@ AC_DEFUN([_ZFS_LINUX_TEST_COMPILE_PROGRESS_START], [
 						dnl # (CC) for .o files that
 						dnl # are in a dir (so not
 						dnl # whole-of-build artifacts)
-						dnl # and only have a a single
+						dnl # and only have a single
 						dnl # period (so not .mod.o
 						dnl # link artifacts)
 						count_n=$(awk '/CC/ && /\/[[^\.]]+\.o$/ { c++ } END { print c }' $1/build.log 2>/dev/null)

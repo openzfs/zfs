@@ -861,7 +861,7 @@ test_result(const crypto_test_t *test, int encrypt_rv, uint8_t *encrypt_buf,
 		 * encrypt/decrypt cycle that should _not_ succeed.
 		 *
 		 * for decrypt, we only need to check the result from
-		 * crypto_decrypt(), because decrypt checks the the tag (MAC)
+		 * crypto_decrypt(), because decrypt checks the tag (MAC)
 		 * as part of its operation.
 		 *
 		 * for encrypt, the tag (MAC) is an output of the encryption

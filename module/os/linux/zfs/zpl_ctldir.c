@@ -190,7 +190,7 @@ zpl_snapdir_manage(const struct path *path, bool rcu_walk)
 		 * however RCU-walk cannot trigger automount. If there's no
 		 * mount there, we will simply return as such; if there is
 		 * a mount, we will walk into it. In the worst cases, we miss
-		 * the the mount happening and can't walk into it, or we enter
+		 * the mount happening and can't walk into it, or we enter
 		 * a mount and prevent it being unmounted. Both these are
 		 * safe and defensible behaviour for a walk racing a mount or
 		 * unmount.

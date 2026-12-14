@@ -3,7 +3,7 @@ Refer to the git commit log for authoritative copyright attribution.
 The original ZFS source code was obtained from Open Solaris which was
 released under the terms of the CDDL open source license.  Additional
 changes have been included from OpenZFS and the Illumos project which
-are similarly licensed.  These projects can be found on Github at:
+are similarly licensed.  These projects can be found on GitHub at:
 
   * https://github.com/illumos/illumos-gate
   * https://github.com/openzfs/openzfs
