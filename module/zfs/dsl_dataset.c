@@ -1522,7 +1522,8 @@ dsl_dataset_snapshot_reserve_space(dsl_dataset_t *ds, dmu_tx_t *tx)
 
 	/*
 	 * Propagate any reserved space for this snapshot to other
-	 * snapshot checks in this sync group.
+	 * snapshot checks in this sync group.  In syncing context
+	 * dsl_dir_space_available() accounts it even with ondiskonly.
 	 */
 	if (asize > 0)
 		dsl_dir_willuse_space(ds->ds_dir, asize, tx);
@@ -3420,6 +3421,10 @@ dsl_dataset_rollback_check(void *arg, dmu_tx_t *tx)
 		return (SET_ERROR(ENOSPC));
 	}
 
+	/* Claim the space from the following checks of this txg. */
+	if (unused_refres_delta > 0 && dmu_tx_is_syncing(tx))
+		dsl_dir_willuse_space(ds->ds_dir, unused_refres_delta, tx);
+
 	dsl_dataset_rele(ds, FTAG);
 	return (0);
 }
@@ -4296,6 +4301,12 @@ dsl_dataset_clone_swap_check_impl(dsl_dataset_t *clone,
 	    origin_head->ds_quota + refquota_slack)
 		return (SET_ERROR(EDQUOT));
 
+	/* Claim the space from the following checks of this txg. */
+	if (unused_refres_delta > 0 && dmu_tx_is_syncing(tx)) {
+		dsl_dir_willuse_space(origin_head->ds_dir,
+		    unused_refres_delta, tx);
+	}
+
 	return (0);
 }
 
@@ -4780,6 +4791,9 @@ dsl_dataset_set_refreservation_check(void *arg, dmu_tx_t *tx)
 			dsl_dataset_rele(ds, FTAG);
 			return (SET_ERROR(ENOSPC));
 		}
+
+		/* Claim the space from the following checks of this txg. */
+		dsl_dir_willuse_space(ds->ds_dir, delta, tx);
 	}
 
 	dsl_dataset_rele(ds, FTAG);
