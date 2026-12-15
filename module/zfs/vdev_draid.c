@@ -1836,6 +1836,31 @@ vdev_draid_io_verify(vdev_t *vd, raidz_row_t *rr, int col)
 }
 
 /*
+ * Returns B_TRUE if the passed vdev is a spare or replacing vdev with a
+ * writable child which lacks the txg at the given offset.  A child which
+ * cannot be written, e.g. a faulted device, cannot be repaired, so it does
+ * not count.
+ */
+static boolean_t
+vdev_draid_mirror_child_missing(vdev_t *vd, uint64_t physical_offset,
+    uint64_t txg)
+{
+	if (vd->vdev_ops != &vdev_spare_ops &&
+	    vd->vdev_ops != &vdev_replacing_ops)
+		return (B_FALSE);
+
+	for (int c = 0; c < vd->vdev_children; c++) {
+		vdev_t *cvd = vd->vdev_child[c];
+
+		if (vdev_writeable(cvd) &&
+		    vdev_draid_missing(cvd, physical_offset, txg, 1))
+			return (B_TRUE);
+	}
+
+	return (B_FALSE);
+}
+
+/*
  * For write operations:
  * 1. Generate the parity data
  * 2. Create child zio write operations to each column's vdev, for both
@@ -1963,12 +1988,18 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 				rc->rc_allow_repair = 0;
 
 			/*
-			 * If this child is a distributed spare then the
-			 * offset might reside on the vdev being replaced.
-			 * In which case this data must be written to the
-			 * new device.  Failure to do so would result in
-			 * checksum errors when the old device is detached
-			 * and the pool is scrubbed.
+			 * If this child is a distributed spare, its data at
+			 * this offset is stored on another disk.  If that disk
+			 * is being replaced, the replacement needs a copy of
+			 * this data too, so force a repair of this column.
+			 * Otherwise a scrub will report checksum errors once
+			 * the old disk is detached.
+			 *
+			 * During a rebuild, the replacement may not hold this
+			 * data yet, so don't read the column: reconstruct it
+			 * from parity instead.  The disk the spare replaced
+			 * can't be read either, as without block txgs we
+			 * can't tell whether it holds this data.
 			 */
 			if ((svd = vdev_draid_find_spare(cvd)) != NULL) {
 				svd = vdev_draid_spare_get_child(svd,
@@ -1979,6 +2010,19 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 
 					if (vdev_draid_rebuilding(svd))
 						rc->rc_allow_repair = 1;
+
+					if (zio->io_priority ==
+					    ZIO_PRIORITY_REBUILD &&
+					    vdev_draid_rebuilding(svd)) {
+						if (c >= rr->rr_firstdatacol)
+							rr->rr_missingdata++;
+						else
+							rr->rr_missingparity++;
+						rc->rc_error =
+						    SET_ERROR(ESTALE);
+						rc->rc_skipped = 1;
+						continue;
+					}
 				}
 			}
 
@@ -1992,6 +2036,30 @@ vdev_draid_io_start_read(zio_t *zio, raidz_row_t *rr)
 				rc->rc_force_repair = 1;
 				rc->rc_allow_repair = 1;
 			}
+		}
+
+		/*
+		 * During a healing resilver vdev_mirror_io_done() doesn't
+		 * copy the unverified data it read to children of a spare or
+		 * replacing vdev which lack this txg.  Force a repair of the
+		 * column instead, which vdev_raidz_io_done_verified() issues
+		 * through the spare or replacing vdev once the block checksum
+		 * has been verified.  If the block cannot be reconstructed,
+		 * those children keep their existing contents.
+		 *
+		 * Unless the code above already requested a repair of all of
+		 * the children, mark the repair as one which only needs to
+		 * reach the children lacking the txg, provided the column
+		 * itself is read without error; see
+		 * vdev_raidz_io_done_verified().
+		 */
+		if ((zio->io_flags & ZIO_FLAG_RESILVER) &&
+		    zio->io_priority != ZIO_PRIORITY_REBUILD &&
+		    !rc->rc_force_repair &&
+		    vdev_draid_mirror_child_missing(cvd, rc->rc_offset,
+		    zio->io_txg)) {
+			rc->rc_force_repair = 1;
+			rc->rc_repair_stale_only = 1;
 		}
 	}
 

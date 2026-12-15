@@ -25,6 +25,7 @@
  * Copyright 2013 Saso Kiselkov. All rights reserved.
  */
 
+#include <sys/simd.h>
 #include <sys/zfs_context.h>
 #include <sys/spa.h>
 #include <sys/spa_impl.h>

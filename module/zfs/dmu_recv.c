@@ -371,6 +371,11 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 	boolean_t raw = (featureflags & DMU_BACKUP_FEATURE_RAW) != 0;
 	boolean_t embed = (featureflags & DMU_BACKUP_FEATURE_EMBED_DATA) != 0;
 
+	if (!drba->drba_cookie->drc_heal &&
+	    dsl_dir_namelen(ds->ds_dir) + 1 + strlen(recv_clone_name) >=
+	    ZFS_MAX_DATASET_NAME_LEN)
+		return (SET_ERROR(ENAMETOOLONG));
+
 	/* Temporary clone name must not exist. */
 	error = zap_lookup(dp->dp_meta_objset,
 	    dsl_dir_phys(ds->ds_dir)->dd_child_dir_zapobj, recv_clone_name,
@@ -812,8 +817,7 @@ dmu_recv_begin_check(void *arg, dmu_tx_t *tx)
 				if (!redact_check(drba, origin)) {
 					dsl_dataset_rele_flags(origin, dsflags,
 					    FTAG);
-					dsl_dataset_rele_flags(ds, dsflags,
-					    FTAG);
+					dsl_dataset_rele(ds, FTAG);
 					return (SET_ERROR(EINVAL));
 				}
 			}
@@ -821,7 +825,7 @@ dmu_recv_begin_check(void *arg, dmu_tx_t *tx)
 			error = recv_check_large_blocks(ds, featureflags);
 			if (error != 0) {
 				dsl_dataset_rele_flags(origin, dsflags, FTAG);
-				dsl_dataset_rele_flags(ds, dsflags, FTAG);
+				dsl_dataset_rele(ds, FTAG);
 				return (error);
 			}
 
@@ -1410,6 +1414,41 @@ corrective_read_done(zio_t *zio)
 }
 
 /*
+ * Determine the compression level to use when recompressing a block for
+ * a corrective receive.  The objset being healed is a snapshot, and
+ * dmu_objset_open_impl() does not register the compression property
+ * callbacks for snapshots, so os_complevel is not valid here.  Instead,
+ * look up the effective compression property of the dataset (which for
+ * a snapshot is inherited from its head).  If the property does not name
+ * the algorithm the block was written with, fall back to the default
+ * level for that algorithm.  If the chosen level does not match the level
+ * the block was originally written with, the recompressed data will not
+ * match the block's checksum and the block will not be healed.
+ */
+static uint8_t
+corrective_recv_complevel(objset_t *os, enum zio_compress compress)
+{
+	dsl_pool_t *dp = dmu_objset_pool(os);
+	uint64_t val;
+	int err;
+
+	/* Only zstd takes its level from the caller; see zio_compress_data() */
+	if (compress != ZIO_COMPRESS_ZSTD)
+		return (ZIO_COMPLEVEL_DEFAULT);
+
+	dsl_pool_config_enter(dp, FTAG);
+	err = dsl_prop_get_int_ds(os->os_dsl_dataset,
+	    zfs_prop_to_name(ZFS_PROP_COMPRESSION), &val);
+	dsl_pool_config_exit(dp, FTAG);
+
+	if (err != 0 || ZIO_COMPRESS_ALGO(val) != compress)
+		return (ZIO_COMPLEVEL_DEFAULT);
+
+	return (zio_complevel_select(os->os_spa, compress,
+	    ZIO_COMPRESS_LEVEL(val), ZIO_COMPLEVEL_DEFAULT));
+}
+
+/*
  * zio_rewrite the data pointed to by bp with the data from the rrd's abd.
  */
 static int
@@ -1420,6 +1459,10 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 	zio_t *io;
 	zbookmark_phys_t zb;
 	dnode_t *dn;
+	/*
+	 * The caller frees rrd->abd once we return, so rrd->abd must be
+	 * updated whenever abd is swapped for a new buffer below.
+	 */
 	abd_t *abd = rrd->abd;
 	zio_cksum_t bp_cksum = bp->blk_cksum;
 	zio_flag_t flags = ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_RETRY |
@@ -1450,19 +1493,47 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 		/* Swap in the newly decompressed data into the abd */
 		abd_free(abd);
 		abd = dabd;
+		rrd->abd = abd;
 	}
 
 	if (!rwa->raw && BP_GET_COMPRESS(bp) != ZIO_COMPRESS_OFF) {
-		/* Recompress the data */
-		abd_t *cabd = abd_alloc_linear(BP_GET_PSIZE(bp),
-		    B_FALSE);
-		uint64_t csize = zio_compress_data(BP_GET_COMPRESS(bp),
-		    abd, &cabd, abd_get_size(abd), BP_GET_PSIZE(bp),
-		    rwa->os->os_complevel);
-		abd_zero_off(cabd, csize, BP_GET_PSIZE(bp) - csize);
+		/*
+		 * Recompress the data.  The output of some compressors
+		 * depends on the size of the destination buffer (e.g. the
+		 * zstd early abort heuristic), so use the same maximum size
+		 * as zio_write_compress() did when the block was written.
+		 */
+		spa_t *spa = rwa->os->os_spa;
+		enum zio_compress compress = BP_GET_COMPRESS(bp);
+		uint64_t lsize = abd_get_size(abd);
+		uint64_t psize = BP_GET_PSIZE(bp);
+		abd_t *tabd = abd_alloc_linear(lsize, B_FALSE);
+		uint64_t csize = zio_compress_data(compress, abd, &tabd,
+		    lsize, zio_get_compression_max_size(compress,
+		    spa->spa_gcd_alloc, spa->spa_min_alloc, lsize),
+		    corrective_recv_complevel(rwa->os, compress));
+
+		/*
+		 * If the data did not compress into the on-disk physical
+		 * size, it cannot reproduce the original block, so it cannot
+		 * be used to heal it.
+		 */
+		if (csize > psize) {
+			abd_free(tabd);
+			/* abd may have been swapped above; caller frees it */
+			rrd->abd = abd;
+			if (zfs_recv_best_effort_corrective != 0)
+				return (0);
+			return (SET_ERROR(ECKSUM));
+		}
+		abd_t *cabd = abd_alloc_linear(psize, B_FALSE);
+		abd_copy(cabd, tabd, csize);
+		abd_zero_off(cabd, csize, psize - csize);
+		abd_free(tabd);
 		/* Swap in newly compressed data into the abd */
 		abd_free(abd);
 		abd = cabd;
+		rrd->abd = abd;
 		flags |= ZIO_FLAG_RAW_COMPRESS;
 	}
 
@@ -1486,8 +1557,16 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 		zio_crypt_decode_mac_bp(bp, mac);
 
 		dsl_pool_config_enter(dp, FTAG);
+		/*
+		 * dmu_recv_begin_check() only allows a non-raw healing
+		 * receive with the key loaded, and the receive owns the
+		 * snapshot being healed with DS_HOLD_FLAG_DECRYPT, which
+		 * keeps the key mapped, so neither the hold nor the key
+		 * lookup below should fail.
+		 */
 		err = dsl_dataset_hold_flags(dp, rwa->tofs,
 		    DS_HOLD_FLAG_DECRYPT, FTAG, &ds);
+		ASSERT0(err);
 		if (err != 0) {
 			dsl_pool_config_exit(dp, FTAG);
 			abd_free(eabd);
@@ -1497,6 +1576,7 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 		/* Look up the key from the spa's keystore */
 		err = spa_keystore_lookup_key(rwa->os->os_spa,
 		    zb.zb_objset, FTAG, &dck);
+		ASSERT0(err);
 		if (err != 0) {
 			dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT,
 			    FTAG);
@@ -1514,6 +1594,7 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 		dsl_pool_config_exit(dp, FTAG);
 
 		ASSERT0(no_crypt);
+		ASSERT0(err);
 		if (err != 0) {
 			abd_free(eabd);
 			return (err);
@@ -1521,6 +1602,7 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 		/* Swap in the newly encrypted data into the abd */
 		abd_free(abd);
 		abd = eabd;
+		rrd->abd = abd;
 
 		/*
 		 * We want to prevent zio_rewrite() from trying to
@@ -1528,7 +1610,6 @@ do_corrective_recv(struct receive_writer_arg *rwa, struct drr_write *drrw,
 		 */
 		flags |= ZIO_FLAG_RAW_ENCRYPT;
 	}
-	rrd->abd = abd;
 
 	io = zio_rewrite(NULL, rwa->os->os_spa, BP_GET_LOGICAL_BIRTH(bp), bp,
 	    abd, BP_GET_PSIZE(bp), NULL, NULL, ZIO_PRIORITY_SYNC_WRITE, flags,

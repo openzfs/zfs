@@ -2361,8 +2361,13 @@ vdev_raidz_io_start_write(zio_t *zio, raidz_row_t *rr)
 		if (rc->rc_size == 0)
 			continue;
 
-		ASSERT3U(rc->rc_offset + rc->rc_size, <,
-		    cvd->vdev_psize - VDEV_LABEL_END_SIZE);
+		/*
+		 * rc_offset is relative to the end of the front labels.  For
+		 * scratch area columns it wraps below zero, so compare the
+		 * physical offset.
+		 */
+		ASSERT3U(VDEV_LABEL_START_SIZE + rc->rc_offset + rc->rc_size,
+		    <=, cvd->vdev_psize - VDEV_LABEL_END_SIZE);
 
 		ASSERT3P(rc->rc_abd, !=, NULL);
 		zio_nowait(zio_vdev_child_io(zio, NULL, cvd,
@@ -2373,8 +2378,8 @@ vdev_raidz_io_start_write(zio_t *zio, raidz_row_t *rr)
 		if (rc->rc_shadow_devidx != INT_MAX) {
 			vdev_t *cvd2 = vd->vdev_child[rc->rc_shadow_devidx];
 
-			ASSERT3U(
-			    rc->rc_shadow_offset + abd_get_size(rc->rc_abd), <,
+			ASSERT3U(VDEV_LABEL_START_SIZE + rc->rc_shadow_offset +
+			    abd_get_size(rc->rc_abd), <=,
 			    cvd2->vdev_psize - VDEV_LABEL_END_SIZE);
 
 			zio_nowait(zio_vdev_child_io(zio, NULL, cvd2,
@@ -2834,6 +2839,17 @@ vdev_raidz_io_done_verified(zio_t *zio, raidz_row_t *rr)
 			zio_flag_t aflags = add_flags;
 			if (rc->rc_tgt_is_dspare)
 				aflags &= ~ZIO_FLAG_SPECULATIVE;
+
+			/*
+			 * A dRAID resilver repair of a spare or replacing
+			 * column which was read without error only needs to
+			 * reach the children which lack this txg, see
+			 * vdev_draid_io_start_read().  ZIO_FLAG_REPAIR_STALE
+			 * makes vdev_mirror_io_start_impl() skip the children
+			 * which already hold it.
+			 */
+			if (rc->rc_repair_stale_only && rc->rc_error == 0)
+				aflags |= ZIO_FLAG_REPAIR_STALE;
 
 			zio_nowait(zio_vdev_child_io(zio, NULL, cvd,
 			    rc->rc_offset, rc->rc_abd, rc->rc_size,
@@ -3316,15 +3332,19 @@ vdev_raidz_io_done_reconstruct_known_missing(zio_t *zio, raidz_map_t *rm,
 		raidz_col_t *rc = &rr->rr_col[c];
 
 		/*
-		 * If scrubbing and a replacing/sparing child vdev determined
-		 * that not all of its children have an identical copy of the
-		 * data, then clear the error so the column is treated like
-		 * any other read and force a repair to correct the damage.
+		 * If scrubbing, or retrying a read (see
+		 * vdev_mirror_retry_compare()), and a replacing/sparing child
+		 * vdev determined that not all of its children have an
+		 * identical copy of the data, then clear the error so the
+		 * column is treated like any other read and force a repair
+		 * to correct the damage.
 		 */
 		if (rc->rc_error == ECKSUM) {
-			ASSERT(zio->io_flags & ZIO_FLAG_SCRUB);
+			ASSERT(zio->io_flags &
+			    (ZIO_FLAG_SCRUB | ZIO_FLAG_IO_RETRY));
 			vdev_raidz_checksum_error(zio, rc, rc->rc_abd);
 			rc->rc_force_repair = 1;
+			rc->rc_repair_stale_only = 0;
 			rc->rc_error = 0;
 		}
 
@@ -3482,8 +3502,8 @@ vdev_raidz_io_done(zio_t *zio)
 						char *physbuf = abd_to_buf(
 						    prc->rc_abd);
 						void *physloc = physbuf +
-						    rc->rc_offset -
-						    prc->rc_offset;
+						    (rc->rc_offset -
+						    prc->rc_offset);
 
 						abd_copy_from_buf(rc->rc_abd,
 						    physloc, rc->rc_size);
@@ -3654,7 +3674,20 @@ vdev_raidz_need_resilver(vdev_t *vd, const dva_t *dva, size_t psize,
 	if (s + nparity >= dcols)
 		return (B_TRUE);
 
-	for (uint64_t c = 0; c < s + nparity; c++) {
+	/*
+	 * The block is laid out in rows of the logical width it was born
+	 * with, each with nparity parity columns, over consecutive
+	 * children.  A block born before an expansion can need several
+	 * rows where a block of the vdev's width needs one.
+	 */
+	uint64_t ncols = s + nparity *
+	    howmany(s, vdev_raidz_get_logical_width(vdrz, phys_birth) -
+	    nparity);
+
+	if (ncols >= dcols)
+		return (B_TRUE);
+
+	for (uint64_t c = 0; c < ncols; c++) {
 		uint64_t devidx = (f + c) % dcols;
 		vdev_t *cvd = vd->vdev_child[devidx];
 
@@ -4406,6 +4439,10 @@ overwrite:
 /*
  * We crashed in the middle of raidz_reflow_scratch_sync(); complete its work
  * here.  No other i/o can be in progress, so we don't need the vre_rangelock.
+ *
+ * If any read or write fails, the scratch area stays RRSS_SCRATCH_VALID: i/o
+ * to the start of the vdev keeps using the scratch area, and the expansion
+ * thread retries the copy in raidz_reflow_scratch_sync().
  */
 void
 vdev_raidz_reflow_copy_scratch(spa_t *spa)
@@ -4420,6 +4457,7 @@ vdev_raidz_reflow_copy_scratch(spa_t *spa)
 	uint64_t write_size = logical_size / raidvd->vdev_children;
 
 	zio_t *pio;
+	int error;
 
 	/*
 	 * Read from scratch space.
@@ -4430,7 +4468,7 @@ vdev_raidz_reflow_copy_scratch(spa_t *spa)
 		abds[i] = abd_alloc_linear(write_size, B_FALSE);
 	}
 
-	pio = zio_root(spa, NULL, NULL, 0);
+	pio = zio_root(spa, NULL, NULL, ZIO_FLAG_CANFAIL);
 	for (int i = 0; i < raidvd->vdev_children; i++) {
 		/*
 		 * Note: zio_vdev_child_io() adds VDEV_LABEL_START_SIZE to
@@ -4439,22 +4477,37 @@ vdev_raidz_reflow_copy_scratch(spa_t *spa)
 		 */
 		zio_nowait(zio_vdev_child_io(pio, NULL, raidvd->vdev_child[i],
 		    VDEV_BOOT_OFFSET - VDEV_LABEL_START_SIZE, abds[i],
-		    write_size, ZIO_TYPE_READ, ZIO_PRIORITY_REMOVAL, 0,
-		    raidz_scratch_child_done, pio));
+		    write_size, ZIO_TYPE_READ, ZIO_PRIORITY_REMOVAL,
+		    ZIO_FLAG_CANFAIL, raidz_scratch_child_done, pio));
 	}
-	zio_wait(pio);
+	error = zio_wait(pio);
+	if (error != 0) {
+		zfs_dbgmsg("reflow recovery: error %d reading scratch "
+		    "location", error);
+		goto io_error_exit;
+	}
 
 	/*
 	 * Overwrite real location with reflow'ed data.
 	 */
-	pio = zio_root(spa, NULL, NULL, 0);
+	pio = zio_root(spa, NULL, NULL, ZIO_FLAG_CANFAIL);
 	for (int i = 0; i < raidvd->vdev_children; i++) {
 		zio_nowait(zio_vdev_child_io(pio, NULL, raidvd->vdev_child[i],
 		    0, abds[i], write_size, ZIO_TYPE_WRITE,
-		    ZIO_PRIORITY_REMOVAL, 0,
+		    ZIO_PRIORITY_REMOVAL, ZIO_FLAG_CANFAIL,
 		    raidz_scratch_child_done, pio));
 	}
-	zio_wait(pio);
+	error = zio_wait(pio);
+	if (error != 0) {
+		zfs_dbgmsg("reflow recovery: error %d writing real location",
+		    error);
+io_error_exit:
+		for (int i = 0; i < raidvd->vdev_children; i++)
+			abd_free(abds[i]);
+		kmem_free(abds, raidvd->vdev_children * sizeof (abd_t *));
+		spa_config_exit(spa, SCL_STATE, FTAG);
+		return;
+	}
 	pio = zio_root(spa, NULL, NULL, 0);
 	zio_flush(pio, raidvd);
 	zio_wait(pio);
@@ -4780,6 +4833,36 @@ vdev_raidz_attach_check(vdev_t *new_child)
 		return (EINVAL);
 	}
 	return (0);
+}
+
+/*
+ * Return the minimum asize of a device replacing a child of the raidz vdev
+ * "vd", while an expansion of it is in progress.
+ *
+ * The generic vdev_get_min_asize() check is not sufficient in this case:
+ * the part of the vdev that has not been reflowed yet is still laid out
+ * across the original (vdev_children - 1) children, and the reflow runs up
+ * to the end of the last metaslab.  The new device must therefore be able
+ * to hold every row of that layout, i.e. 1/(vdev_children - 1) of the
+ * metaslab space, rounded up to whole sectors.  The already reflowed part
+ * only needs 1/vdev_children of it.
+ *
+ * This is only applied to new devices, and not as part of the vdev's
+ * min_asize which every child is checked against when it is opened.
+ */
+uint64_t
+vdev_raidz_expand_child_min_asize(vdev_t *vd)
+{
+	ASSERT3P(vd->vdev_ops, ==, &vdev_raidz_ops);
+	ASSERT3P(vd->vdev_top, ==, vd);
+	ASSERT(vd->vdev_rz_expanding);
+	ASSERT3U(vd->vdev_children, >, 1);
+
+	uint64_t ashift = vd->vdev_ashift;
+	uint64_t ms_end = vd->vdev_ms_count << vd->vdev_ms_shift;
+
+	return (DIV_ROUND_UP(ms_end >> ashift, vd->vdev_children - 1) <<
+	    ashift);
 }
 
 void
