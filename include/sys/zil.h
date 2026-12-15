@@ -341,6 +341,15 @@ typedef struct {
 	uint8_t		lr_data[];
 } lr_rename_whiteout_t;
 
+/*
+ * Remove and rename records (TX_REMOVE, TX_RMDIR, TX_RENAME*) end with the
+ * object that each of their names refers to before the change, or 0 if
+ * none, 8-byte aligned after the names.  They only let replay prefetch
+ * early; replay still looks objects up by name.  Older software neither
+ * writes nor reads them.  See zil_lr_objs().
+ */
+#define	ZIL_LR_OBJS_MAX	2
+
 typedef struct {
 	lr_t		lr_common;	/* common portion of log record */
 	uint64_t	lr_foid;	/* file object to write */
@@ -624,6 +633,11 @@ typedef int zil_get_data_t(void *arg, uint64_t arg2, lr_write_t *lr, char *dbuf,
 extern int zil_parse(zilog_t *zilog, zil_parse_blk_func_t *parse_blk_func,
     zil_parse_lr_func_t *parse_lr_func, void *arg, uint64_t txg,
     boolean_t decrypt);
+
+extern size_t	zil_lr_objs_size(uint64_t txtype, size_t namesend);
+extern void	zil_lr_objs_set(lr_t *lr, size_t namesend,
+    const uint64_t *objs);
+extern int	zil_lr_objs(const lr_t *lr, uint64_t objs[ZIL_LR_OBJS_MAX]);
 
 extern void	zil_init(void);
 extern void	zil_fini(void);
