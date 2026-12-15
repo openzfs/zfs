@@ -71,6 +71,13 @@ vdev_initialize_zap_update_sync(void *arg, dmu_tx_t *tx)
 	objset_t *mos = vd->vdev_spa->spa_meta_objset;
 
 	if (last_offset > 0) {
+		/*
+		 * vdev_initialize_offset[] holds physical offsets, which
+		 * include the front labels.  The last offset is compared with
+		 * vdev_xlate() ranges, which start at the allocatable space.
+		 */
+		ASSERT3U(last_offset, >=, VDEV_LABEL_START_SIZE);
+		last_offset -= VDEV_LABEL_START_SIZE;
 		vd->vdev_initialize_last_offset = last_offset;
 		VERIFY0(zap_update(mos, vd->vdev_leaf_zap,
 		    VDEV_LEAF_ZAP_INITIALIZE_LAST_OFFSET,
@@ -389,7 +396,7 @@ vdev_initialize_xlate_progress(void *arg, zfs_range_seg64_t *physical_rs)
 	uint64_t size = physical_rs->rs_end - physical_rs->rs_start;
 	vd->vdev_initialize_bytes_est += size;
 
-	if (vd->vdev_initialize_last_offset > physical_rs->rs_end) {
+	if (vd->vdev_initialize_last_offset >= physical_rs->rs_end) {
 		vd->vdev_initialize_bytes_done += size;
 	} else if (vd->vdev_initialize_last_offset > physical_rs->rs_start &&
 	    vd->vdev_initialize_last_offset < physical_rs->rs_end) {
@@ -440,7 +447,7 @@ vdev_initialize_calculate_progress(vdev_t *vd)
 			    vdev_initialize_xlate_last_rs_end, &last_rs_end);
 		}
 
-		if (vd->vdev_initialize_last_offset > last_rs_end) {
+		if (vd->vdev_initialize_last_offset >= last_rs_end) {
 			vd->vdev_initialize_bytes_done += ms_free;
 			vd->vdev_initialize_bytes_est += ms_free;
 			mutex_exit(&msp->ms_lock);
