@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: CDDL-1.0
 libzutil_la_CFLAGS  = $(AM_CFLAGS) $(LIBRARY_CFLAGS)
 libzutil_la_CFLAGS += $(LIBBLKID_CFLAGS) $(LIBUDEV_CFLAGS)
+libzutil_la_CFLAGS += $(LIBCRYPTO_CFLAGS)
 libzutil_la_CFLAGS += -fvisibility=hidden
 
 libzutil_la_CPPFLAGS  = $(AM_CPPFLAGS)
@@ -40,4 +41,4 @@ libzutil_la_LIBADD += \
 	-lrt
 endif
 
-libzutil_la_LIBADD += -lm $(LIBBLKID_LIBS) $(LIBUDEV_LIBS)
+libzutil_la_LIBADD += -lm $(LIBBLKID_LIBS) $(LIBUDEV_LIBS) $(LIBCRYPTO_LIBS)
