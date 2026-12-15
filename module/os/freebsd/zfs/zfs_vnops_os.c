@@ -1299,7 +1299,7 @@ zfs_remove_(vnode_t *dvp, vnode_t *vp, const char *name, cred_t *cr)
 	}
 	/* XXX check changes to linux vnops */
 	txtype = TX_REMOVE;
-	zfs_log_remove(zilog, tx, txtype, dzp, name, obj, unlinked);
+	zfs_log_remove(zilog, tx, txtype, dzp, name, obj, obj, unlinked);
 
 	dmu_tx_commit(tx);
 out:
@@ -1615,7 +1615,7 @@ zfs_rmdir_(vnode_t *dvp, vnode_t *vp, const char *name, cred_t *cr)
 
 	if (error == 0) {
 		uint64_t txtype = TX_RMDIR;
-		zfs_log_remove(zilog, tx, txtype, dzp, name,
+		zfs_log_remove(zilog, tx, txtype, dzp, name, zp->z_id,
 		    ZFS_NO_OBJECT, B_FALSE);
 	}
 
@@ -3605,7 +3605,7 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 		    tx);
 		if (error == 0) {
 			zfs_log_rename_exchange(zilog, tx, TX_RENAME_EXCHANGE,
-			    sdzp, snm, tdzp, tnm, szp);
+			    sdzp, snm, tdzp, tnm, szp, tzp);
 			/*
 			 * Both vnodes have a new name, and a directory has
 			 * a new "..".  Drop the old entries and enter the
@@ -3638,7 +3638,7 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 			    NULL);
 			if (error == 0) {
 				zfs_log_rename(zilog, tx, TX_RENAME, sdzp,
-				    snm, tdzp, tnm, szp);
+				    snm, tdzp, tnm, szp, tzp);
 			} else {
 				/*
 				 * At this point, we have successfully created

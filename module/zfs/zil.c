@@ -5001,6 +5001,94 @@ zil_replay_split(zilog_t *zilog, zil_replay_arg_t *zr, const lr_t *lr)
 	return (ZR_SPLIT_HELD);
 }
 
+/*
+ * The layout of a remove or rename record (see ZIL_LR_OBJS_MAX): the size of
+ * its fixed part, and how many names follow it, which is how many objects
+ * follow those; 0 for other records.
+ */
+static int
+zil_lr_objs_layout(uint64_t txtype, size_t *hdrsizep)
+{
+	switch (txtype & ~TX_CI) {
+	case TX_REMOVE:
+	case TX_RMDIR:
+		*hdrsizep = sizeof (lr_remove_t);
+		return (1);
+	case TX_RENAME:
+	case TX_RENAME_EXCHANGE:
+		*hdrsizep = sizeof (lr_rename_t);
+		return (2);
+	case TX_RENAME_WHITEOUT:
+		*hdrsizep = sizeof (lr_rename_whiteout_t);
+		return (2);
+	default:
+		*hdrsizep = 0;
+		return (0);
+	}
+}
+
+/*
+ * The size of a remove or rename record of type txtype whose names end
+ * namesend bytes into it, with the objects it logs after them.
+ */
+size_t
+zil_lr_objs_size(uint64_t txtype, size_t namesend)
+{
+	size_t hdrsize;
+	int n = zil_lr_objs_layout(txtype, &hdrsize);
+
+	return (P2ROUNDUP(namesend, sizeof (uint64_t)) + n * sizeof (uint64_t));
+}
+
+/*
+ * Log objs after the names of a remove or rename record, which end namesend
+ * bytes into it; the record must be zil_lr_objs_size() long.  Zero the
+ * padding before them, which zil_itx_create() doesn't.
+ */
+void
+zil_lr_objs_set(lr_t *lr, size_t namesend, const uint64_t *objs)
+{
+	size_t hdrsize;
+	int n = zil_lr_objs_layout(lr->lrc_txtype, &hdrsize);
+	size_t off = P2ROUNDUP(namesend, sizeof (uint64_t));
+
+	ASSERT3U(lr->lrc_reclen, ==, off + n * sizeof (uint64_t));
+	memset((char *)lr + namesend, 0, off - namesend);
+	memcpy((char *)lr + off, objs, n * sizeof (uint64_t));
+}
+
+/*
+ * Find the objects that a remove or rename record logs after its names, and
+ * copy them to objs.  Return how many it copied: 0 for other records, for
+ * those from older software, which have none, and for any that don't parse.
+ * The record is not validated, so this is only good as a hint.
+ */
+int
+zil_lr_objs(const lr_t *lr, uint64_t objs[ZIL_LR_OBJS_MAX])
+{
+	const char *rec = (const char *)lr;
+	uint64_t reclen = lr->lrc_reclen;
+	size_t hdrsize;
+	int n = zil_lr_objs_layout(lr->lrc_txtype, &hdrsize);
+	uint64_t off = hdrsize;
+
+	if (n == 0)
+		return (0);
+	for (int i = 0; i < n; i++) {
+		if (off >= reclen)
+			return (0);
+		size_t len = strnlen(rec + off, reclen - off);
+		if (len == reclen - off)
+			return (0);
+		off += len + 1;
+	}
+	off = P2ROUNDUP(off, sizeof (uint64_t));
+	if (off + n * sizeof (uint64_t) > reclen)
+		return (0);
+	memcpy(objs, rec + off, n * sizeof (uint64_t));
+	return (n);
+}
+
 static int
 zil_replay_scan_blk(zilog_t *zilog, const blkptr_t *bp, void *arg,
     uint64_t claim_txg)
