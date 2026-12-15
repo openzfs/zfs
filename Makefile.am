@@ -173,14 +173,25 @@ testscheck:
 #   SC2078  [[ word ]] is a constant test, e.g. [[ is_32bit ]]
 #   SC2151, SC2152  return takes a single number from 0 to 255
 #
+# --include needs ShellCheck 0.7.0 or newer, so older versions (0.6.0 in
+# RHEL 8) skip the check.
+#
 ZTSCHECK_CODES = SC2070,SC2071,SC2078,SC2151,SC2152
 CHECKS += ztscheck
 ztscheck:
 if HAVE_SHELLCHECK
-	$(AM_V_at)find $(top_srcdir)/tests/zfs-tests -type f \
+	$(AM_V_at)if shellcheck --version | awk '$$1 == "version:" { \
+		split($$2, v, "."); ok = v[1] > 0 || v[2] >= 7 } \
+		END { exit !ok }'; then \
+		find $(top_srcdir)/tests/zfs-tests -type f \
 		\( -name '*.ksh' -o -name '*.kshlib' -o -name '*.shlib' \
 		-o -name '*.cfg' \) -print0 | xargs -0 -n 64 -P 8 \
-		shellcheck --shell=ksh --format=gcc --include=$(ZTSCHECK_CODES)
+		shellcheck --shell=ksh --format=gcc \
+		--include=$(ZTSCHECK_CODES); \
+	else \
+		echo "skipping ztscheck because it needs shellcheck 0.7.0" \
+		"or newer"; \
+	fi
 else
 	@echo "skipping ztscheck because shellcheck is not installed"
 endif
