@@ -2831,6 +2831,19 @@ if a volatile out-of-order write cache is enabled.
 Disable intent logging replay.
 Can be disabled for recovery from corrupted ZIL.
 .
+.It Sy zil_replay_prime_arc Ns = Ns Sy 0 Ns | Ns 1 Pq int
+When enabled, the pass that scans the intent log before replay also
+prefetches what replay will read: the dnodes of the objects records act on,
+including the ones removes and renames log after their names, the dnodes and
+first blocks of directories, the partially overwritten data blocks and the
+indirect blocks of writes, truncates and clones, and the blocks holding the
+data of writes logged by reference.
+Replay starts as soon as the scan is done, without waiting for these reads.
+This can greatly reduce pool import time when reads have high latency and the
+log is large.
+Logs written by older software don't log the objects that removes and renames
+act on, and logs written in the other byte order are not primed.
+.
 .It Sy zil_slog_bulk Ns = Ns Sy 67108864 Ns B Po 64 MiB Pc Pq u64
 Limit SLOG write size per commit executed with synchronous priority.
 Any writes above that will be executed with lower (asynchronous) priority

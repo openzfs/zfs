@@ -271,6 +271,7 @@ extern uint64_t zfs_deadman_synctime_ms;
 extern uint_t metaslab_preload_limit;
 extern int zfs_compressed_arc_enabled;
 extern int zfs_abd_scatter_enabled;
+extern int zil_replay_prime_arc;
 extern uint_t dmu_object_alloc_chunk_shift;
 extern boolean_t zfs_force_some_double_word_sm_entries;
 extern unsigned long zfs_reconstruct_indirect_damage_fraction;
@@ -2735,6 +2736,89 @@ static zil_replay_func_t *ztest_replay_vector[TX_MAX_TYPE] = {
 };
 
 /*
+ * ZIL prefetch callbacks, for when zil_replay_prime_arc is set.  Like the
+ * replay functions, they handle only what ztest logs.
+ */
+/* Prefetch a directory's dnode and block 0, as zfs_prefetch_dir() does. */
+static void
+ztest_prefetch_dir(ztest_ds_t *zd, uint64_t dir)
+{
+	dmu_prefetch(zd->zd_os, dir, 0, 0, 1, ZIO_PRIORITY_SYNC_READ);
+}
+
+static void
+ztest_prefetch_create(void *arg, const lr_t *lr)
+{
+	if (lr->lrc_reclen >= sizeof (lr_create_t)) {
+		ztest_prefetch_dir(arg,
+		    ((const lr_create_t *)lr)->lr_create.lr_doid);
+	}
+}
+
+static void
+ztest_prefetch_remove(void *arg, const lr_t *lr)
+{
+	if (lr->lrc_reclen >= sizeof (lr_remove_t))
+		ztest_prefetch_dir(arg, ((const lr_remove_t *)lr)->lr_doid);
+}
+
+static void
+ztest_prefetch_write(void *arg, const lr_t *lr)
+{
+	ztest_ds_t *zd = arg;
+	const lr_write_t *lrw = (const lr_write_t *)lr;
+	uint64_t offset;
+	uint64_t length;
+
+	if (lr->lrc_reclen < sizeof (lr_write_t))
+		return;
+	offset = lrw->lr_offset;
+	length = lrw->lr_length;
+	/* A dmu_sync() block written whole, as ztest_replay_write() does. */
+	if (lr->lrc_reclen == sizeof (lr_write_t)) {
+		uint64_t blocksize = BP_GET_LSIZE(&lrw->lr_blkptr);
+		if (blocksize != 0 && length < blocksize) {
+			offset -= offset % blocksize;
+			length = blocksize;
+		}
+	}
+	dmu_prefetch_write(zd->zd_os, lrw->lr_foid, offset, length,
+	    ZIO_PRIORITY_SYNC_READ);
+}
+
+static void
+ztest_prefetch_truncate(void *arg, const lr_t *lr)
+{
+	ztest_ds_t *zd = arg;
+	const lr_truncate_t *lrt = (const lr_truncate_t *)lr;
+
+	if (lr->lrc_reclen >= sizeof (lr_truncate_t)) {
+		dmu_prefetch_write(zd->zd_os, lrt->lr_foid, lrt->lr_offset,
+		    lrt->lr_length, ZIO_PRIORITY_SYNC_READ);
+	}
+}
+
+static void
+ztest_prefetch_setattr(void *arg, const lr_t *lr)
+{
+	ztest_ds_t *zd = arg;
+	const lr_setattr_t *lrs = (const lr_setattr_t *)lr;
+
+	if (lr->lrc_reclen >= sizeof (lr_setattr_t)) {
+		dmu_prefetch_dnode(zd->zd_os, lrs->lr_foid,
+		    ZIO_PRIORITY_SYNC_READ);
+	}
+}
+
+static zil_prefetch_func_t *const ztest_prefetch_vector[TX_MAX_TYPE] = {
+	[TX_CREATE] = ztest_prefetch_create,
+	[TX_REMOVE] = ztest_prefetch_remove,
+	[TX_WRITE] = ztest_prefetch_write,
+	[TX_TRUNCATE] = ztest_prefetch_truncate,
+	[TX_SETATTR] = ztest_prefetch_setattr,
+};
+
+/*
  * ZIL get_data callbacks
  */
 
@@ -3249,7 +3333,8 @@ ztest_zil_remount(ztest_ds_t *zd, uint64_t id)
 
 	/* zfsvfs_setup() */
 	VERIFY3P(zil_open(os, ztest_get_data, NULL), ==, zd->zd_zilog);
-	zil_replay(os, zd, ztest_replay_vector);
+	zil_replay(os, zd, ztest_replay_vector,
+	    ztest_prefetch_vector);
 
 	(void) pthread_rwlock_unlock(&zd->zd_zilog_lock);
 	mutex_exit(&zd->zd_dirobj_lock);
@@ -4947,7 +5032,8 @@ ztest_dmu_objset_create_destroy(ztest_ds_t *zd, uint64_t id)
 	    ztest_dmu_objset_own(name, DMU_OST_OTHER, B_FALSE,
 	    B_TRUE, FTAG, &os) == 0) {
 		ztest_zd_init(zdtmp, NULL, os);
-		zil_replay(os, zdtmp, ztest_replay_vector);
+		zil_replay(os, zdtmp, ztest_replay_vector,
+		    ztest_prefetch_vector);
 		ztest_zd_fini(zdtmp);
 		dmu_objset_disown(os, B_TRUE, FTAG);
 	}
@@ -7864,6 +7950,12 @@ ztest_resume_thread(void *arg)
 		 */
 		if (ztest_random(10) == 0)
 			zfs_abd_scatter_enabled = ztest_random(2);
+
+		/*
+		 * Periodically change whether ZIL replay primes the ARC.
+		 */
+		if (ztest_random(10) == 0)
+			zil_replay_prime_arc = ztest_random(2);
 	}
 
 	thread_exit();
@@ -8152,7 +8244,8 @@ ztest_dataset_open(int d)
 
 	ztest_dataset_dirobj_verify(zd);
 
-	zil_replay(os, zd, ztest_replay_vector);
+	zil_replay(os, zd, ztest_replay_vector,
+	    ztest_prefetch_vector);
 
 	ztest_dataset_dirobj_verify(zd);
 
@@ -8199,7 +8292,8 @@ ztest_replay_zil_cb(const char *name, void *arg)
 	zdtmp = kmem_alloc(sizeof (ztest_ds_t), KM_SLEEP);
 
 	ztest_zd_init(zdtmp, NULL, os);
-	zil_replay(os, zdtmp, ztest_replay_vector);
+	zil_replay(os, zdtmp, ztest_replay_vector,
+	    ztest_prefetch_vector);
 	ztest_zd_fini(zdtmp);
 
 	if (dmu_objset_zil(os)->zl_parse_lr_count != 0 &&
@@ -9039,6 +9133,9 @@ ztest_run(ztest_shared_t *zs)
 	/* Give the dedicated raidz expansion test more grace time */
 	if (ztest_opts.zo_raidz_expand_test != RAIDZ_EXPAND_NONE)
 		zfs_deadman_synctime_ms *= 2;
+
+	/* Prime the ARC, or not, for the replays below too. */
+	zil_replay_prime_arc = ztest_random(2);
 
 	/*
 	 * Create a thread to periodically resume suspended I/O.

@@ -1255,3 +1255,221 @@ zil_replay_func_t *const zfs_replay_vector[TX_MAX_TYPE] = {
 	zfs_replay_rename_whiteout,	/* TX_RENAME_WHITEOUT */
 	zfs_replay_clone_range,	/* TX_CLONE_RANGE */
 };
+
+/*
+ * Prefetching what replaying each record will read, before replay starts,
+ * so that replay doesn't wait for each read in turn (see zil_replay()).
+ * These read only the fields they need, checked against the record length,
+ * and don't wait for I/O.
+ */
+
+/*
+ * Prefetch a directory's dnode and its block 0, which has all of a
+ * microzap's entries and a fat ZAP's header.  Replay's own lookup reads
+ * the rest, such as a fat ZAP's leaf.
+ */
+static void
+zfs_prefetch_dir(zfsvfs_t *zfsvfs, uint64_t dir)
+{
+	dmu_prefetch(zfsvfs->z_os, dir, 0, 0, 1, ZIO_PRIORITY_SYNC_READ);
+}
+
+static void
+zfs_prefetch_dnode(zfsvfs_t *zfsvfs, uint64_t obj)
+{
+	dmu_prefetch_dnode(zfsvfs->z_os, obj, ZIO_PRIORITY_SYNC_READ);
+}
+
+/*
+ * Prefetch the dnodes of the objects that a remove or rename logs after its
+ * names, so that replay doesn't wait for them when it finds them by name.
+ * Records from older software don't log them (see zil_lr_objs()).
+ */
+static void
+zfs_prefetch_logged_objs(zfsvfs_t *zfsvfs, const lr_t *lr, size_t hdrsize,
+    int nobjs)
+{
+	uint64_t objs[ZIL_LR_OBJS_MAX];
+	int n = zil_lr_objs(lr, hdrsize, nobjs, objs);
+
+	for (int i = 0; i < n; i++) {
+		if (objs[i] != 0)
+			zfs_prefetch_dnode(zfsvfs, objs[i]);
+	}
+}
+
+static void
+zfs_prefetch_create(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const _lr_create_t *lrc = (const _lr_create_t *)lr;
+
+	if (lr->lrc_reclen < sizeof (lr_create_t))
+		return;
+	/* The dnode block that replay will claim the new object in. */
+	zfs_prefetch_dnode(zfsvfs, LR_FOID_GET_OBJ(lrc->lr_foid));
+	/* An xattr directory's lr_doid is the file it is for, not read. */
+	if ((lr->lrc_txtype & ~TX_CI) == TX_MKXATTR)
+		zfs_prefetch_dnode(zfsvfs, lrc->lr_doid);
+	else
+		zfs_prefetch_dir(zfsvfs, lrc->lr_doid);
+}
+
+static void
+zfs_prefetch_remove(void *arg, const lr_t *lr)
+{
+	if (lr->lrc_reclen < sizeof (lr_remove_t))
+		return;
+	zfs_prefetch_dir(arg, ((const lr_remove_t *)lr)->lr_doid);
+	zfs_prefetch_logged_objs(arg, lr, sizeof (lr_remove_t), 1);
+}
+
+static void
+zfs_prefetch_link(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const lr_link_t *lrl = (const lr_link_t *)lr;
+
+	if (lr->lrc_reclen < sizeof (lr_link_t))
+		return;
+	zfs_prefetch_dnode(zfsvfs, lrl->lr_link_obj);
+	zfs_prefetch_dir(zfsvfs, lrl->lr_doid);
+}
+
+static void
+zfs_prefetch_rename(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const _lr_rename_t *lrr = (const _lr_rename_t *)lr;
+	size_t hdrsize = sizeof (lr_rename_t);
+
+	if ((lr->lrc_txtype & ~TX_CI) == TX_RENAME_WHITEOUT)
+		hdrsize = sizeof (lr_rename_whiteout_t);
+	if (lr->lrc_reclen < hdrsize)
+		return;
+	if (hdrsize == sizeof (lr_rename_whiteout_t)) {
+		zfs_prefetch_dnode(zfsvfs, LR_FOID_GET_OBJ(
+		    ((const lr_rename_whiteout_t *)lr)->lr_wfoid));
+	}
+	zfs_prefetch_logged_objs(zfsvfs, lr, hdrsize, 2);
+	zfs_prefetch_dir(zfsvfs, lrr->lr_sdoid);
+	if (lrr->lr_tdoid != lrr->lr_sdoid)
+		zfs_prefetch_dir(zfsvfs, lrr->lr_tdoid);
+}
+
+/* Prefetch what replaying a write reads, as zfs_replay_write() writes it. */
+static void
+zfs_prefetch_write(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const lr_write_t *lrw = (const lr_write_t *)lr;
+	uint64_t offset;
+	uint64_t length;
+
+	if (lr->lrc_reclen < sizeof (lr_write_t))
+		return;
+	offset = lrw->lr_offset;
+	length = lrw->lr_length;
+	/* A dmu_sync() block written whole, as zfs_replay_write() does. */
+	if (lr->lrc_reclen == sizeof (lr_write_t) &&
+	    zil_replay_whole_blocks(zfsvfs->z_log)) {
+		uint64_t blocksize = BP_GET_LSIZE(&lrw->lr_blkptr);
+		if (blocksize != 0 && length < blocksize) {
+			offset -= offset % blocksize;
+			length = blocksize;
+		}
+	}
+	dmu_prefetch_write(zfsvfs->z_os, lrw->lr_foid, offset, length,
+	    ZIO_PRIORITY_SYNC_READ);
+}
+
+static void
+zfs_prefetch_truncate(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const lr_truncate_t *lrt = (const lr_truncate_t *)lr;
+
+	if (lr->lrc_reclen < sizeof (lr_truncate_t))
+		return;
+	/* A length of zero frees to the end of the file (zfs_freesp()). */
+	dmu_prefetch_write(zfsvfs->z_os, lrt->lr_foid, lrt->lr_offset,
+	    lrt->lr_length == 0 ? UINT64_MAX : lrt->lr_length,
+	    ZIO_PRIORITY_SYNC_READ);
+}
+
+static void
+zfs_prefetch_setattr(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const lr_setattr_t *lrs = (const lr_setattr_t *)lr;
+
+	if (lr->lrc_reclen < sizeof (lr_setattr_t))
+		return;
+	/*
+	 * A size change frees from the new size to the end of the file, like
+	 * TX_TRUNCATE.  lr_mask uses this platform's AT_* bits, as replay
+	 * does.
+	 */
+	if (lrs->lr_mask & AT_SIZE) {
+		dmu_prefetch_write(zfsvfs->z_os, lrs->lr_foid, lrs->lr_size,
+		    UINT64_MAX, ZIO_PRIORITY_SYNC_READ);
+	} else {
+		zfs_prefetch_dnode(zfsvfs, lrs->lr_foid);
+	}
+}
+
+static void
+zfs_prefetch_clone_range(void *arg, const lr_t *lr)
+{
+	zfsvfs_t *zfsvfs = arg;
+	const lr_clone_range_t *lrc = (const lr_clone_range_t *)lr;
+
+	if (lr->lrc_reclen < sizeof (lr_clone_range_t))
+		return;
+	/* Cloning replaces whole blocks, so read only indirects. */
+	dmu_prefetch(zfsvfs->z_os, lrc->lr_foid, 1, lrc->lr_offset,
+	    lrc->lr_length, ZIO_PRIORITY_SYNC_READ);
+}
+
+/*
+ * TX_ACL_V0, TX_ACL, TX_SETSAXATTR and TX_WRITE2, which all start with
+ * lr_ooo_t's fields.
+ */
+static void
+zfs_prefetch_object(void *arg, const lr_t *lr)
+{
+	if (lr->lrc_reclen < sizeof (lr_ooo_t))
+		return;
+	zfs_prefetch_dnode(arg, ((const lr_ooo_t *)lr)->lr_foid);
+}
+
+/*
+ * Callback vectors for prefetching what replaying records reads
+ */
+zil_prefetch_func_t *const zfs_prefetch_vector[TX_MAX_TYPE] = {
+	NULL,			/* no such type */
+	zfs_prefetch_create,	/* TX_CREATE */
+	zfs_prefetch_create,	/* TX_MKDIR */
+	zfs_prefetch_create,	/* TX_MKXATTR */
+	zfs_prefetch_create,	/* TX_SYMLINK */
+	zfs_prefetch_remove,	/* TX_REMOVE */
+	zfs_prefetch_remove,	/* TX_RMDIR */
+	zfs_prefetch_link,	/* TX_LINK */
+	zfs_prefetch_rename,	/* TX_RENAME */
+	zfs_prefetch_write,	/* TX_WRITE */
+	zfs_prefetch_truncate,	/* TX_TRUNCATE */
+	zfs_prefetch_setattr,	/* TX_SETATTR */
+	zfs_prefetch_object,	/* TX_ACL_V0 */
+	zfs_prefetch_object,	/* TX_ACL */
+	zfs_prefetch_create,	/* TX_CREATE_ACL */
+	zfs_prefetch_create,	/* TX_CREATE_ATTR */
+	zfs_prefetch_create,	/* TX_CREATE_ACL_ATTR */
+	zfs_prefetch_create,	/* TX_MKDIR_ACL */
+	zfs_prefetch_create,	/* TX_MKDIR_ATTR */
+	zfs_prefetch_create,	/* TX_MKDIR_ACL_ATTR */
+	zfs_prefetch_object,	/* TX_WRITE2, which only sets the size */
+	zfs_prefetch_object,	/* TX_SETSAXATTR */
+	zfs_prefetch_rename,	/* TX_RENAME_EXCHANGE */
+	zfs_prefetch_rename,	/* TX_RENAME_WHITEOUT */
+	zfs_prefetch_clone_range,	/* TX_CLONE_RANGE */
+};

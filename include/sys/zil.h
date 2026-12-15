@@ -627,6 +627,13 @@ typedef int zil_parse_blk_func_t(zilog_t *zilog, const blkptr_t *bp, void *arg,
 typedef int zil_parse_lr_func_t(zilog_t *zilog, const lr_t *lr, void *arg,
     uint64_t txg);
 typedef int zil_replay_func_t(void *arg1, void *arg2, boolean_t byteswap);
+/*
+ * Start reading what replaying a record will read (see zil_replay()).  The
+ * record is as logged, in native byte order, and not yet validated, so it
+ * must be checked against its lrc_reclen.  Prefetch functions must not
+ * wait for I/O.
+ */
+typedef void zil_prefetch_func_t(void *arg, const lr_t *lr);
 typedef int zil_get_data_t(void *arg, uint64_t arg2, lr_write_t *lr, char *dbuf,
     struct lwb *lwb, zio_t *zio);
 
@@ -648,7 +655,8 @@ extern zilog_t	*zil_open(objset_t *os, zil_get_data_t *get_data,
 extern void	zil_close(zilog_t *zilog);
 
 extern boolean_t zil_replay(objset_t *os, void *arg,
-    zil_replay_func_t *const replay_func[TX_MAX_TYPE]);
+    zil_replay_func_t *const replay_func[TX_MAX_TYPE],
+    zil_prefetch_func_t *const prefetch_func[TX_MAX_TYPE]);
 extern boolean_t zil_replaying(zilog_t *zilog, dmu_tx_t *tx);
 extern boolean_t zil_replay_whole_blocks(zilog_t *zilog);
 extern boolean_t zil_destroy(zilog_t *zilog, boolean_t keep_first);
