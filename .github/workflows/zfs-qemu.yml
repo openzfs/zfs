@@ -96,6 +96,20 @@ jobs:
               os_json=$(echo "${os_selection}" | jq -c)
           fi
 
+          # This workflow comes from the PR merge ref, but the qemu-vm job
+          # runs the PR head's scripts.  A head from before a target was
+          # renamed only knows its old name, so test that head under it.
+          if ${{ github.event_name == 'pull_request' }}; then
+            renamed='{"freebsd15-2r": "freebsd15-1r"}'
+            for new in $(jq -r 'keys[]' <<< "$renamed"); do
+              if ! git grep -q -e "^  $new)" "$head" -- \
+                  .github/workflows/scripts/qemu-2-start.sh; then
+                os_json=$(jq -c --arg new "$new" --argjson map "$renamed" \
+                  'map(if . == $new then $map[$new] else . end)' <<< "$os_json")
+              fi
+            done
+          fi
+
           echo "os=$os_json" | tee -a "$GITHUB_OUTPUT"
           echo "ci_type=$ci_type" | tee -a "$GITHUB_OUTPUT"
 
