@@ -308,7 +308,8 @@ extern void zfs_log_create(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
 extern int zfs_log_create_txtype(zil_create_t, vsecattr_t *vsecp,
     vattr_t *vap);
 extern void zfs_log_remove(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
-    znode_t *dzp, const char *name, uint64_t foid, boolean_t unlinked);
+    znode_t *dzp, const char *name, uint64_t obj, uint64_t foid,
+    boolean_t unlinked);
 #define	ZFS_NO_OBJECT	0	/* no object id */
 extern void zfs_log_link(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
     znode_t *dzp, znode_t *zp, const char *name);
@@ -316,13 +317,13 @@ extern void zfs_log_symlink(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
     znode_t *dzp, znode_t *zp, const char *name, const char *link);
 extern void zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
     znode_t *sdzp, const char *sname, znode_t *tdzp, const char *dname,
-    znode_t *szp);
+    znode_t *szp, znode_t *tzp);
 extern void zfs_log_rename_exchange(zilog_t *zilog, dmu_tx_t *tx,
     uint64_t txtype, znode_t *sdzp, const char *sname, znode_t *tdzp,
-    const char *dname, znode_t *szp);
+    const char *dname, znode_t *szp, znode_t *tzp);
 extern void zfs_log_rename_whiteout(zilog_t *zilog, dmu_tx_t *tx,
     uint64_t txtype, znode_t *sdzp, const char *sname, znode_t *tdzp,
-    const char *dname, znode_t *szp, znode_t *wzp);
+    const char *dname, znode_t *szp, znode_t *tzp, znode_t *wzp);
 extern boolean_t zfs_log_write(zilog_t *zilog, dmu_tx_t *tx, int txtype,
     znode_t *zp, offset_t off, ssize_t len, boolean_t commit,
     boolean_t o_direct, boolean_t copied, zil_callback_t callback,

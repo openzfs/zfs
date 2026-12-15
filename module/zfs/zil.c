@@ -5007,6 +5007,37 @@ zil_replay_split(zilog_t *zilog, zil_replay_arg_t *zr, const lr_t *lr)
 	return (ZR_SPLIT_HELD);
 }
 
+/*
+ * Find the n objects that a remove or rename record, whose names follow its
+ * hdrsize bytes, logs after its n names (see ZIL_LR_OBJS_MAX), and copy them
+ * to objs.  Return n, or 0 for records from older software, which have none,
+ * and for any that don't parse.  The record is not validated, so this is only
+ * good as a hint.
+ */
+int
+zil_lr_objs(const lr_t *lr, size_t hdrsize, int n, uint64_t *objs)
+{
+	const char *rec = (const char *)lr;
+	uint64_t reclen = lr->lrc_reclen;
+	uint64_t off = hdrsize;
+
+	if (n == 0)
+		return (0);
+	for (int i = 0; i < n; i++) {
+		if (off >= reclen)
+			return (0);
+		size_t len = strnlen(rec + off, reclen - off);
+		if (len == reclen - off)
+			return (0);
+		off += len + 1;
+	}
+	off = P2ROUNDUP(off, sizeof (uint64_t));
+	if (off + n * sizeof (uint64_t) > reclen)
+		return (0);
+	memcpy(objs, rec + off, n * sizeof (uint64_t));
+	return (n);
+}
+
 static int
 zil_replay_scan_blk(zilog_t *zilog, const blkptr_t *bp, void *arg,
     uint64_t claim_txg)

@@ -379,23 +379,45 @@ zfs_log_create(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
 }
 
 /*
- * Handles both TX_REMOVE and TX_RMDIR transactions.
+ * The size of a remove or rename record whose names end namesend bytes into
+ * it, with n objects logged after them (see ZIL_LR_OBJS_MAX).
+ */
+#define	ZFS_LOG_OBJS_SIZE(namesend, n)	\
+	(P2ROUNDUP((namesend), sizeof (uint64_t)) + (n) * sizeof (uint64_t))
+
+/* Log n objects after the names, zeroing the padding before them. */
+static void
+zfs_log_objs(lr_t *lr, size_t namesend, const uint64_t *objs, int n)
+{
+	size_t off = P2ROUNDUP(namesend, sizeof (uint64_t));
+
+	ASSERT3U(lr->lrc_reclen, ==, ZFS_LOG_OBJS_SIZE(namesend, n));
+	memset((char *)lr + namesend, 0, off - namesend);
+	memcpy((char *)lr + off, objs, n * sizeof (uint64_t));
+}
+
+/*
+ * Handles both TX_REMOVE and TX_RMDIR transactions.  obj is the object
+ * removed, and foid the object the record is for, if any (itx_oid).
  */
 void
 zfs_log_remove(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
-    znode_t *dzp, const char *name, uint64_t foid, boolean_t unlinked)
+    znode_t *dzp, const char *name, uint64_t obj, uint64_t foid,
+    boolean_t unlinked)
 {
 	itx_t *itx;
 	lr_remove_t *lr;
 	size_t namesize = strlen(name) + 1;
+	size_t namesend = sizeof (*lr) + namesize;
 
 	if (zil_replaying(zilog, tx) || zfs_xattr_owner_unlinked(dzp))
 		return;
 
-	itx = zil_itx_create(txtype, sizeof (*lr) + namesize);
+	itx = zil_itx_create(txtype, ZFS_LOG_OBJS_SIZE(namesend, 1));
 	lr = (lr_remove_t *)&itx->itx_lr;
 	lr->lr_doid = dzp->z_id;
 	memcpy(&lr->lr_data[0], name, namesize);
+	zfs_log_objs(&lr->lr_common, namesend, &obj, 1);
 
 	itx->itx_oid = foid;
 
@@ -472,38 +494,45 @@ zfs_log_symlink(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
 
 static void
 do_zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
-    const char *sname, znode_t *tdzp, const char *dname, znode_t *szp)
+    const char *sname, znode_t *tdzp, const char *dname, znode_t *szp,
+    znode_t *tzp)
 {
 	itx_t *itx;
 	_lr_rename_t *lr;
 	lr_rename_t *lrr;
 	size_t snamesize = strlen(sname) + 1;
 	size_t dnamesize = strlen(dname) + 1;
+	size_t namesend = sizeof (*lrr) + snamesize + dnamesize;
+	uint64_t objs[ZIL_LR_OBJS_MAX] =
+	    { szp->z_id, tzp != NULL ? tzp->z_id : 0 };
 
 	if (zil_replaying(zilog, tx))
 		return;
 
-	itx = zil_itx_create(txtype, sizeof (*lr) + snamesize + dnamesize);
+	itx = zil_itx_create(txtype, ZFS_LOG_OBJS_SIZE(namesend, 2));
 	lrr = (lr_rename_t *)&itx->itx_lr;
 	lr = &lrr->lr_rename;
 	lr->lr_sdoid = sdzp->z_id;
 	lr->lr_tdoid = tdzp->z_id;
 	memcpy(&lrr->lr_data[0], sname, snamesize);
 	memcpy(&lrr->lr_data[snamesize], dname, dnamesize);
+	zfs_log_objs(&lr->lr_common, namesend, objs, 2);
 	itx->itx_oid = szp->z_id;
 
 	zil_itx_assign(zilog, itx, tx);
 }
 
 /*
- * Handles TX_RENAME transactions.
+ * Handles TX_RENAME transactions.  tzp is the object replaced, if any.
  */
 void
 zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
-    const char *sname, znode_t *tdzp, const char *dname, znode_t *szp)
+    const char *sname, znode_t *tdzp, const char *dname, znode_t *szp,
+    znode_t *tzp)
 {
 	txtype |= TX_RENAME;
-	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp);
+	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp,
+	    tzp);
 }
 
 /*
@@ -512,10 +541,11 @@ zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
 void
 zfs_log_rename_exchange(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
     znode_t *sdzp, const char *sname, znode_t *tdzp, const char *dname,
-    znode_t *szp)
+    znode_t *szp, znode_t *tzp)
 {
 	txtype |= TX_RENAME_EXCHANGE;
-	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp);
+	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp,
+	    tzp);
 }
 
 /*
@@ -527,18 +557,21 @@ zfs_log_rename_exchange(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
 void
 zfs_log_rename_whiteout(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
     znode_t *sdzp, const char *sname, znode_t *tdzp, const char *dname,
-    znode_t *szp, znode_t *wzp)
+    znode_t *szp, znode_t *tzp, znode_t *wzp)
 {
 	itx_t *itx;
 	lr_rename_whiteout_t *lr;
 	size_t snamesize = strlen(sname) + 1;
 	size_t dnamesize = strlen(dname) + 1;
+	size_t namesend = sizeof (*lr) + snamesize + dnamesize;
+	uint64_t objs[ZIL_LR_OBJS_MAX] =
+	    { szp->z_id, tzp != NULL ? tzp->z_id : 0 };
 
 	if (zil_replaying(zilog, tx))
 		return;
 
 	txtype |= TX_RENAME_WHITEOUT;
-	itx = zil_itx_create(txtype, sizeof (*lr) + snamesize + dnamesize);
+	itx = zil_itx_create(txtype, ZFS_LOG_OBJS_SIZE(namesend, 2));
 	lr = (lr_rename_whiteout_t *)&itx->itx_lr;
 	lr->lr_rename.lr_sdoid = sdzp->z_id;
 	lr->lr_rename.lr_tdoid = tdzp->z_id;
@@ -569,6 +602,7 @@ zfs_log_rename_whiteout(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
 
 	memcpy(&lr->lr_data[0], sname, snamesize);
 	memcpy(&lr->lr_data[snamesize], dname, dnamesize);
+	zfs_log_objs(&lr->lr_rename.lr_common, namesend, objs, 2);
 	itx->itx_oid = szp->z_id;
 
 	zil_itx_assign(zilog, itx, tx);
