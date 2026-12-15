@@ -373,8 +373,8 @@ int dbuf_hold_impl(struct dnode *dn, uint8_t level, uint64_t blkid,
     const void *tag, dmu_buf_impl_t **dbp);
 
 int dbuf_prefetch_impl(struct dnode *dn, int64_t level, uint64_t blkid,
-    zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
-    void *arg);
+    zio_priority_t prio, arc_flags_t aflags, boolean_t maybe_stale,
+    dbuf_prefetch_fn cb, void *arg);
 int dbuf_prefetch(struct dnode *dn, int64_t level, uint64_t blkid,
     zio_priority_t prio, arc_flags_t aflags);
 int dbuf_prefetch_data(struct dnode *dn, int64_t level, uint64_t blkid,

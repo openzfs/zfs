@@ -920,12 +920,12 @@ dmu_prefetch_by_dnode_impl(dnode_t *dn, int64_t level, uint64_t offset,
 	}
 
 	for (uint64_t i = p.dpp_start; i < p.dpp_end; i++) {
-		(void) dbuf_prefetch_impl(dn, level, i, pri, 0, cb,
+		(void) dbuf_prefetch_impl(dn, level, i, pri, 0, B_TRUE, cb,
 		    (void *)(uintptr_t)blksz1);
 	}
 	for (uint64_t i = p.dpp_start2; i < p.dpp_end2; i++) {
-		(void) dbuf_prefetch_impl(dn, p.dpp_level2, i, pri, 0, cb,
-		    (void *)(uintptr_t)blksz2);
+		(void) dbuf_prefetch_impl(dn, p.dpp_level2, i, pri, 0, B_TRUE,
+		    cb, (void *)(uintptr_t)blksz2);
 	}
 	rw_exit(&dn->dn_struct_rwlock);
 }
@@ -1080,9 +1080,11 @@ dmu_prefetch_stream_by_dnode(dnode_t *dn, uint64_t offset, uint64_t len,
 		} else {
 			uint64_t end = dbuf_whichblock(dn, 0, offset + len - 1);
 			if (start == end) {
+				/* Read-ahead, like the stream below. */
 				if (start_now) {
-					dbuf_prefetch(dn, 0, start,
-					    ZIO_PRIORITY_ASYNC_READ, 0);
+					(void) dbuf_prefetch_impl(dn, 0,
+					    start, ZIO_PRIORITY_ASYNC_READ, 0,
+					    B_FALSE, NULL, NULL);
 				}
 			} else if (
 			    dmu_zfetch_prime(&dn->dn_zfetch, start, end + 1) &&
@@ -1092,7 +1094,8 @@ dmu_prefetch_stream_by_dnode(dnode_t *dn, uint64_t offset, uint64_t len,
 			}
 		}
 	} else if (offset < dn->dn_datablksz && start_now) {
-		dbuf_prefetch(dn, 0, 0, ZIO_PRIORITY_ASYNC_READ, 0);
+		(void) dbuf_prefetch_impl(dn, 0, 0, ZIO_PRIORITY_ASYNC_READ, 0,
+		    B_FALSE, NULL, NULL);
 	}
 	rw_exit(&dn->dn_struct_rwlock);
 }
@@ -1134,7 +1137,7 @@ dmu_prefetch_wait_by_dnode(dnode_t *dn, uint64_t offset, uint64_t len)
 
 	for (uint64_t blk = start; blk < end; blk++) {
 		(void) dbuf_prefetch_impl(dn, 0, blk, ZIO_PRIORITY_ASYNC_READ,
-		    0, dmu_prefetch_done, &dpa);
+		    0, B_TRUE, dmu_prefetch_done, &dpa);
 	}
 
 	rw_exit(&dn->dn_struct_rwlock);

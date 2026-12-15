@@ -728,8 +728,9 @@ prescient:
 
 	int issued = 0;
 	for (int64_t iblk = ipf_start; iblk < ipf_end; iblk++) {
-		issued += dbuf_prefetch(zf->zf_dnode, 1, iblk,
-		    ZIO_PRIORITY_SYNC_READ, ARC_FLAG_PRESCIENT_PREFETCH);
+		issued += dbuf_prefetch_impl(zf->zf_dnode, 1, iblk,
+		    ZIO_PRIORITY_SYNC_READ, ARC_FLAG_PRESCIENT_PREFETCH,
+		    B_FALSE, NULL, NULL);
 	}
 
 	if (!have_lock)
@@ -797,11 +798,11 @@ dmu_zfetch_run(zfetch_t *zf, zstream_t *zs, boolean_t missed,
 	for (int64_t blk = pf_start; blk < pf_end; blk++) {
 		issued += dbuf_prefetch_impl(zf->zf_dnode, 0, blk,
 		    ZIO_PRIORITY_ASYNC_READ, uncached ?
-		    ARC_FLAG_UNCACHED : 0, dmu_zfetch_done, zs);
+		    ARC_FLAG_UNCACHED : 0, B_FALSE, dmu_zfetch_done, zs);
 	}
 	for (int64_t iblk = ipf_start; iblk < ipf_end; iblk++) {
 		issued += dbuf_prefetch_impl(zf->zf_dnode, 1, iblk,
-		    ZIO_PRIORITY_ASYNC_READ, 0, dmu_zfetch_done, zs);
+		    ZIO_PRIORITY_ASYNC_READ, 0, B_FALSE, dmu_zfetch_done, zs);
 	}
 
 	if (!have_lock)

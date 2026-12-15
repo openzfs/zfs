@@ -5132,6 +5132,19 @@ vdev_accessible(vdev_t *vd, zio_t *zio)
 	return (B_TRUE);
 }
 
+/*
+ * Whether a read may repair the bad copies it found with the good data.  Not
+ * if its block pointer may have gone stale (ZIO_FLAG_MAYBE_STALE): the space
+ * may have been freed and reused, so the data that matches the checksum may
+ * be the old block's, and writing it would overwrite the new one.
+ */
+boolean_t
+vdev_read_self_heal_allowed(const zio_t *zio)
+{
+	return (spa_self_heal_allowed(zio->io_spa) &&
+	    !(zio->io_flags & ZIO_FLAG_MAYBE_STALE));
+}
+
 static void
 vdev_get_child_stat(vdev_t *cvd, vdev_stat_t *vs, vdev_stat_t *cvs)
 {

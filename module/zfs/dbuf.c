@@ -3746,10 +3746,19 @@ typedef struct dbuf_prefetch_arg {
 	dnode_t *dpa_dnode; /* The dnode associated with the prefetch */
 	zio_priority_t dpa_prio; /* The priority I/Os should be issued at. */
 	arc_flags_t dpa_aflags; /* Flags to pass to the final prefetch. */
+	boolean_t dpa_maybe_stale; /* see dbuf_prefetch_common() */
 	dbuf_prefetch_fn dpa_cb; /* prefetch completion callback */
 	dbuf_prefetch_data_fn dpa_data_cb; /* or callback with the data */
 	void *dpa_arg; /* prefetch completion arg */
 } dbuf_prefetch_arg_t;
+
+/* The flags of a prefetch's reads. */
+static zio_flag_t
+dbuf_prefetch_zio_flags(const dbuf_prefetch_arg_t *dpa)
+{
+	return (ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE |
+	    (dpa->dpa_maybe_stale ? ZIO_FLAG_MAYBE_STALE : 0));
+}
 
 static void
 dbuf_prefetch_fini(dbuf_prefetch_arg_t *dpa, boolean_t io_done)
@@ -3793,7 +3802,7 @@ dbuf_issue_final_prefetch(dbuf_prefetch_arg_t *dpa, blkptr_t *bp)
 	if (BP_IS_EMBEDDED(bp))
 		return (dbuf_prefetch_fini(dpa, B_FALSE));
 
-	int zio_flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE;
+	zio_flag_t zio_flags = dbuf_prefetch_zio_flags(dpa);
 	arc_flags_t aflags =
 	    dpa->dpa_aflags | ARC_FLAG_NOWAIT | ARC_FLAG_PREFETCH;
 	if (dpa->dpa_data_cb == NULL)
@@ -3909,8 +3918,7 @@ dbuf_prefetch_indirect_done(zio_t *zio, const zbookmark_phys_t *zb,
 		(void) arc_read(NULL, dpa->dpa_spa,
 		    bp, dbuf_prefetch_indirect_done, dpa,
 		    ZIO_PRIORITY_SYNC_READ,
-		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
-		    &iter_aflags, &zb);
+		    dbuf_prefetch_zio_flags(dpa), &iter_aflags, &zb);
 	}
 
 	arc_buf_destroy(abuf, private);
@@ -3922,11 +3930,16 @@ dbuf_prefetch_indirect_done(zio_t *zio, const zbookmark_phys_t *zb,
  * asynchronously.  As a result, this call never blocks waiting for a read to
  * complete. Note that the prefetch might fail if the dataset is encrypted and
  * the encryption key is unmapped before the IO completes.
+ *
+ * maybe_stale marks reads whose block pointers may go stale before they are
+ * issued, so that they don't self-heal (see vdev_read_self_heal_allowed()).
+ * Explicit prefetches set it.  Read-ahead doesn't, though it can also wait in
+ * the queue, so that streaming reads still repair what they find.
  */
 static int
 dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
-    zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
-    dbuf_prefetch_data_fn data_cb, void *arg)
+    zio_priority_t prio, arc_flags_t aflags, boolean_t maybe_stale,
+    dbuf_prefetch_fn cb, dbuf_prefetch_data_fn data_cb, void *arg)
 {
 	blkptr_t bp;
 	int epbs, nlevels, curlevel;
@@ -4031,6 +4044,7 @@ dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
 	dpa->dpa_curlevel = curlevel;
 	dpa->dpa_prio = prio;
 	dpa->dpa_aflags = aflags;
+	dpa->dpa_maybe_stale = maybe_stale;
 	dpa->dpa_spa = dn->dn_objset->os_spa;
 	dpa->dpa_dnode = dn;
 	dpa->dpa_epbs = epbs;
@@ -4066,8 +4080,7 @@ dbuf_prefetch_common(dnode_t *dn, int64_t level, uint64_t blkid,
 		(void) arc_read(NULL, dpa->dpa_spa,
 		    &bp, dbuf_prefetch_indirect_done, dpa,
 		    ZIO_PRIORITY_SYNC_READ,
-		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
-		    &iter_aflags, &zb);
+		    dbuf_prefetch_zio_flags(dpa), &iter_aflags, &zb);
 	}
 	return (1);
 no_issue:
@@ -4080,11 +4093,11 @@ no_issue:
 
 int
 dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
-    zio_priority_t prio, arc_flags_t aflags, dbuf_prefetch_fn cb,
-    void *arg)
+    zio_priority_t prio, arc_flags_t aflags, boolean_t maybe_stale,
+    dbuf_prefetch_fn cb, void *arg)
 {
-	return (dbuf_prefetch_common(dn, level, blkid, prio, aflags, cb,
-	    NULL, arg));
+	return (dbuf_prefetch_common(dn, level, blkid, prio, aflags,
+	    maybe_stale, cb, NULL, arg));
 }
 
 int
@@ -4092,7 +4105,8 @@ dbuf_prefetch(dnode_t *dn, int64_t level, uint64_t blkid, zio_priority_t prio,
     arc_flags_t aflags)
 {
 
-	return (dbuf_prefetch_impl(dn, level, blkid, prio, aflags, NULL, NULL));
+	return (dbuf_prefetch_impl(dn, level, blkid, prio, aflags, B_TRUE,
+	    NULL, NULL));
 }
 
 /*
@@ -4109,8 +4123,8 @@ int
 dbuf_prefetch_data(dnode_t *dn, int64_t level, uint64_t blkid,
     zio_priority_t prio, dbuf_prefetch_data_fn cb, void *arg)
 {
-	return (dbuf_prefetch_common(dn, level, blkid, prio, 0, NULL, cb,
-	    arg));
+	return (dbuf_prefetch_common(dn, level, blkid, prio, 0, B_TRUE, NULL,
+	    cb, arg));
 }
 
 void
@@ -4159,6 +4173,7 @@ dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
 	dpa->dpa_prio = prio;
 	dpa->dpa_spa = dpo->dpo_spa;
 	dpa->dpa_epbs = epbs;
+	dpa->dpa_maybe_stale = B_TRUE;
 
 	/* As DNODE_LEVEL_IS_CACHEABLE() and dnode_level_is_l2cacheable(). */
 	if (dpo->dpo_primary_cache != ZFS_CACHE_ALL &&
@@ -4182,8 +4197,7 @@ dbuf_prefetch_phys(const dbuf_prefetch_os_t *dpo, uint64_t object,
 		SET_BOOKMARK(&zb, dpo->dpo_objset, object, curlevel, curblkid);
 		(void) arc_read(NULL, dpa->dpa_spa,
 		    &bp, dbuf_prefetch_indirect_done, dpa,
-		    ZIO_PRIORITY_SYNC_READ,
-		    ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
+		    ZIO_PRIORITY_SYNC_READ, dbuf_prefetch_zio_flags(dpa),
 		    &iter_aflags, &zb);
 	}
 	return (1);
