@@ -2032,6 +2032,7 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 	uint64_t txg = tx->tx_txg;
 	avl_index_t where;
 	dbuf_dirty_record_t *dr;
+	boolean_t dropped;
 
 	if (!(start_blkid == DMU_SPILL_BLKID || end_blkid == DMU_SPILL_BLKID))
 		end_blkid = MIN(end_blkid, dnode_maxblkid(dn));
@@ -2060,6 +2061,7 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 
 		/* found a level 0 buffer in the range */
 		mutex_enter(&db->db_mtx);
+		dropped = (dbuf_find_dirty_eq(db, txg) != NULL);
 		if (dbuf_undirty(db, tx)) {
 			/* mutex has been dropped and dbuf destroyed */
 			continue;
@@ -2069,6 +2071,21 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 		    db->db_state == DB_NOFILL ||
 		    db->db_state == DB_EVICTING) {
 			ASSERT0P(db->db.db_data);
+			/*
+			 * A read of a NOFILL dbuf with dirty records needs a
+			 * clone at their head (dmu_buf_get_bp_from_dbuf()).
+			 * If dbuf_undirty() dropped this txg's record, an
+			 * older record that is not a clone may be left there,
+			 * and reads would fail with EIO. As UNCACHED, reads
+			 * see the pending free. A NOFILL dbuf with no record
+			 * of this txg may not be dirtied yet (see
+			 * dmu_buf_will_clone_or_dio()) and is left alone.
+			 */
+			if (dropped && db->db_state == DB_NOFILL) {
+				ASSERT0P(dbuf_find_dirty_eq(db, txg));
+				db->db_state = DB_UNCACHED;
+				DTRACE_SET_STATE(db, "freed a cloned block");
+			}
 			mutex_exit(&db->db_mtx);
 			continue;
 		}
