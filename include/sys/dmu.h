@@ -951,6 +951,11 @@ void dmu_prefetch_user(objset_t *os, uint64_t object, int64_t level,
 void dmu_prefetch_by_dnode(dnode_t *dn, int64_t level, uint64_t offset,
 	uint64_t len, enum zio_priority pri);
 void dmu_prefetch_dnode(objset_t *os, uint64_t object, enum zio_priority pri);
+/* Which partly covered blocks dmu_prefetch_edges() may read. */
+#define	DMU_PREFETCH_HEAD	(1 << 0)	/* the first block */
+#define	DMU_PREFETCH_TAIL	(1 << 1)	/* the last block */
+void dmu_prefetch_edges(objset_t *os, uint64_t object, uint64_t offset,
+    uint64_t len, int edges, uint64_t maxblksz, enum zio_priority pri);
 int dmu_prefetch_wait(objset_t *os, uint64_t object, uint64_t offset,
     uint64_t size);
 void dmu_prefetch_stream(objset_t *os, uint64_t object, uint64_t offset,
