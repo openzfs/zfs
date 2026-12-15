@@ -847,7 +847,7 @@ tests = ['fallocate_punch-hole']
 tags = ['functional', 'fallocate']
 
 [tests/functional/fault]
-tests = ['suspend_resume_reexecute']
+tests = ['dataset_zap_read_error', 'suspend_resume_reexecute']
 pre =
 post =
 tags = ['functional', 'fault']

@@ -398,8 +398,7 @@ load_zfeature(objset_t *mos, dsl_dataset_t *ds, spa_feature_t f)
 		    spa_feature_table[f].fi_guid);
 		if (err == 0) {
 			ds->ds_feature[f] = (void *)B_TRUE;
-		} else {
-			ASSERT3U(err, ==, ENOENT);
+		} else if (err == ENOENT) {
 			err = 0;
 		}
 		break;
@@ -410,14 +409,18 @@ load_zfeature(objset_t *mos, dsl_dataset_t *ds, spa_feature_t f)
 		err = zap_length(mos, ds->ds_object,
 		    spa_feature_table[f].fi_guid, &int_size, &num_int);
 		if (err != 0) {
-			ASSERT3U(err, ==, ENOENT);
-			err = 0;
+			if (err == ENOENT)
+				err = 0;
 			break;
 		}
 		ASSERT3U(int_size, ==, sizeof (uint64_t));
 		data = kmem_alloc(int_size * num_int, KM_SLEEP);
-		VERIFY0(zap_lookup(mos, ds->ds_object,
-		    spa_feature_table[f].fi_guid, int_size, num_int, data));
+		err = zap_lookup(mos, ds->ds_object,
+		    spa_feature_table[f].fi_guid, int_size, num_int, data);
+		if (err != 0) {
+			kmem_free(data, int_size * num_int);
+			break;
+		}
 		struct feature_type_uint64_array_arg *ftuaa =
 		    kmem_alloc(sizeof (*ftuaa), KM_SLEEP);
 		ftuaa->length = num_int;
@@ -650,7 +653,7 @@ dsl_dataset_hold_obj(dsl_pool_t *dp, uint64_t dsobj, const void *tag,
 		if (doi.doi_type == DMU_OTN_ZAP_METADATA) {
 			spa_feature_t f;
 
-			for (f = 0; f < SPA_FEATURES; f++) {
+			for (f = 0; err == 0 && f < SPA_FEATURES; f++) {
 				if (!(spa_feature_table[f].fi_flags &
 				    ZFEATURE_FLAG_PER_DATASET))
 					continue;
@@ -660,7 +663,8 @@ dsl_dataset_hold_obj(dsl_pool_t *dp, uint64_t dsobj, const void *tag,
 
 		if (!ds->ds_is_snapshot) {
 			ds->ds_snapname[0] = '\0';
-			if (dsl_dataset_phys(ds)->ds_prev_snap_obj != 0) {
+			if (err == 0 &&
+			    dsl_dataset_phys(ds)->ds_prev_snap_obj != 0) {
 				err = dsl_dataset_hold_obj(dp,
 				    dsl_dataset_phys(ds)->ds_prev_snap_obj,
 				    ds, &ds->ds_prev);
@@ -669,7 +673,7 @@ dsl_dataset_hold_obj(dsl_pool_t *dp, uint64_t dsobj, const void *tag,
 				goto after_dsl_bookmark_fini;
 			err = dsl_bookmark_init_ds(ds);
 		} else {
-			if (zfs_flags & ZFS_DEBUG_SNAPNAMES)
+			if (err == 0 && (zfs_flags & ZFS_DEBUG_SNAPNAMES))
 				err = dsl_dataset_get_snapname(ds);
 			if (err == 0 &&
 			    dsl_dataset_phys(ds)->ds_userrefs_obj != 0) {
@@ -694,22 +698,39 @@ dsl_dataset_hold_obj(dsl_pool_t *dp, uint64_t dsobj, const void *tag,
 		}
 
 		if (err == 0 && ds->ds_dir->dd_crypto_obj != 0 &&
-		    ds->ds_is_snapshot &&
-		    zap_contains(mos, dsobj, DS_FIELD_IVSET_GUID) != 0) {
-			dp->dp_spa->spa_errata =
-			    ZPOOL_ERRATA_ZOL_8308_ENCRYPTION;
+		    ds->ds_is_snapshot) {
+			/*
+			 * A snapshot that has no IVSET guid was created by
+			 * code that has errata 8308.  Any other error means
+			 * that the dataset's ZAP can't be read.
+			 */
+			int zerr = ENOENT;
+			if (doi.doi_type == DMU_OTN_ZAP_METADATA)
+				zerr = zap_contains(mos, dsobj,
+				    DS_FIELD_IVSET_GUID);
+			if (zerr == ENOENT) {
+				dp->dp_spa->spa_errata =
+				    ZPOOL_ERRATA_ZOL_8308_ENCRYPTION;
+			} else {
+				err = zerr;
+			}
 		}
 
 		if (err == 0) {
 			err = dsl_deadlist_open(&ds->ds_deadlist,
 			    mos, dsl_dataset_phys(ds)->ds_deadlist_obj);
 		}
-		if (err == 0) {
-			uint64_t remap_deadlist_obj =
-			    dsl_dataset_get_remap_deadlist_object(ds);
-			if (remap_deadlist_obj != 0) {
+		if (err == 0 && doi.doi_type == DMU_OTN_ZAP_METADATA) {
+			uint64_t remap_deadlist_obj;
+
+			err = zap_lookup(mos, dsobj, DS_FIELD_REMAP_DEADLIST,
+			    sizeof (remap_deadlist_obj), 1,
+			    &remap_deadlist_obj);
+			if (err == 0) {
 				err = dsl_deadlist_open(&ds->ds_remap_deadlist,
 				    mos, remap_deadlist_obj);
+			} else if (err == ENOENT) {
+				err = 0;
 			}
 		}
 
