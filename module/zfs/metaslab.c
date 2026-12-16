@@ -3735,16 +3735,14 @@ metaslab_activate(metaslab_t *msp, int allocator, uint64_t activation_weight)
 	}
 
 	/*
-	 * If the metaslab has literally 0 space, it will have weight 0. In
+	 * Weight 0 means there's at most a tiny amount of free space. In
 	 * that case, don't bother activating it. This can happen if the
 	 * metaslab had space during find_valid_metaslab, but another thread
 	 * loaded it and used all that space while we were waiting to grab the
-	 * lock.
+	 * lock. It may have unalloc'd some space too.
 	 */
-	if (msp->ms_weight == 0) {
-		ASSERT0(zfs_range_tree_space(msp->ms_allocatable));
+	if (msp->ms_weight == 0)
 		return (SET_ERROR(ENOSPC));
-	}
 
 	if ((error = metaslab_activate_allocator(msp->ms_group, msp,
 	    allocator, activation_weight)) != 0) {
