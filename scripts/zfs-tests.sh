@@ -245,8 +245,8 @@ declare -A testdb=(["mmp"]=1226 ["fault"]=908 ["events"]=774 ["raidz"]=712
 ["zpool_labelclear"]=1 ["zpool_remove"]=1 ["zpool_sync"]=1 ["append"]=0
 ["chattr"]=0 ["crypto"]=0 ["devices"]=0 ["dos_attributes"]=0 ["exec"]=0
 ["getfsuuid"]=0 ["hkdf"]=0 ["json"]=0 ["large_files"]=0 ["lease"]=0
-["libzfs"]=0 ["longname"]=0 ["lua_core"]=0 ["nestedfs"]=0 ["poolversion"]=0
-["posix"]=0 ["posix-sa"]=0 ["renameat2"]=0 ["rootpool"]=0
+["libtest"]=0 ["libzfs"]=0 ["longname"]=0 ["lua_core"]=0 ["nestedfs"]=0
+["poolversion"]=0 ["posix"]=0 ["posix-sa"]=0 ["renameat2"]=0 ["rootpool"]=0
 ["send_xdr_encoding"]=0 ["simd"]=0 ["stat"]=0 ["suid"]=0 ["tmpfile"]=0
 ["uncached"]=0 ["unlink"]=0 ["vdev_disk"]=0 ["zfs_ids_to_path"]=0
 ["zfs_jail"]=0 ["zfs_program"]=0 ["zfs_promote"]=0 ["zfs_reservation"]=0
