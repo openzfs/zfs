@@ -1289,7 +1289,6 @@ zpl_ioctl_rewrite(struct file *filp, void __user *arg)
 	return (err);
 }
 
-#ifndef HAVE_SUPER_SET_UUID
 /*
  * Linux 6.9 added FS_IOC_GETFSUUID, together with super_set_uuid(), and
  * serves the ioctl in the VFS, from sb->s_uuid, before it calls the
@@ -1297,6 +1296,11 @@ zpl_ioctl_rewrite(struct file *filp, void __user *arg)
  * ioctl itself, from the same field, which zfs_domount() sets, unless
  * the field is null (zfs_sb_uuid=0).  The headers of those kernels do
  * not have the definitions, so supply them here.
+ *
+ * super_set_uuid() alone does not mean the VFS serves the ioctl: stable
+ * kernels (6.6.y, and Ubuntu 24.04's 6.8.0-150 and later) backported
+ * super_set_uuid() without the VFS handler.  So keep the handler on all
+ * kernels.  Where the VFS serves the ioctl, it is never called.
  *
  * The handler covers the files and directories of the filesystem.  The
  * .zfs control directory has its own file operations without an ioctl
@@ -1329,7 +1333,6 @@ zpl_ioctl_getfsuuid(struct file *filp, void __user *arg)
 
 	return (0);
 }
-#endif /* !HAVE_SUPER_SET_UUID */
 
 static long
 zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -1337,10 +1340,8 @@ zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case FS_IOC_GETVERSION:
 		return (zpl_ioctl_getversion(filp, (void *)arg));
-#ifndef HAVE_SUPER_SET_UUID
 	case FS_IOC_GETFSUUID:
 		return (zpl_ioctl_getfsuuid(filp, (void *)arg));
-#endif
 	case FS_IOC_GETFLAGS:
 		return (zpl_ioctl_getflags(filp, (void *)arg));
 	case FS_IOC_SETFLAGS:
@@ -1384,10 +1385,8 @@ zpl_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	/* struct fsxattr has the same layout in 32-bit and 64-bit mode. */
 	case ZFS_IOC_FSGETXATTR:
 	case ZFS_IOC_FSSETXATTR:
-#ifndef HAVE_SUPER_SET_UUID
 	case FS_IOC_GETFSUUID:
 		/* The ioctl is the same in 32-bit and 64-bit mode. */
-#endif
 		break;
 	default:
 		return (-ENOTTY);
