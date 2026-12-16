@@ -2079,8 +2079,12 @@ recv_check_drr_object(const struct drr_object *drro, spa_t *spa,
 		    "DMU_BACKUP_FEATURE_LARGE_BLOCKS", drro->drr_blksz));
 	}
 
-	/* checksum algorithm must be within ZIO_CHECKSUM_FUNCTIONS */
-	if (drro->drr_checksumtype >= ZIO_CHECKSUM_FUNCTIONS) {
+	/*
+	 * Only legacy checksum and compression functions may be set on an
+	 * object.  Some newer ones need a pool feature, which the object's
+	 * first block would activate, failing a VERIFY if it is disabled.
+	 */
+	if (drro->drr_checksumtype >= ZIO_CHECKSUM_LEGACY_FUNCTIONS) {
 		return (recv_check_fail(EINVAL, errbuf, errbuflen,
 		    "DRR_OBJECT has invalid checksum type %u",
 		    drro->drr_checksumtype));
@@ -2089,7 +2093,7 @@ recv_check_drr_object(const struct drr_object *drro, spa_t *spa,
 	/*
 	 * drr_compress is from the object, not a stream payload encoding
 	 */
-	if (drro->drr_compress >= ZIO_COMPRESS_FUNCTIONS) {
+	if (drro->drr_compress >= ZIO_COMPRESS_LEGACY_FUNCTIONS) {
 		return (recv_check_fail(EINVAL, errbuf, errbuflen,
 		    "DRR_OBJECT has invalid compression type %u",
 		    drro->drr_compress));
