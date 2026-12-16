@@ -79,7 +79,7 @@ jobs:
 
     - name: Install dependencies
       run: |
-        .github/workflows/scripts/qemu-3-deps.sh --poweroff ${{ matrix.os }}
+        .github/workflows/scripts/qemu-3-deps.sh --mitigations --poweroff ${{ matrix.os }}
 
     - name: Build modules or Test repo
       run: |
