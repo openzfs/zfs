@@ -1826,12 +1826,16 @@ dnode_try_claim(objset_t *os, uint64_t object, int slots)
 }
 
 /*
- * Test if the dnode is dirty, or carrying uncommitted records.
+ * Test if the dnode has been counted dirty in any txg.
  *
  * dn_dirtycnt is the number of txgs this dnode is dirty on. It's incremented
  * in dnode_setdirty() the first time the dnode is dirtied on a txg, and
  * decremented in either dnode_rele_task() or userquota_updates_task() when the
  * txg is synced out.
+ *
+ * A buffer's first dirtier counts the dnode only when it reaches
+ * dnode_setdirty(), so a caller that must not miss a change has to hold off
+ * writers, as the ZPL does with a range lock.
  */
 boolean_t
 dnode_is_dirty(dnode_t *dn)
@@ -1890,8 +1894,6 @@ dnode_setdirty(dnode_t *dn, dmu_tx_t *tx)
 
 	multilist_sublist_insert_head(mls, dn);
 
-	multilist_sublist_unlock(mls);
-
 	/*
 	 * The dnode maintains a hold on its containing dbuf as
 	 * long as there are holds on it.  Each instantiated child
@@ -1900,12 +1902,17 @@ dnode_setdirty(dnode_t *dn, dmu_tx_t *tx)
 	 * containing dbuf. We add a "dirty hold" here so that the
 	 * dnode will hang around after we finish processing its
 	 * children.
+	 *
+	 * Count the dnode before unlocking the list, since another dirtier
+	 * in this txg returns as soon as it finds the dnode there.
 	 */
 	mutex_enter(&dn->dn_mtx);
 	VERIFY(dnode_add_ref_locked(dn, (void *)(uintptr_t)tx->tx_txg));
 	dn->dn_dirtycnt++;
 	ASSERT3U(dn->dn_dirtycnt, <=, 3);
 	mutex_exit(&dn->dn_mtx);
+
+	multilist_sublist_unlock(mls);
 
 	(void) dbuf_dirty(dn->dn_dbuf, tx);
 
