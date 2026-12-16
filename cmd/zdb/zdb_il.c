@@ -92,9 +92,14 @@ zil_prt_rec_remove(zilog_t *zilog, int txtype, const void *arg)
 {
 	(void) zilog, (void) txtype;
 	const lr_remove_t *lr = arg;
+	uint64_t objs[ZIL_LR_OBJS_MAX];
 
 	(void) printf("%sdoid %llu, name %s\n", tab_prefix,
 	    (u_longlong_t)lr->lr_doid, (const char *)&lr->lr_data[0]);
+	if (zil_lr_objs(arg, objs) == 1) {
+		(void) printf("%sobj %llu\n", tab_prefix,
+		    (u_longlong_t)objs[0]);
+	}
 }
 
 static void
@@ -116,10 +121,15 @@ zil_prt_rec_rename(zilog_t *zilog, int txtype, const void *arg)
 	const _lr_rename_t *lr = &lrr->lr_rename;
 	const char *snm = (const char *)&lrr->lr_data[0];
 	const char *tnm = (const char *)&lrr->lr_data[strlen(snm) + 1];
+	uint64_t objs[ZIL_LR_OBJS_MAX];
 
 	(void) printf("%ssdoid %llu, tdoid %llu\n", tab_prefix,
 	    (u_longlong_t)lr->lr_sdoid, (u_longlong_t)lr->lr_tdoid);
 	(void) printf("%ssrc %s tgt %s\n", tab_prefix, snm, tnm);
+	if (zil_lr_objs(arg, objs) == 2) {
+		(void) printf("%ssobj %llu, tobj %llu\n", tab_prefix,
+		    (u_longlong_t)objs[0], (u_longlong_t)objs[1]);
+	}
 	switch (txtype) {
 	case TX_RENAME_EXCHANGE:
 		(void) printf("%sflags RENAME_EXCHANGE\n", tab_prefix);

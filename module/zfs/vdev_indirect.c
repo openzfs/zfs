@@ -1524,7 +1524,7 @@ vdev_indirect_repair(zio_t *zio)
 	indirect_vsd_t *iv = zio->io_vsd;
 	const blkptr_t *bp = zio->io_bp;
 
-	if (!spa_self_heal_allowed(zio->io_spa))
+	if (!vdev_read_self_heal_allowed(zio))
 		return;
 
 	enum zio_checksum checksum = (bp == NULL ? zio->io_prop.zp_checksum :

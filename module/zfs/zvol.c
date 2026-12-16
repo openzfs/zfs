@@ -979,6 +979,120 @@ zil_replay_func_t *const zvol_replay_vector[TX_MAX_TYPE] = {
 };
 
 /*
+ * Prefetching what replaying each record will read, before replay starts;
+ * see zil_replay().  These parse records as the replay functions above do,
+ * don't wait for I/O, and return a rough upper estimate of what they read.
+ */
+static uint64_t
+zvol_prefetch_write(void *arg, const lr_t *lr)
+{
+	zvol_state_t *zv = arg;
+	const lr_write_t *lrw = (const lr_write_t *)lr;
+	int edges = DMU_PREFETCH_HEAD | DMU_PREFETCH_TAIL;
+	uint64_t offset;
+	uint64_t length;
+	uint64_t size;
+
+	if (lr->lrc_reclen < sizeof (lr_write_t))
+		return (0);
+	offset = lrw->lr_offset;
+	length = lrw->lr_length;
+	/*
+	 * A write logged in pieces is replayed whole, so only its first
+	 * piece's first block and its last piece's last block are partly
+	 * covered.
+	 */
+	if (lrw->lr_flags & LR_WRITE_CONT)
+		edges &= ~DMU_PREFETCH_HEAD;
+	if (lrw->lr_flags & LR_WRITE_MORE)
+		edges &= ~DMU_PREFETCH_TAIL;
+	/* A dmu_sync() block written whole, as zvol_replay_write() does. */
+	if (lr->lrc_reclen == sizeof (lr_write_t)) {
+		uint64_t blocksize = BP_GET_LSIZE(&lrw->lr_blkptr);
+		if (blocksize != 0 && length < blocksize) {
+			offset -= offset % blocksize;
+			length = blocksize;
+		}
+	}
+	size = zil_replay_prime_range(zv->zv_zilog, ZVOL_OBJ, offset, length,
+	    zv->zv_volblocksize, B_TRUE);
+	if (size != 0) {
+		dmu_prefetch_edges(zv->zv_objset, ZVOL_OBJ, offset, length,
+		    edges, 0, ZIO_PRIORITY_SYNC_READ);
+	}
+	return (size);
+}
+
+static uint64_t
+zvol_prefetch_truncate(void *arg, const lr_t *lr)
+{
+	zvol_state_t *zv = arg;
+	const lr_truncate_t *lrt = (const lr_truncate_t *)lr;
+
+	/* Unlike in a file system, a length of zero frees nothing. */
+	if (lr->lrc_reclen < sizeof (lr_truncate_t) || lrt->lr_length == 0)
+		return (0);
+	uint64_t size = zil_replay_prime_range(zv->zv_zilog, ZVOL_OBJ,
+	    lrt->lr_offset, lrt->lr_length, zv->zv_volblocksize, B_TRUE);
+	if (size != 0) {
+		dmu_prefetch_edges(zv->zv_objset, ZVOL_OBJ, lrt->lr_offset,
+		    lrt->lr_length, DMU_PREFETCH_HEAD | DMU_PREFETCH_TAIL, 0,
+		    ZIO_PRIORITY_SYNC_READ);
+	}
+	return (size);
+}
+
+static uint64_t
+zvol_prefetch_clone_range(void *arg, const lr_t *lr)
+{
+	zvol_state_t *zv = arg;
+	const lr_clone_range_t *lrc = (const lr_clone_range_t *)lr;
+
+	if (lr->lrc_reclen < sizeof (lr_clone_range_t))
+		return (0);
+	/* Cloning replaces whole blocks, so read only indirects. */
+	uint64_t size = zil_replay_prime_range(zv->zv_zilog, ZVOL_OBJ,
+	    lrc->lr_offset, lrc->lr_length, zv->zv_volblocksize, B_FALSE);
+	if (size != 0) {
+		dmu_prefetch(zv->zv_objset, ZVOL_OBJ, 1, lrc->lr_offset,
+		    lrc->lr_length, ZIO_PRIORITY_SYNC_READ);
+	}
+	return (size);
+}
+
+/*
+ * Callback vectors for prefetching what replaying records reads, for the
+ * records zvol_replay_vector replays.
+ */
+zil_prefetch_func_t *const zvol_prefetch_vector[TX_MAX_TYPE] = {
+	NULL,			/* no such transaction type */
+	NULL,			/* TX_CREATE */
+	NULL,			/* TX_MKDIR */
+	NULL,			/* TX_MKXATTR */
+	NULL,			/* TX_SYMLINK */
+	NULL,			/* TX_REMOVE */
+	NULL,			/* TX_RMDIR */
+	NULL,			/* TX_LINK */
+	NULL,			/* TX_RENAME */
+	zvol_prefetch_write,	/* TX_WRITE */
+	zvol_prefetch_truncate,	/* TX_TRUNCATE */
+	NULL,			/* TX_SETATTR */
+	NULL,			/* TX_ACL_V0 */
+	NULL,			/* TX_ACL */
+	NULL,			/* TX_CREATE_ACL */
+	NULL,			/* TX_CREATE_ATTR */
+	NULL,			/* TX_CREATE_ACL_ATTR */
+	NULL,			/* TX_MKDIR_ACL */
+	NULL,			/* TX_MKDIR_ATTR */
+	NULL,			/* TX_MKDIR_ACL_ATTR */
+	NULL,			/* TX_WRITE2 */
+	NULL,			/* TX_SETSAXATTR */
+	NULL,			/* TX_RENAME_EXCHANGE */
+	NULL,			/* TX_RENAME_WHITEOUT */
+	zvol_prefetch_clone_range,	/* TX_CLONE_RANGE */
+};
+
+/*
  * zvol_log_write() handles TX_WRITE transactions.
  */
 void

@@ -236,6 +236,7 @@ struct zilog {
 	uint64_t	zl_lwb_inflight[TXG_SIZE]; /* io issued, but not done */
 	kcondvar_t	zl_lwb_io_cv;	/* signal when the flush is done */
 	uint64_t	zl_lwb_max_issued_txg; /* max txg when lwb io issued */
+	uint64_t	*zl_prime_recent; /* see zil_replay_prime_new() */
 
 	/*
 	 * Max block size for this ZIL.  Note that this can not be changed

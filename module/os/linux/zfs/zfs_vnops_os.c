@@ -1218,7 +1218,7 @@ top:
 	txtype = TX_REMOVE;
 	if (flags & FIGNORECASE)
 		txtype |= TX_CI;
-	zfs_log_remove(zilog, tx, txtype, dzp, name, obj, unlinked);
+	zfs_log_remove(zilog, tx, txtype, dzp, name, obj, obj, unlinked);
 
 	dmu_tx_commit(tx);
 out:
@@ -1558,8 +1558,8 @@ top:
 		uint64_t txtype = TX_RMDIR;
 		if (flags & FIGNORECASE)
 			txtype |= TX_CI;
-		zfs_log_remove(zilog, tx, txtype, dzp, name, ZFS_NO_OBJECT,
-		    B_FALSE);
+		zfs_log_remove(zilog, tx, txtype, dzp, name, zp->z_id,
+		    ZFS_NO_OBJECT, B_FALSE);
 	}
 
 	dmu_tx_commit(tx);
@@ -3319,17 +3319,17 @@ top:
 	case RENAME_EXCHANGE:
 		zfs_log_rename_exchange(zilog, tx,
 		    (flags & FIGNORECASE ? TX_CI : 0), sdzp, sdl->dl_name,
-		    tdzp, tdl->dl_name, szp);
+		    tdzp, tdl->dl_name, szp, tzp);
 		break;
 	case RENAME_WHITEOUT:
 		zfs_log_rename_whiteout(zilog, tx,
 		    (flags & FIGNORECASE ? TX_CI : 0), sdzp, sdl->dl_name,
-		    tdzp, tdl->dl_name, szp, wzp);
+		    tdzp, tdl->dl_name, szp, tzp, wzp);
 		break;
 	default:
 		ASSERT0(rflags & ~RENAME_NOREPLACE);
 		zfs_log_rename(zilog, tx, (flags & FIGNORECASE ? TX_CI : 0),
-		    sdzp, sdl->dl_name, tdzp, tdl->dl_name, szp);
+		    sdzp, sdl->dl_name, tdzp, tdl->dl_name, szp, tzp);
 		break;
 	}
 
