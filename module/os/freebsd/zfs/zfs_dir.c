@@ -657,6 +657,18 @@ zfs_link_create(znode_t *dzp, const char *name, znode_t *zp, dmu_tx_t *tx,
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL,
 	    &dzp->z_pflags, sizeof (dzp->z_pflags));
 	zfs_tstamp_update_setup(dzp, CONTENT_MODIFIED, mtime, ctime);
+	if (flag & ZNEW) {
+		/*
+		 * Give the directory the new object's creation time, which
+		 * zfs_mknode() also used for the object's ctime. ZIL replay
+		 * recreates the object with the creation time from its log
+		 * record, so the directory gets the same times again.
+		 */
+		VERIFY0(sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs), ctime,
+		    sizeof (uint64_t) * 2));
+		mtime[0] = ctime[0];
+		mtime[1] = ctime[1];
+	}
 	ZFS_PERSIST_SEQ(dzp, bulk, count);
 	ASSERT3S(count, <=, ARRAY_SIZE(bulk));
 	error = sa_bulk_update(dzp->z_sa_hdl, bulk, count, tx);
