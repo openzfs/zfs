@@ -4223,6 +4223,45 @@ spa_ld_activity_result(spa_t *spa, int error, const char *state)
 
 
 /*
+ * The activity check and the claim wait for several MMP intervals.  When
+ * called from spa_load() the namespace lock is held, and holding it that
+ * long serializes the import of every multihost pool and blocks every
+ * other pool operation on the host.  Drop the lock around the waits, the
+ * same way spa_load_impl() drops it later in the load.  Setting
+ * spa_load_thread keeps the pool busy, so spa_lookup() waits for it and
+ * no other thread can open, export or destroy it in the meantime.  Any
+ * other import of the same pool fails because its guid is already in
+ * the namespace.
+ *
+ * Returns B_TRUE if the lock was dropped and must be retaken with
+ * spa_activity_check_relock().
+ */
+static boolean_t
+spa_activity_check_unlock(spa_t *spa)
+{
+	if (!spa_namespace_held())
+		return (B_FALSE);
+
+	ASSERT0P(spa->spa_load_thread);
+	spa->spa_load_thread = curthread;
+	spa_namespace_exit(FTAG);
+
+	return (B_TRUE);
+}
+
+static void
+spa_activity_check_relock(spa_t *spa, boolean_t unlocked)
+{
+	if (!unlocked)
+		return;
+
+	spa_namespace_enter(FTAG);
+	ASSERT3P(spa->spa_load_thread, ==, curthread);
+	spa->spa_load_thread = NULL;
+	spa_namespace_broadcast();
+}
+
+/*
  * Remote host activity check.  Performed during tryimport when the pool
  * has passed on the basic sanity check and is open read-only.
  *
@@ -4238,6 +4277,7 @@ spa_activity_check_tryimport(spa_t *spa, uberblock_t *spa_ub,
 	kcondvar_t cv;
 	kmutex_t mtx;
 	int error = 0;
+	boolean_t unlocked = spa_activity_check_unlock(spa);
 
 	cv_init(&cv, NULL, CV_DEFAULT, NULL);
 	mutex_init(&mtx, NULL, MUTEX_DEFAULT, NULL);
@@ -4312,6 +4352,7 @@ spa_activity_check_tryimport(spa_t *spa, uberblock_t *spa_ub,
 	mutex_exit(&mtx);
 	mutex_destroy(&mtx);
 	cv_destroy(&cv);
+	spa_activity_check_relock(spa, unlocked);
 
 	if (mmp_label)
 		nvlist_free(mmp_label);
@@ -4347,6 +4388,7 @@ spa_activity_check_claim(spa_t *spa)
 	kcondvar_t cv;
 	kmutex_t mtx;
 	int error = 0;
+	boolean_t unlocked = spa_activity_check_unlock(spa);
 
 	cv_init(&cv, NULL, CV_DEFAULT, NULL);
 	mutex_init(&mtx, NULL, MUTEX_DEFAULT, NULL);
@@ -4498,6 +4540,7 @@ out:
 	mutex_exit(&mtx);
 	mutex_destroy(&mtx);
 	cv_destroy(&cv);
+	spa_activity_check_relock(spa, unlocked);
 
 	return (error);
 }
