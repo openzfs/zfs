@@ -29,20 +29,21 @@
 # 1. Create a pool with one vdev and do some writes on it.
 # 2. Add a new vdev to the pool and start the removal of
 #    the first vdev.
-# 3. Cancel the removal after some segments have been copied
-#    over to the new vdev.
+# 3. Hold the removal before its first copy with 'zinject -A
+#    pause', and cancel it.
 # 4. Run zdb to ensure the on-disk state of the pool is ok.
 #
 
 function cleanup
 {
-	#
-	# Reset tunable.
-	#
-	log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 0
+	[[ -n $id ]] && zinject -c $id
 	default_cleanup_noexit
 }
 log_onexit cleanup
+
+verify_inject_points
+
+typeset id
 
 SAMPLEFILE=/$TESTDIR/00
 
@@ -67,12 +68,14 @@ log_must zpool add -f $TESTPOOL $NOTREMOVEDISK
 #
 # Block removal.
 #
-log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 1
+id=$(zinject -q -n vdev_removal:copy -A pause $TESTPOOL)
+log_must test -n "$id"
 
 #
-# Start removal.
+# Start removal, and wait until it is held before its first copy.
 #
 log_must zpool remove $TESTPOOL $REMOVEDISK
+log_must wait_inject_point $id
 
 #
 # Only for debugging purposes in test logs.

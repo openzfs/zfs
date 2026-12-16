@@ -24,11 +24,11 @@
 #
 # STRATEGY:
 # 1. Create a pool with two disks and some data.
-# 2. Modify a tunable to make sure removal doesn't make any progress.
+# 2. Hold the removal before its first copy with 'zinject -A pause'.
 # 3. Start removing one of the disks.
 # 4. Start 'zpool wait'.
 # 5. Sleep for a few seconds and check that the process is actually waiting.
-# 6. Modify tunable to allow removal to complete.
+# 6. Clear the handler to allow removal to complete.
 # 7. Monitor the waiting process to make sure it returns neither too soon nor
 #    too late.
 # 8. Repeat 1-7, except using the '-w' flag for 'zpool remove' instead of using
@@ -38,7 +38,7 @@
 function cleanup
 {
 	kill_if_running $pid
-	log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 0
+	[[ -n $id ]] && zinject -c $id
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
 }
 
@@ -50,27 +50,27 @@ function do_test
 	log_must dd if=/dev/urandom of="/$TESTPOOL/testfile" bs=1k count=16k
 
 	# Start removal, but don't allow it to make any progress at first
-	log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 1
+	id=$(zinject -q -n vdev_removal:copy -A pause $TESTPOOL)
+	log_must test -n "$id"
 
 	if $use_flag; then
 		log_bkgrnd zpool remove -w $TESTPOOL $DISK1
 		pid=$!
 
-		while ! is_pool_removing $TESTPOOL && proc_exists $pid; do
-			log_must sleep .5
-		done
 	else
 		log_must zpool remove $TESTPOOL $DISK1
 		log_bkgrnd zpool wait -t remove $TESTPOOL
 		pid=$!
 	fi
+	log_must wait_inject_point $id
 
 	# Make sure the 'zpool wait' is actually waiting
 	log_must sleep 3
 	proc_must_exist $pid
 
 	# Unpause removal, and wait for it to finish
-	log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 0
+	log_must zinject -c $id
+	id=""
 	check_while_waiting $pid "is_pool_removing $TESTPOOL"
 
 	log_must zpool destroy $TESTPOOL
@@ -78,7 +78,9 @@ function do_test
 
 log_onexit cleanup
 
-typeset pid
+verify_inject_points
+
+typeset pid id
 
 do_test true
 do_test false
