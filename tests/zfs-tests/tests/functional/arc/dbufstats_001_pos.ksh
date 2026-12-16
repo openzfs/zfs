@@ -24,33 +24,56 @@
 # dbufs kstat.
 #
 # STRATEGY:
-# 1. Generate a file with random data in it
-# 2. Store output from dbufs kstat
-# 3. Store output from dbufstats kstat
-# 4. Compare stats presented in dbufstats with stat generated using
+# 1. Create child filesystems with a user property each, so the dbuf
+#    metadata cache holds more dbufs than the comparison tolerance
+# 2. Generate a file with random data in it
+# 3. Store output from dbufs kstat
+# 4. Store output from dbufstats kstat
+# 5. Compare stats presented in dbufstats with stat generated using
 #    dbufstat and the dbufs kstat output
+#
+# The dbufs kstat's "dbc" column is set for a dbuf in either the dbuf
+# cache or the dbuf metadata cache.  cache_count and cache_level_N count
+# only the dbuf cache, and metadata_cache_count counts the metadata
+# cache, which holds MOS dbufs (DSL ZAPs, vdev ZAPs and the like) for as
+# long as the pool is imported.  So a level's dbc=1 count is its
+# cache_level_N plus the metadata cache dbufs at that level, and all
+# levels together add up to cache_count plus metadata_cache_count.
 #
 
 DBUFSTATS_FILE=$(mktemp -t dbufstats.out.XXXXXX)
 DBUFS_FILE=$(mktemp -t dbufs.out.XXXXXX)
+TOLERANCE=15
+NUM_FS=8
 
 function cleanup
 {
+	typeset -i i
+	for ((i = 1; i <= NUM_FS; i++)); do
+		datasetexists $TESTPOOL/$TESTFS/fs$i && \
+		    destroy_dataset $TESTPOOL/$TESTFS/fs$i
+	done
 	log_must rm -f $TESTDIR/file $DBUFS_FILE $DBUFSTATS_FILE
 }
 
-function testdbufstat # stat_name dbufstat_filter
+function dbufstats_value # stat_name
 {
-        name=$1
-        filter=""
+	grep "^$1 " "$DBUFSTATS_FILE" | cut -f2 -d' '
+}
 
-        [[ -n "$2" ]] && filter="-F $2"
+function dbufs_count # [dbufstat_filter]
+{
+	if [[ -n "$1" ]]; then
+		dbufstat -bxn -i "$DBUFS_FILE" -F "$1" | wc -l
+	else
+		dbufstat -bxn -i "$DBUFS_FILE" | wc -l
+	fi
+}
 
-	from_dbufstat=$(grep "^$name " "$DBUFSTATS_FILE" | cut -f2 -d' ')
-	from_dbufs=$(dbufstat -bxn -i "$DBUFS_FILE" "$filter" | wc -l)
-
-	within_tolerance $from_dbufstat $from_dbufs 15 \
-	    || log_fail "Stat $name exceeded tolerance"
+function check_tolerance # name from_dbufstats from_dbufs
+{
+	within_tolerance $2 $3 $TOLERANCE || \
+	    log_fail "Stat $1 exceeded tolerance"
 }
 
 verify_runnable "both"
@@ -59,17 +82,46 @@ log_assert "dbufstats produces correct statistics"
 
 log_onexit cleanup
 
+typeset -i i
+for ((i = 1; i <= NUM_FS; i++)); do
+	log_must zfs create -o dbufstats:fs=$i $TESTPOOL/$TESTFS/fs$i
+done
 log_must file_write -o create -f "$TESTDIR/file" -b 1048576 -c 20 -d R
 sync_all_pools
 
 log_must eval "kstat dbufs > $DBUFS_FILE"
 log_must eval "kstat -g dbufstats > $DBUFSTATS_FILE"
 
-for level in {0..11}; do
-	testdbufstat "cache_level_$level" "dbc=1,level=$level"
-done
+metadata_count=$(dbufstats_value metadata_cache_count)
+log_note "metadata_cache_count is $metadata_count"
+(( metadata_count > TOLERANCE )) || \
+    log_fail "metadata_cache_count $metadata_count, expected > $TOLERANCE"
 
-testdbufstat "cache_count" "dbc=1"
-testdbufstat "hash_elements" ""
+#
+# A level's dbc=1 dbufs beyond cache_level_N are metadata cache dbufs:
+# between zero and metadata_cache_count at each level, and adding up to
+# metadata_cache_count over all levels.
+#
+typeset -i levels_sum=0
+typeset -i extra_sum=0
+for level in {0..11}; do
+	from_dbufstats=$(dbufstats_value cache_level_$level)
+	from_dbufs=$(dbufs_count "dbc=1,level=$level")
+	extra=$((from_dbufs - from_dbufstats))
+	log_note "level $level: cache_level_$level $from_dbufstats," \
+	    "dbc=1 $from_dbufs, metadata cache $extra"
+	(( extra >= -TOLERANCE && extra <= metadata_count + TOLERANCE )) || \
+	    log_fail "Stat cache_level_$level exceeded tolerance"
+	levels_sum=$((levels_sum + from_dbufstats))
+	extra_sum=$((extra_sum + extra))
+done
+check_tolerance "metadata_cache_count (levels)" $metadata_count $extra_sum
+
+cache_count=$(dbufstats_value cache_count)
+check_tolerance "cache_count (levels)" $cache_count $levels_sum
+check_tolerance "cache_count + metadata_cache_count" \
+    $((cache_count + metadata_count)) $(dbufs_count "dbc=1")
+check_tolerance "hash_elements" $(dbufstats_value hash_elements) \
+    $(dbufs_count)
 
 log_pass "dbufstats produces correct statistics passed"
