@@ -1639,19 +1639,26 @@ This property can also be referred to by its shortened column name,
 .Sy rdonly .
 .It Sy recordsize Ns = Ns Ar size
 Specifies a suggested block size for files in the file system.
-This property is designed solely for use with database workloads that access
-files in fixed-size records.
-ZFS automatically tunes block sizes according to internal algorithms optimized
-for typical access patterns.
+The default is 128 KiB.
+ZFS does not automatically tune this value: files are written in blocks
+of up to
+.Sy recordsize ,
+with smaller blocks used for small files and for the tail of a file.
 .Pp
-For databases that create very large files but access them in small random
-chunks, these algorithms may be suboptimal.
-Specifying a
+A larger
 .Sy recordsize
-greater than or equal to the record size of the database can result in
-significant performance gains.
-Use of this property for general purpose file systems is strongly discouraged,
-and may adversely affect performance.
+can improve compression ratios and reduce the number of I/O operations
+for large sequential workloads, at the cost of more read and write
+amplification for small random access.
+A smaller
+.Sy recordsize
+suits workloads that access files in small fixed-size records, such as
+databases: specifying a
+.Sy recordsize
+close to the record size of the database avoids reading and rewriting
+data the application did not touch.
+Changing this property for general purpose file systems without
+measuring the workload may adversely affect performance.
 .Pp
 The size specified must be a power of two greater than or equal to
 .Ar 512 B
