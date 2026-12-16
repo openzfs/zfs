@@ -18,7 +18,7 @@
 . $STF_SUITE/include/libtest.shlib
 . $STF_SUITE/tests/functional/gang_blocks/gang_blocks.kshlib
 
-save_tunable METASLAB_FORCE_GANGING
-save_tunable METASLAB_FORCE_GANGING_PCT
+save_group_tunable METASLAB_FORCE_GANGING
+save_group_tunable METASLAB_FORCE_GANGING_PCT
 set_tunable64 METASLAB_FORCE_GANGING $FORCE_GANGING
 set_tunable32 METASLAB_FORCE_GANGING_PCT $FORCE_GANGING_PCT
