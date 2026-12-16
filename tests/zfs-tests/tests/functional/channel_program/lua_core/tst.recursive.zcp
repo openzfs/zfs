@@ -15,7 +15,7 @@
 --
 
 -- Test recursion in LUA.  Deep recursion should work because it does
--- not use the C stack.  The LUA stack is is allocated from the kernel's
+-- not use the C stack.  The LUA stack is allocated from the kernel's
 -- heap, up to the specified memory limit.
 
 arg = ...

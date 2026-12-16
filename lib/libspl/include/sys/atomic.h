@@ -467,7 +467,7 @@ atomic_clear_long_excl(volatile ulong_t *target, uint_t value)
 #endif
 
 /*
- * Make all stores and loads emitted prior to the the barrier complete before
+ * Make all stores and loads emitted prior to the barrier complete before
  * crossing it, while also making sure stores and loads emitted after the
  * barrier only start being executed after crossing it.
  */

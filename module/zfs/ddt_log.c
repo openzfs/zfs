@@ -60,7 +60,7 @@ ddt_log_init(void)
 	/*
 	 * Max memory for log AVL entries. At least 1M, because we need
 	 * something (that's ~3800 entries per tree). They can say 100% if they
-	 * want; it just means they're at the mercy of the the txg flush limit.
+	 * want; it just means they're at the mercy of the txg flush limit.
 	 */
 	if (zfs_dedup_log_mem_max == 0) {
 		zfs_dedup_log_mem_max_percent =

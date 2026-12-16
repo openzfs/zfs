@@ -317,7 +317,7 @@ pool_create() {
 	$ZFS_SH -u || fail "Failed to unload kmods"
 }
 
-# If the zfs-images directory doesn't exist fetch a copy from Github then
+# If the zfs-images directory doesn't exist fetch a copy from GitHub then
 # cache it in the $TEST_DIR and update $IMAGES_DIR.
 if [[ ! -d "$IMAGES_DIR" ]]; then
 	IMAGES_DIR="$TEST_DIR/zfs-images"
@@ -382,7 +382,7 @@ echo -e "\n-----------------------------------------------------------------"
 
 #
 # Attempt to generate the tarball from your local git repository, if that
-# fails then attempt to download the tarball from Github.
+# fails then attempt to download the tarball from GitHub.
 #
 printf "%-16s" "Clone ZFS"
 for TAG in $SRC_TAGS; do

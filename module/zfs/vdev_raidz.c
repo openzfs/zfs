@@ -2494,7 +2494,7 @@ vdev_raidz_min_attach_size(vdev_t *vd)
  *
  * In vdev_child_slow_outlier() it looks for outliers based on disk
  * latency from the most recent child reads.  Here we're checking if,
- * over time, a disk has has been an outlier too many times and is
+ * over time, a disk has been an outlier too many times and is
  * now in a sit out period.
  */
 boolean_t

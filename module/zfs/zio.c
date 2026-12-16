@@ -3120,7 +3120,7 @@ zio_resume_wait(spa_t *spa)
  * being nearly full, it calls zio_write_gang_block() to construct the
  * block from smaller fragments.
  *
- * A gang block consists of a a gang header and up to gbh_nblkptrs(size)
+ * A gang block consists of a gang header and up to gbh_nblkptrs(size)
  * gang members. The gang header is like an indirect block: it's an array
  * of block pointers, though the header has a small tail (a zio_eck_t)
  * that stores an embedded checksum. It is allocated using only a single

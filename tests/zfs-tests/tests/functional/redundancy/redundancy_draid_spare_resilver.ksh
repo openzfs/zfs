@@ -120,7 +120,7 @@ log_must check_pool_status $TESTPOOL "scan" "with 0 errors"
 # It can happen sometimes when file's data on dRAID spare under
 # disk X turns out not to be corrupted. In this case the test is not
 # actually testing anything and can be skipped. That's why we have it
-# added to the the maybe list at zts-report.py.in.
+# added to the maybe list at zts-report.py.in.
 if (( after_mis <= before_mis )); then
 	log_unsupported "No retry compare mismatches were recorded during resilver"
 fi

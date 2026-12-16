@@ -64,7 +64,7 @@
 # Because a commit can contain multiple signoffs, we only track one if either
 # the name or the email address match the commit author (by slug). This is
 # mostly aimed at letting an explicit signoff override a generated name or
-# email on the same commit (usually a Github noreply), while avoiding every
+# email on the same commit (usually a GitHub noreply), while avoiding every
 # signoff ever being treated as a possible canonical ident for some other
 # committer. (Also note that this behaviour only works for signoffs that can be
 # extracted with git-interpret-trailers, which misses many seen in the OpenZFS
@@ -138,7 +138,7 @@ my %seen_emails;
 
 # The true email address from commits, by slug. We do this so we can generate
 # mailmap entries, which will only match the exact address from the commit,
-# not anything "prettified". This lets us remember the prefix part of Github
+# not anything "prettified". This lets us remember the prefix part of GitHub
 # noreply addresses, while not including it in AUTHORS if that is truly the
 # best option we have.
 my %commit_email;
@@ -271,7 +271,7 @@ sub email_slug {
 	# space and everything after it.
 	$email =~ s/^(.*\s+)|(\s+.*)$//g;
 
-	# Remove the leading userid+ on Github noreply addresses. They're
+	# Remove the leading userid+ on GitHub noreply addresses. They're
 	# optional and we want to treat them as the same thing.
 	$email =~ s/^[^\+]*\+//g if $email =~ m/\.noreply\.github\.com$/;
 
@@ -309,7 +309,7 @@ sub update_display_email {
 	return if $authors_name{$semail};
 
 	# Like names, we prefer uppercase when possible. We also remove any
-	# leading "plus address" for Github noreply addresses.
+	# leading "plus address" for GitHub noreply addresses.
 
 	$email =~ s/^[^\+]*\+//g if $email =~ m/\.noreply\.github\.com$/;
 

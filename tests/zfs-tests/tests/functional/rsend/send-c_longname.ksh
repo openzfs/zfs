@@ -73,7 +73,7 @@ log_must eval "zfs recv $recvfs <$stream"
 cmp_ds_cont $sendfs $recvfs
 log_must stream_has_features $stream longname
 
-# Ensure the the receiving pool has feature@longname activated after receiving.
+# Ensure the receiving pool has feature@longname activated after receiving.
 feat_val=$(zpool get -H -o value feature@longname $POOL2)
 log_note "Zpool $POOL2 feature@longname=$feat_val"
 if [[ "$feat_val" != "active" ]]; then
