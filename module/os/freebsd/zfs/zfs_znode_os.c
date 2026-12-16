@@ -1636,7 +1636,13 @@ zfs_free_range(znode_t *zp, uint64_t off, uint64_t len)
 
 	if (error == 0) {
 #if __FreeBSD_version >= 1400032
-		vnode_pager_purge_range(ZTOV(zp), off, off + len);
+		/*
+		 * ZIL replay doesn't hold the vnode lock that
+		 * vnode_pager_purge_range() needs, but a file being replayed
+		 * has no pages to purge.
+		 */
+		if (!zfsvfs->z_replay)
+			vnode_pager_purge_range(ZTOV(zp), off, off + len);
 #else
 		/*
 		 * Before __FreeBSD_version 1400032 we cannot free block in the
