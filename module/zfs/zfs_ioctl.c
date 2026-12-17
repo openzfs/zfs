@@ -8689,6 +8689,8 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 	zc->zc_name[sizeof (zc->zc_name) - 1] = '\0';
 	zc->zc_value[sizeof (zc->zc_value) - 1] = '\0';
 	zc->zc_string[sizeof (zc->zc_string) - 1] = '\0';
+	zc->zc_inject_record.zi_func[
+	    sizeof (zc->zc_inject_record.zi_func) - 1] = '\0';
 
 	/*
 	 * Ensure that all pool/dataset names are valid before we pass down to
