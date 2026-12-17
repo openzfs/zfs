@@ -31,6 +31,7 @@
 #include <sys/spa_impl.h>
 #include <sys/zvol.h>
 #include <sys/zvol_impl.h>
+#include <sys/dsl_clonedup.h>
 #include <cityhash.h>
 
 #include <linux/blkdev_compat.h>
@@ -590,7 +591,7 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 		 */
 		if (zv->zv_zilog == NULL) {
 			rw_exit(&zv->zv_suspend_lock);
-			rw_enter(&zv->zv_suspend_lock, RW_WRITER);
+			zvol_suspend_lock_writer(zv);
 			if (zv->zv_zilog == NULL) {
 				zv->zv_zilog = zil_open(zv->zv_objset,
 				    zvol_get_data, &zv->zv_kstat.dk_zil_sums);
@@ -719,9 +720,11 @@ zvol_open(struct block_device *bdev, fmode_t flag)
 #ifndef HAVE_BLKDEV_GET_ERESTARTSYS
 	hrtime_t timeout = MSEC2NSEC(zvol_open_timeout_ms);
 	hrtime_t start = gethrtime();
+	hrtime_t yield_end = 0;
 
 retry:
 #endif
+	error = 0;
 
 #ifdef HAVE_BLK_MODE_T
 	zv = atomic_load_ptr(&disk->private_data);
@@ -836,6 +839,39 @@ retry:
 
 		if (drop_namespace)
 			spa_namespace_exit(FTAG);
+
+		/*
+		 * The clonedup apply holds the volume and was asked
+		 * to let go, which can take as long as a txg sync.
+		 * Give it the time with every lock dropped, until a
+		 * signal is pending or for as long as the apply's
+		 * nudge, dsl_clonedup_yield_timeout(), and then the
+		 * volume is busy.  The spa_namespace_lock retries
+		 * above keep zvol_open_timeout_ms of their own.
+		 */
+		if (error == -ERESTART) {
+			mutex_exit(&zv->zv_state_lock);
+			rw_exit(&zv->zv_suspend_lock);
+			drop_suspend = B_FALSE;
+#ifdef HAVE_BLKDEV_GET_ERESTARTSYS
+			schedule();
+			return (-SET_ERROR(ERESTARTSYS));
+#else
+			if (signal_pending(current))
+				return (-SET_ERROR(ERESTARTSYS));
+			if (yield_end == 0) {
+				yield_end = gethrtime() +
+				    dsl_clonedup_yield_timeout();
+			} else if (gethrtime() > yield_end) {
+				return (-SET_ERROR(EBUSY));
+			}
+
+			schedule_timeout_interruptible(
+			    MSEC_TO_TICK(10));
+			start = gethrtime();
+			goto retry;
+#endif
+		}
 	}
 
 	if (error == 0) {
