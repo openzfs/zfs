@@ -1446,8 +1446,19 @@ vdev_indirect_io_start(zio_t *zio)
 		    ZIO_FLAG_RESILVER | ZIO_FLAG_INDUCE_DAMAGE)) != 0);
 	}
 
-	vdev_indirect_remap(zio->io_vd, zio->io_offset, zio->io_size,
-	    vdev_indirect_gather_splits, zio);
+	/*
+	 * A read with no holds, such as a clonedup source read, can
+	 * carry a stale block pointer into a range that no mapping
+	 * covers.
+	 * ECKSUM fails it the way a block freed and reused under it
+	 * fails, and a speculative read logs nothing.
+	 */
+	if (vdev_indirect_remap_impl(zio->io_vd, zio->io_offset,
+	    zio->io_size, vdev_indirect_gather_splits, zio) != 0) {
+		zio->io_error = SET_ERROR(ECKSUM);
+		zio_execute(zio);
+		return;
+	}
 
 	indirect_split_t *first = list_head(&iv->iv_splits);
 	ASSERT3P(first, !=, NULL);
