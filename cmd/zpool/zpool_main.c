@@ -3815,6 +3815,76 @@ zfs_force_import_required(nvlist_t *config)
 }
 
 /*
+ * Whether path is the root of a mounted file system: "/", or a directory on
+ * a different device from its parent.
+ */
+static boolean_t
+is_mount_point(const char *path)
+{
+	char parent[MAXPATHLEN];
+	struct stat st, pst;
+	char *slash;
+
+	if (strcmp(path, "/") == 0)
+		return (B_TRUE);
+	if (strlcpy(parent, path, sizeof (parent)) >= sizeof (parent))
+		return (B_FALSE);
+	if ((slash = strrchr(parent, '/')) == NULL)
+		return (B_FALSE);
+	if (slash == parent)
+		slash[1] = '\0';
+	else
+		*slash = '\0';
+	if (stat(path, &st) != 0 || stat(parent, &pst) != 0)
+		return (B_FALSE);
+	return (st.st_dev != pst.st_dev);
+}
+
+/*
+ * Warn about each file system in the pool that would be mounted over a file
+ * system that is already mounted.  A pool taken from another system, such as
+ * a root pool brought over for recovery, has its file systems at /, /usr,
+ * /var and so on; imported without -R, they are mounted over the running
+ * system's own, and with overlay=on (the default) nothing stops it.
+ */
+static int
+import_check_mountpoint(zfs_handle_t *zhp, void *data)
+{
+	boolean_t *found = data;
+	char mountpoint[ZFS_MAXPROPLEN];
+
+	if (zfs_get_type(zhp) == ZFS_TYPE_FILESYSTEM &&
+	    zfs_prop_get_int(zhp, ZFS_PROP_CANMOUNT) == ZFS_CANMOUNT_ON &&
+	    !zfs_prop_get_int(zhp, ZFS_PROP_ZONED) &&
+	    zfs_prop_get(zhp, ZFS_PROP_MOUNTPOINT, mountpoint,
+	    sizeof (mountpoint), NULL, NULL, 0, B_FALSE) == 0 &&
+	    mountpoint[0] == '/' && is_mount_point(mountpoint)) {
+		(void) fprintf(stderr, "warning: '%s' will be mounted "
+		    "over '%s', which is already a mount point\n",
+		    zfs_get_name(zhp), mountpoint);
+		*found = B_TRUE;
+	}
+	(void) zfs_iter_filesystems_v2(zhp, 0, import_check_mountpoint, data);
+	zfs_close(zhp);
+	return (0);
+}
+
+static void
+import_check_mountpoints(zpool_handle_t *zhp)
+{
+	zfs_handle_t *zfsp;
+	boolean_t found = B_FALSE;
+
+	if ((zfsp = zfs_open(g_zfs, zpool_get_name(zhp),
+	    ZFS_TYPE_FILESYSTEM)) == NULL)
+		return;
+	(void) import_check_mountpoint(zfsp, &found);
+	if (found)
+		(void) fprintf(stderr, "Use 'zpool import -R' to mount "
+		    "the pool's file systems under another root.\n");
+}
+
+/*
  * Perform the import for the given configuration.  This passes the heavy
  * lifting off to zpool_import_props(), and then mounts the datasets contained
  * within the pool.
@@ -3924,6 +3994,7 @@ do_import(nvlist_t *config, const char *newname, const char *mntopts,
 
 	if (zpool_get_state(zhp) != POOL_STATE_UNAVAIL &&
 	    !(flags & ZFS_IMPORT_ONLY)) {
+		import_check_mountpoints(zhp);
 		ms_status = zpool_enable_datasets(zhp, mntopts, 0, mntthreads);
 		if (ms_status == EZFS_SHAREFAILED) {
 			(void) fprintf(stderr, "Import was "
