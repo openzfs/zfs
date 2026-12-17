@@ -183,6 +183,89 @@ systemd_escape_path(char *input, const char *prepend, const char *append)
 	}
 }
 
+/*
+ * Returns a space-separated list of the mount units of all prefixes
+ * of the absolute, simplified path, or NULL on error.
+ * If the path cannot be escaped, *fallback is set and NULL is returned.
+ */
+static char *
+key_mount_units(const char *origpath, const char *dataset, bool *fallback)
+{
+	char *ret = NULL;
+	char *path;
+
+	*fallback = false;
+
+	if (origpath[0] != '/') {
+		*fallback = true;
+		return (NULL);
+	}
+
+	path = strdup(origpath);
+	if (path == NULL) {
+		fprintf(stderr, PROGNAME "[%d]: %s: "
+		    "out of memory for keylocation \"%s\"!\n",
+		    getpid(), dataset, origpath);
+		return (NULL);
+	}
+	simplify_path(path);
+
+	/*
+	 * Drop a trailing slash (except for "/") to avoid emitting
+	 * the same mount unit twice.
+	 */
+	size_t len = strlen(path);
+	if (len > 1 && path[len - 1] == '/')
+		path[len - 1] = '\0';
+
+	/*
+	 * Emit the mount unit of "/" and of every path prefix ending
+	 * before each further '/' plus the whole path.
+	 */
+	char *end = path + 1;
+	for (;;) {
+		char saved = *end;
+		*end = '\0';
+
+		char *unit = systemd_escape_path(path, "", ".mount");
+		*end = saved;
+		if (unit == NULL) {
+			free(ret);
+			ret = NULL;
+			*fallback = true;
+			break;
+		}
+
+		if (ret == NULL) {
+			ret = unit;
+		} else {
+			char *tmp;
+			if (asprintf(&tmp, "%s %s", ret, unit) == -1) {
+				fprintf(stderr, PROGNAME "[%d]: %s: "
+				    "out of memory to generate key mount "
+				    "dependencies \"%s %s\"!\n",
+				    getpid(), dataset, ret, unit);
+				free(unit);
+				free(ret);
+				ret = NULL;
+				break;
+			}
+			free(ret);
+			ret = tmp;
+			free(unit);
+		}
+
+		if (saved == '\0')
+			break;
+
+		char *slash = strchr(end + 1, '/');
+		end = slash != NULL ? slash : path + strlen(path);
+	}
+
+	free(path);
+	return (ret);
+}
+
 static FILE *
 fopenat(int dirfd, const char *pathname, int flags,
     const char *stream_mode, mode_t mode)
@@ -279,6 +362,7 @@ line_worker(char *line, const char *cachefile)
 
 		if (strcmp(dataset, p_encroot) == 0) {
 			const char *keymountdep = NULL;
+			char *keymountunits = NULL;
 			bool is_prompt = false;
 			bool need_network = false;
 
@@ -295,8 +379,22 @@ line_worker(char *line, const char *cachefile)
 				if (strcmp(scheme, "https") == 0 ||
 				    strcmp(scheme, "http") == 0)
 					need_network = true;
-				else
-					keymountdep = path;
+				else {
+					bool fallback = false;
+					keymountunits = key_mount_units(path,
+					    dataset, &fallback);
+					if (keymountunits != NULL)
+						*(tofree++) = keymountunits;
+					else if (fallback) {
+						fprintf(stderr,
+						    PROGNAME "[%d]: %s: "
+						    "abnormal keylocation "
+						    "path: %s\n",
+						    getpid(), dataset, path);
+						keymountdep = path;
+					} else
+						goto err;
+				}
 			} else {
 				if (strcmp(p_keyloc, "prompt") != 0)
 					fprintf(stderr, PROGNAME "[%d]: %s: "
@@ -343,6 +441,11 @@ line_worker(char *line, const char *cachefile)
 				fprintf(keyloadunit_f,
 				    "RequiresMountsFor=%s\n",
 				    p_systemd_requiresmountsfor);
+			if (keymountunits)
+				fprintf(keyloadunit_f,
+				    "Wants=%s\n"
+				    "After=%s\n",
+				    keymountunits, keymountunits);
 			if (keymountdep)
 				fprintf(keyloadunit_f,
 				    "RequiresMountsFor='%s'\n", keymountdep);
@@ -737,7 +840,7 @@ end:
 	if (tofree >= tofree_all + nitems(tofree_all)) {
 		/*
 		 * This won't happen as-is:
-		 * we've got 8 slots and allocate 5 things at most.
+		 * we've got 8 slots and allocate 6 things at most.
 		 */
 		fprintf(stderr,
 		    PROGNAME "[%d]: %s: need to free %zu > %zu!\n",
