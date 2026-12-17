@@ -5768,9 +5768,12 @@ zio_encrypt(zio_t *zio)
 	}
 
 	/* Perform the encryption: fails without the key or for CCM >= 16M */
-	error = spa_do_crypt_abd(B_TRUE, spa, &zio->io_bookmark,
-	    BP_GET_TYPE(bp), BP_GET_DEDUP(bp), BP_SHOULD_BYTESWAP(bp),
-	    salt, iv, mac, psize, zio->io_abd, eabd, &no_crypt);
+	error = zio_handle_encrypt_injection(spa, &zio->io_bookmark, ot, EIO);
+	if (error == 0) {
+		error = spa_do_crypt_abd(B_TRUE, spa, &zio->io_bookmark,
+		    BP_GET_TYPE(bp), BP_GET_DEDUP(bp), BP_SHOULD_BYTESWAP(bp),
+		    salt, iv, mac, psize, zio->io_abd, eabd, &no_crypt);
+	}
 	if (error != 0)
 		return (zio_encrypt_failed(zio, eabd, error));
 

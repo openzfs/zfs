@@ -546,13 +546,9 @@ zio_handle_panic_injection(spa_t *spa, const char *tag, uint64_t type)
 	rw_exit(&inject_lock);
 }
 
-/*
- * Inject a decryption failure. Decryption failures can occur in
- * both the ARC and the ZIO layers.
- */
-int
-zio_handle_decrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
-    uint64_t type, int error)
+static int
+zio_handle_crypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
+    uint64_t type, zinject_type_t cmd, int error)
 {
 	int ret = 0;
 	inject_handler_t *handler;
@@ -566,7 +562,7 @@ zio_handle_decrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
 	    handler = list_next(&inject_handlers, handler)) {
 
 		if (spa != handler->zi_spa ||
-		    handler->zi_record.zi_cmd != ZINJECT_DECRYPT_FAULT)
+		    handler->zi_record.zi_cmd != cmd)
 			continue;
 
 		if (zio_match_handler(zb, type, ZI_NO_DVA,
@@ -578,6 +574,30 @@ zio_handle_decrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
 
 	rw_exit(&inject_lock);
 	return (ret);
+}
+
+/*
+ * Inject a decryption failure. Decryption failures can occur in
+ * both the ARC and the ZIO layers.
+ */
+int
+zio_handle_decrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
+    uint64_t type, int error)
+{
+	return (zio_handle_crypt_injection(spa, zb, type,
+	    ZINJECT_DECRYPT_FAULT, error));
+}
+
+/*
+ * Inject an encryption failure into a write at ZIO_STAGE_ENCRYPT, as the
+ * cipher gives for a block it cannot take.
+ */
+int
+zio_handle_encrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
+    uint64_t type, int error)
+{
+	return (zio_handle_crypt_injection(spa, zb, type,
+	    ZINJECT_ENCRYPT_FAULT, error));
 }
 
 /*
