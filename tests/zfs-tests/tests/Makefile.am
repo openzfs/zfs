@@ -834,6 +834,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zdb/zdb_file_layout_003.ksh \
 	functional/cli_root/zdb/zdb_file_layout_neg.ksh \
 	functional/cli_root/zdb/zdb_il_saxattr.ksh \
+	functional/cli_root/zdb/zdb_meta_dnode_damaged.ksh \
 	functional/cli_root/zdb/zdb_object_range_neg.ksh \
 	functional/cli_root/zdb/zdb_object_range_pos.ksh \
 	functional/cli_root/zdb/zdb_objset_id.ksh \

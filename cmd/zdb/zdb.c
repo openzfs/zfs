@@ -5106,12 +5106,19 @@ dump_objset(objset_t *os)
 	    (double)max_slot_used);
 	(void) printf("\n");
 
+	/*
+	 * dmu_object_next() fails when it can't read the meta-dnode, e.g.
+	 * when every copy of one of its blocks is damaged.  Report it and
+	 * go on with the other datasets; the objects after the damage were
+	 * not counted.
+	 */
 	if (error != ESRCH) {
-		(void) fprintf(stderr, "dmu_object_next() = %d\n", error);
-		abort();
+		(void) printf("ERROR: dmu_object_next() = %d, not all "
+		    "objects were listed\n", error);
+		corruption_found = B_TRUE;
+	} else {
+		ASSERT3U(object_count, ==, usedobjs);
 	}
-
-	ASSERT3U(object_count, ==, usedobjs);
 
 	if (leaked_objects != 0) {
 		(void) printf("%d potentially leaked objects detected\n",
