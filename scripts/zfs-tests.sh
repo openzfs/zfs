@@ -38,6 +38,7 @@ DISKS=${DISKS:-""}
 SINGLETEST=""
 SINGLETESTUSER="root"
 TAGS=""
+SERVE_ADDR=""
 ITERATIONS=1
 ZFS_DBGMSG="$STF_SUITE/callbacks/zfs_dbgmsg.ksh"
 ZFS_DMESG="$STF_SUITE/callbacks/zfs_dmesg.ksh"
@@ -377,6 +378,50 @@ split_tags() {
 		sort | xargs printf "%s," | sed -E 's/,$//'
 }
 
+print_tag_weights() {
+	local total=0
+	local value
+	local tag
+	for value in "${testdb[@]}"; do
+		total=$((total + value))
+	done
+	local average=$((total / ${#testdb[@]}))
+
+	# shellcheck disable=SC2086
+	awk '/tags = /{gsub(/[][,\x27]/, ""); if ($NF != "functional" && !seen[$NF]++) print $NF}' \
+	    ${RUNFILES//,/ } | while read -r tag; do
+		printf '%s %s\n' "$tag" "${testdb[$tag]:-$average}"
+	done
+}
+
+#
+# Serve runfile test tags longest-first over HTTP using testdb[] weights.
+# GET /tag pops the next tag (200, or 204 when empty); GET / returns status.
+#
+serve_tags() {
+	local host=""
+	local port="$1"
+	local default_server="${0%/*}/../tests/test-runner/bin/zts-tag-server.py"
+	local server="${ZTS_TAG_SERVER:-$default_server}"
+
+	CLEANUP="no"
+	command -v python3 >/dev/null || fail "python3 is required for -Q"
+	[ -f "$server" ] || server="${server}.in"
+	[ -f "$server" ] || fail "Cannot find tag queue server: $server"
+
+	if [[ "$1" == \[*\]:* ]]; then
+		host="${1#\[}"
+		host="${host%%\]:*}"
+		port="${1##*\]:}"
+	elif [[ "$1" == *:* ]]; then
+		host="${1%:*}"
+		port="${1##*:}"
+	fi
+	[[ "$port" =~ ^[0-9]+$ ]] || fail "Invalid -Q port: $port"
+
+	exec python3 "$server" "$host" "$port" < <(print_tag_weights)
+}
+
 #
 # Symlink file if it appears under any of the given paths.
 #
@@ -504,11 +549,14 @@ OPTIONS:
 	-r RUNFILES Run tests in RUNFILES (default: ${DEFAULT_RUNFILES})
 	-t PATH|NAME  Run single test at PATH relative to test suite,
 	                or search for test by NAME
+	-Q ADDR     Serve runfile tags longest-first over HTTP at [HOST:]PORT
+	            (e.g. "8585" or "192.168.122.1:8585") on /tag (and status
+	            on /) for -T <URL> clients.
 	-T TAGS     Comma separated list of tags (default: 'functional')
 	            Alternately, specify a fraction like "1/3" or "2/3" to
-		     run the first third of tests or 2nd third of the tests.  This
-		     is useful for splitting up the test amongst different
-		     runners.
+		     run the first third of tests or 2nd third of the tests, or
+		     an HTTP(S) URL (e.g. "http://host:8585/tag") to pull tags
+		     dynamically from a -Q tag queue server.
 	-u USER     Run single test as USER (default: root)
 
 EXAMPLES:
@@ -531,7 +579,7 @@ $0 -x
 EOF
 }
 
-while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
+while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:Q:u:I:' OPTION; do
 	case $OPTION in
 	h)
 		usage
@@ -603,6 +651,9 @@ while getopts 'hvqxkKfScRmOn:d:Ds:r:?t:T:u:I:' OPTION; do
 		;;
 	T)
 		TAGS="$OPTARG"
+		;;
+	Q)
+		SERVE_ADDR="$OPTARG"
 		;;
 	u)
 		SINGLETESTUSER="$OPTARG"
@@ -682,6 +733,7 @@ TAGS=${TAGS:='functional'}
 #
 # Attempt to locate the runfiles describing the test workload.
 #
+RUNFILE_DIR=${RUNFILE_DIR:-${0%/*}/../tests/runfiles}
 R=""
 IFS=,
 for RUNFILE in $RUNFILES; do
@@ -712,6 +764,11 @@ RUNFILES=${R#,}
 #
 # "append,atime,bootfs,cachefile,checksum,cp_files,deadman,dos_attributes, ..."
 #
+if [ -n "$SERVE_ADDR" ]; then
+	serve_tags "$SERVE_ADDR"
+	exit $?
+fi
+
 if echo "$TAGS" | grep -Eq '^[0-9]+/[0-9]+$' ; then
 	TAGS=$(split_tags)
 fi

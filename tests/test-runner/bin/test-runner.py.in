@@ -27,6 +27,7 @@ import re
 import configparser
 import traceback
 
+from collections import defaultdict
 from datetime import datetime
 from optparse import OptionParser
 from pwd import getpwnam
@@ -37,8 +38,10 @@ from subprocess import Popen
 from subprocess import check_output
 from subprocess import run
 from threading import Timer
-from time import time, CLOCK_MONOTONIC
+from time import sleep, time, CLOCK_MONOTONIC
 from os.path import exists
+from urllib.error import URLError
+from urllib.request import urlopen
 
 BASEDIR = '/var/tmp/test_results'
 TESTDIR = '/usr/share/zfs/'
@@ -1017,13 +1020,31 @@ class TestRun(object):
             cmd = f'{SUDO} sh -c "echo scan=0 > {KMEMLEAK_FILE}"'
             check_output(cmd, shell=True)
 
-        iteration = 0
-        while iteration < options.iterations:
-            for test in sorted(self.tests.keys()):
-                self.tests[test].run(options)
-            for testgroup in sorted(self.testgroups.keys()):
-                self.testgroups[testgroup].run(options)
-            iteration += 1
+        if options.tag_url and not options.logfile:
+            by_tag = defaultdict(list)
+            for name in sorted(self.testgroups.keys()):
+                group = self.testgroups[name]
+                if group.tags:
+                    by_tag[group.tags[-1]].append((name, group))
+
+            executed = set()
+            while True:
+                tag = fetch_next_tag(options.tag_url)
+                if not tag:
+                    break
+                for name, group in by_tag.get(tag, ()):
+                    if name not in executed:
+                        executed.add(name)
+                        for _ in range(options.iterations):
+                            group.run(options)
+        else:
+            iteration = 0
+            while iteration < options.iterations:
+                for test in sorted(self.tests.keys()):
+                    self.tests[test].run(options)
+                for testgroup in sorted(self.testgroups.keys()):
+                    self.testgroups[testgroup].run(options)
+                iteration += 1
 
     def summary(self):
         if Result.total == 0:
@@ -1188,6 +1209,17 @@ def kmemleak_cb(option, opt_str, value, parser):
     setattr(parser.values, option.dest, True)
 
 
+def fetch_next_tag(url, retries=3):
+    for attempt in range(retries):
+        try:
+            with urlopen(url, timeout=30) as resp:
+                return resp.read().decode('utf-8').strip()
+        except URLError as e:
+            if attempt == retries - 1:
+                fail('Failed to fetch tag from %s: %s' % (url, e))
+            sleep(1)
+
+
 def options_cb(option, opt_str, value, parser):
     path_options = ['outputdir', 'template', 'testdir', 'logfile']
 
@@ -1198,7 +1230,11 @@ def options_cb(option, opt_str, value, parser):
         parser.values.cmd = 'rdconfig'
         value = set(os.path.abspath(p) for p in value.split(','))
     if option.dest == 'tags':
-        value = [x.strip() for x in value.split(',')]
+        if value.startswith(('http://', 'https://')):
+            parser.values.tag_url = value
+            value = []
+        else:
+            value = [x.strip() for x in value.split(',')]
 
     if option.dest in path_options:
         setattr(parser.values, option.dest, os.path.abspath(value))
@@ -1208,6 +1244,7 @@ def options_cb(option, opt_str, value, parser):
 
 def parse_args():
     parser = OptionParser()
+    parser.set_defaults(tag_url=None)
     parser.add_option('-c', action='callback', callback=options_cb,
                       type='string', dest='runfiles', metavar='runfiles',
                       help='Specify tests to run via config files.')
@@ -1267,7 +1304,8 @@ def parse_args():
                       help='Specify a user to execute the post script.')
     parser.add_option('-T', action='callback', callback=options_cb, default='',
                       dest='tags', metavar='tags', type='string',
-                      help='Specify tags to execute specific test groups.')
+                      help='Specify tags or an HTTP(S) tag queue URL to '
+                           'execute specific test groups.')
     parser.add_option('-I', action='callback', callback=options_cb, default=1,
                       dest='iterations', metavar='iterations', type='int',
                       help='Number of times to run the test run.')
@@ -1275,6 +1313,8 @@ def parse_args():
 
     if options.runfiles and len(pathnames):
         fail('Extraneous arguments.')
+    if options.tag_url and len(pathnames):
+        fail('Tag URL cannot be combined with explicit test paths.')
 
     options.pathnames = [os.path.abspath(path) for path in pathnames]
 

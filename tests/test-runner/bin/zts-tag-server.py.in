@@ -1,0 +1,153 @@
+#!/usr/bin/env @PYTHON_SHEBANG@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+"""HTTP tag queue server for dynamic ZTS test balancing across VMs.
+
+Design:
+    Reads ZTS tag names (with optional runtime weights in seconds) from
+    stdin, sorts them longest-first into a collections.deque, and serves
+    them over a single-threaded stdlib HTTPServer. Because HTTPServer
+    handles one request at a time, popping from the deque is strictly
+    atomic across any number of concurrent test VMs with no external
+    dependencies, shared filesystems, or post-run log merging.
+
+Endpoints:
+    GET /tag  Atomically pop and return the next tag ("<tag>\\n", HTTP 200),
+              or return HTTP 204 (empty body) once the queue is drained.
+    GET /     Return read-only queue status ("<N> left, ~<S>s est\\n")
+              without modifying the queue.
+    GET *     Return HTTP 404 (prevents /favicon.ico or probes from
+              popping tags).
+
+Features:
+    - Input format: one "tag [weight]" per line on stdin (weight defaults
+      to 0); tags are sorted by descending weight, then alphabetically.
+    - Dual-stack networking: omitting the host binds "::" with
+      IPV6_V6ONLY=0 (accepting both IPv6 and IPv4), falling back to
+      "0.0.0.0" if IPv6 is unavailable. Explicit IPv4 or IPv6 bind
+      addresses are also supported.
+    - Resilient serving: 5-second per-connection timeout prevents a hung
+      client from stalling other VMs; 64-entry TCP listen backlog handles
+      bursts of VMs connecting simultaneously.
+    - Python 3.6+ standard library only.
+
+Invocation:
+    Via zfs-tests.sh (recommended; automatically reads runfiles + testdb):
+        # On host (e.g. port 8585, or specific bridge IP):
+        zfs-tests.sh -r common.run,linux.run -Q 8585
+        zfs-tests.sh -r common.run,linux.run -Q 192.168.122.1:8585
+
+        # On each test VM (2, 4, or N VMs):
+        zfs-tests.sh -T http://192.168.122.1:8585/tag
+
+        # Check remaining queue status at any time:
+        curl -s http://192.168.122.1:8585/
+
+    Standalone:
+        printf 'mmp 1245\\nraidz 854\\n' | zts-tag-server.py "" 8585
+"""
+
+from collections import deque
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+import sys
+
+
+def load_queue(stream):
+    items = []
+    for line in stream:
+        parts = line.split()
+        if parts:
+            weight = int(parts[1]) if len(parts) > 1 else 0
+            items.append((parts[0], weight))
+    return deque(sorted(items, key=lambda x: (-x[1], x[0])))
+
+
+class TagQueueHandler(BaseHTTPRequestHandler):
+    timeout = 5
+
+    def reply(self, code, body=''):
+        self.send_response(code)
+        self.send_header('Content-Type', 'text/plain')
+        self.end_headers()
+        if body:
+            self.wfile.write(body.encode('utf-8'))
+
+    def do_GET(self):
+        srv = self.server
+        if self.path == '/':
+            self.reply(200, '%d left, ~%ds est\n' % (len(srv.queue), srv.rem))
+        elif self.path != '/tag':
+            self.send_error(404)
+        elif srv.queue:
+            tag, weight = srv.queue.popleft()
+            srv.rem -= weight
+            self.reply(200, tag + '\n')
+            sys.stdout.write('%s -> %s (%ds) | %d left, ~%ds est\n' % (
+                self.client_address[0], tag, weight, len(srv.queue), srv.rem))
+            sys.stdout.flush()
+        else:
+            self.reply(204)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class TagQueueServer(HTTPServer):
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+class TagQueueServerV6(TagQueueServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        if self.server_address[0] == '::':
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.stderr.write('usage: %s <host> <port>\n' % sys.argv[0])
+        sys.exit(2)
+
+    host, port = sys.argv[1], int(sys.argv[2])
+    queue = load_queue(sys.stdin)
+
+    if not host:
+        try:
+            srv = TagQueueServerV6(('::', port), TagQueueHandler)
+        except OSError:
+            srv = TagQueueServer(('0.0.0.0', port), TagQueueHandler)
+    elif ':' in host:
+        srv = TagQueueServerV6((host, port), TagQueueHandler)
+    else:
+        srv = TagQueueServer((host, port), TagQueueHandler)
+
+    srv.queue = queue
+    srv.rem = sum(w for _, w in queue)
+    addr = srv.server_address[0]
+    if ':' in addr:
+        addr = '[%s]' % addr
+    sys.stdout.write('Serving %d tags on %s:%d\n' % (
+        len(srv.queue), addr, srv.server_port))
+    sys.stdout.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()
