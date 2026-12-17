@@ -132,6 +132,18 @@
  *    enough for a pool with any activity at all to write at least one
  *    uberblock.  No guarantee can be provided.
  *
+ * In case 1, if the labels show that this host was the last to import the
+ * pool, the duration is that of case 2 instead, if that is shorter.  This
+ * host no longer has the pool imported, e.g. it crashed, or it exported the
+ * pool while it was frozen and could not mark it exported.  So no previous
+ * host is left to suspend the pool, and waiting for the fail_intervals only
+ * delays the import.  Each import writes the importing hostid to the labels,
+ * so another host can have this host's labels only if it started importing
+ * the pool very recently.  If it is still in its read-only activity check, it
+ * will see this host's claim and MMP writes.  If it is already writing, this
+ * check or the claim after it sees its writes, unless its writes stall for
+ * longer than both.
+ *
  * Additionally, the duration is then extended by a random 25% to attempt to to
  * detect simultaneous imports.  For example, if both partner hosts are rebooted
  * at the same time and automatically attempt to import the pool.

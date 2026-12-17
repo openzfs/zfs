@@ -4009,13 +4009,14 @@ spa_activity_check_required(spa_t *spa, uberblock_t *ub, nvlist_t *label)
  * Nanoseconds the activity check must watch for changes on-disk.
  */
 static uint64_t
-spa_activity_check_duration(spa_t *spa, uberblock_t *ub)
+spa_activity_check_duration(spa_t *spa, uberblock_t *ub, boolean_t same_host)
 {
 	uint64_t import_intervals = MAX(zfs_multihost_import_intervals, 1);
 	uint64_t multihost_interval = MSEC2NSEC(
 	    MMP_INTERVAL_OK(zfs_multihost_interval));
-	uint64_t import_delay = MAX(NANOSEC, import_intervals *
+	uint64_t import_delay_min = MAX(NANOSEC, import_intervals *
 	    multihost_interval);
+	uint64_t import_delay = import_delay_min;
 
 	/*
 	 * Local tunables determine a minimum duration except for the case
@@ -4034,6 +4035,24 @@ spa_activity_check_duration(spa_t *spa, uberblock_t *ub)
 		/* MMP on remote host will suspend pool after failed writes */
 		import_delay = MMP_FAIL_INT(ub) * MSEC2NSEC(MMP_INTERVAL(ub)) *
 		    MMP_IMPORT_SAFETY_FACTOR / 100;
+
+		/*
+		 * This host last imported the pool and no longer has it
+		 * imported, so no previous host is left to suspend it.
+		 * Do not wait for the fail_intervals it was written with,
+		 * which may be long, but only as long as when they are 0.
+		 * See the Big Theory comment in mmp.c.
+		 */
+		uint64_t same_host_delay = MAX(import_delay_min,
+		    (MSEC2NSEC(MMP_INTERVAL(ub)) + ub->ub_mmp_delay) *
+		    import_intervals);
+		if (same_host && import_delay > same_host_delay) {
+			zfs_dbgmsg("mmp: same host import spa=%s "
+			    "import_delay=%llu same_host_delay=%llu",
+			    spa_load_name(spa), (u_longlong_t)import_delay,
+			    (u_longlong_t)same_host_delay);
+			import_delay = same_host_delay;
+		}
 
 		zfs_dbgmsg("mmp: settings spa=%s fail_intvals>0 "
 		    "import_delay=%llu mmp_fails=%llu mmp_interval=%llu "
@@ -4233,7 +4252,7 @@ spa_ld_activity_result(spa_t *spa, int error, const char *state)
  */
 static int
 spa_activity_check_tryimport(spa_t *spa, uberblock_t *spa_ub,
-    boolean_t importing)
+    boolean_t importing, boolean_t same_host)
 {
 	kcondvar_t cv;
 	kmutex_t mtx;
@@ -4243,7 +4262,8 @@ spa_activity_check_tryimport(spa_t *spa, uberblock_t *spa_ub,
 	mutex_init(&mtx, NULL, MUTEX_DEFAULT, NULL);
 	mutex_enter(&mtx);
 
-	uint64_t import_delay = spa_activity_check_duration(spa, spa_ub);
+	uint64_t import_delay = spa_activity_check_duration(spa, spa_ub,
+	    same_host);
 	hrtime_t start_time = gethrtime();
 
 	/* Add a small random factor in case of simultaneous imports (0-25%) */
@@ -4506,6 +4526,7 @@ static int
 spa_ld_activity_check(spa_t *spa, uberblock_t *ub, nvlist_t *label)
 {
 	vdev_t *rvd = spa->spa_root_vdev;
+	boolean_t same_host = B_FALSE;
 	int error;
 
 	if (ub->ub_mmp_magic == MMP_MAGIC && ub->ub_mmp_delay &&
@@ -4520,10 +4541,22 @@ spa_ld_activity_check(spa_t *spa, uberblock_t *ub, nvlist_t *label)
 		return (spa_vdev_err(rvd, VDEV_AUX_ACTIVE, ENXIO));
 	}
 
+	/*
+	 * Every import writes the hostid of the importing host to the
+	 * labels, so if the label hostid matches, this host was the last
+	 * to import the pool.
+	 */
+	if (label != NULL && spa_get_hostid(spa) != 0 &&
+	    nvlist_exists(label, ZPOOL_CONFIG_HOSTID) &&
+	    fnvlist_lookup_uint64(label, ZPOOL_CONFIG_HOSTID) ==
+	    spa_get_hostid(spa))
+		same_host = B_TRUE;
+
 	switch (spa->spa_load_state) {
 	case SPA_LOAD_TRYIMPORT:
 tryimport:
-		error = spa_activity_check_tryimport(spa, ub, B_TRUE);
+		error = spa_activity_check_tryimport(spa, ub, B_TRUE,
+		    same_host);
 		if (error == EREMOTEIO) {
 			spa_activity_set_load_info(spa, label,
 			    MMP_STATE_ACTIVE, 0, 0, EREMOTEIO);
@@ -4624,7 +4657,8 @@ spa_mmp_remote_host_activity(spa_t *spa)
 	/*
 	 * Perform an activity check looking for any remote writer
 	 */
-	return (spa_activity_check_tryimport(spa, &best_ub, B_FALSE) != 0);
+	return (spa_activity_check_tryimport(spa, &best_ub, B_FALSE,
+	    B_FALSE) != 0);
 }
 
 static int
