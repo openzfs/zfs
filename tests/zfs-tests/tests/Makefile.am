@@ -44,6 +44,45 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS = \
 #
 # C programs are specced in ../Makefile.am above as part of the main Makefile
 
+# The functional test lists, ZTS_DATA_FILES and ZTS_SCRIPT_FILES below, are
+# plain make variables rather than automake _DATA and _SCRIPTS lists.
+# automake's install, uninstall and dist rules pass a whole list to the shell
+# as one argument, and Linux limits one argument to 128 KiB (MAX_ARG_STRLEN),
+# which these lists outgrew. The rules below do the same work from a file that
+# make writes, so the lists can grow freely. To add a test, add it to the list.
+zts_lists = zts-data.list zts-scripts.list
+CLEANFILES += $(zts_lists)
+
+# $(call zts_copy,LIST-FILE,TARGET-DIR,COMMAND): COMMAND each file of the list
+# from the build or source directory to TARGET-DIR, creating directories.
+zts_copy = \
+	tr -s ' ' '\n' < $(1) | sort | while read -r f; do \
+		test -n "$$f" || continue; \
+		if test -f "$$f"; then d=.; else d="$(srcdir)"; fi; \
+		t="$(2)/$$f"; \
+		if test "$${t%/*}" != "$$dir"; then \
+			dir="$${t%/*}"; $(MKDIR_P) "$$dir" || exit 1; \
+		fi; \
+		$(3) "$$d/$$f" "$$t" || exit 1; \
+	done
+
+zts-lists:
+	$(file >zts-data.list,$(strip $(ZTS_DATA_FILES)))
+	$(file >zts-scripts.list,$(strip $(ZTS_SCRIPT_FILES)))
+.PHONY: zts-lists
+
+install-data-local: zts-lists
+	$(AM_V_at)$(call zts_copy,zts-data.list,$(DESTDIR)$(datadir_zfs_tests_testsdir),$(INSTALL_DATA))
+	$(AM_V_at)$(call zts_copy,zts-scripts.list,$(DESTDIR)$(datadir_zfs_tests_testsdir),$(INSTALL_SCRIPT))
+
+uninstall-local: zts-lists
+	$(AM_V_at)cat $(zts_lists) | tr -s ' ' '\n' | \
+		sed '/^$$/d;s|^|$(DESTDIR)$(datadir_zfs_tests_testsdir)/|' | xargs rm -f
+
+dist-hook: zts-lists
+	$(AM_V_at)$(call zts_copy,zts-data.list,$(distdir),cp -p)
+	$(AM_V_at)$(call zts_copy,zts-scripts.list,$(distdir),cp -p)
+
 find_common := find functional/ ! -type d ! -name .gitignore ! -name .dirstamp ! -name '*.Po'
 regen:
 	@$(MAKE) -C $(top_builddir) clean
@@ -62,10 +101,10 @@ regen:
 	$(find_common)               ! -name '*.in' ! -name '*.c'  | grep  -Fe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 	echo 'endif' >> Makefile.am
 	echo >> Makefile.am
-	echo 'nobase_dist_datadir_zfs_tests_tests_DATA += \' >> Makefile.am
+	echo 'ZTS_DATA_FILES = \' >> Makefile.am
 	$(find_common) ! -executable ! -name '*.in' ! -name '*.c'  | grep -vFe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 	echo >> Makefile.am
-	echo 'nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \' >> Makefile.am
+	echo 'ZTS_SCRIPT_FILES = \' >> Makefile.am
 	$(find_common)   -executable ! -name '*.in' ! -name '*.c'  | grep -vFe /simd -e /tmpfile | sort | sed           's/^/\t/;$$!s/$$/ \\/' >> Makefile.am
 
 # -- >8 --
@@ -85,7 +124,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/luks/luks_sanity.ksh
 endif
 
-nobase_dist_datadir_zfs_tests_tests_DATA += \
+ZTS_DATA_FILES = \
 	functional/acl/acl.cfg \
 	functional/acl/acl_common.kshlib \
 	functional/alloc_class/alloc_class.cfg \
@@ -467,7 +506,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/idmap_mount/idmap_mount.cfg \
 	functional/idmap_mount/idmap_mount_common.kshlib
 
-nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
+ZTS_SCRIPT_FILES = \
 	functional/acl/off/cleanup.ksh \
 	functional/acl/off/dosmode.ksh \
 	functional/acl/off/posixmode.ksh \
