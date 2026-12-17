@@ -3887,6 +3887,8 @@ ztest_split_pool(ztest_ds_t *zd, uint64_t id)
 		show_pool_stats(spa);
 		show_pool_stats(spa_lookup("splitp"));
 		spa_namespace_exit(FTAG);
+		/* the detached pool is only needed for the stats above */
+		(void) spa_destroy("splitp");
 		++zs->zs_splits;
 		--zs->zs_mirrors;
 	}
