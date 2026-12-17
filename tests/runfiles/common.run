@@ -45,6 +45,7 @@ tags = ['functional', 'alloc_class']
 [tests/functional/anyraid]
 tests = [ 'anyraid_clean_mirror_001_pos', 'anyraid_clean_mirror_002_pos',
     'anyraid_clean_mirror_003_pos', 'anyraid_clean_mirror_004_pos',
+    'anyraid_attach_rebuild_neg',
     'anyraid_tile_layout', 'anyraid_checkpoint', 'anyraid_import_ashift',
     'anyraid_faildisk_write_replace_resilver',
     'anyraid_import_bad_map', 'anyraid_import_small_child',
