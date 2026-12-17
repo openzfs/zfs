@@ -2275,7 +2275,6 @@ dnode_partial_zero(dnode_t *dn, uint64_t off, uint64_t blkoff, uint64_t len,
 	rw_enter(&dn->dn_struct_rwlock, RW_READER);
 	res = dbuf_hold_impl(dn, 0, dbuf_whichblock(dn, 0, off), TRUE, FALSE,
 	    FTAG, &db);
-	rw_exit(&dn->dn_struct_rwlock);
 	if (res == 0) {
 		db_lock_type_t dblt;
 		boolean_t dirty;
@@ -2285,6 +2284,7 @@ dnode_partial_zero(dnode_t *dn, uint64_t off, uint64_t blkoff, uint64_t len,
 		dirty = !list_is_empty(&db->db_dirty_records) ||
 		    (db->db_blkptr && !BP_IS_HOLE(db->db_blkptr));
 		dmu_buf_unlock_parent(db, dblt, FTAG);
+		rw_exit(&dn->dn_struct_rwlock);
 		if (dirty) {
 			caddr_t data;
 
@@ -2293,6 +2293,8 @@ dnode_partial_zero(dnode_t *dn, uint64_t off, uint64_t blkoff, uint64_t len,
 			memset(data + blkoff, 0, len);
 		}
 		dbuf_rele(db, FTAG);
+	} else {
+		rw_exit(&dn->dn_struct_rwlock);
 	}
 }
 
