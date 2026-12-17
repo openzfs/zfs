@@ -41,6 +41,7 @@ typedef struct zfs_rangelock {
 	kmutex_t rl_lock;
 	zfs_rangelock_cb_t *rl_cb;
 	void *rl_arg;
+	uint_t rl_write_waiters;
 } zfs_rangelock_t;
 
 typedef struct zfs_locked_range {
@@ -66,6 +67,8 @@ zfs_locked_range_t *zfs_rangelock_tryenter(zfs_rangelock_t *,
     uint64_t, uint64_t, zfs_rangelock_type_t);
 void zfs_rangelock_exit(zfs_locked_range_t *);
 void zfs_rangelock_reduce(zfs_locked_range_t *, uint64_t, uint64_t);
+boolean_t zfs_rangelock_exit_wanted(zfs_locked_range_t *);
+boolean_t zfs_rangelock_write_waiting(zfs_rangelock_t *);
 
 #ifdef	__cplusplus
 }

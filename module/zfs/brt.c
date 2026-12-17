@@ -1396,6 +1396,43 @@ brt_pending_remove(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx)
 		kmem_cache_free(brt_entry_cache, bre);
 }
 
+/*
+ * Whether a clone in txg added a reference to bp's block that
+ * brt_pending_apply() has not counted yet.  The caller keeps txg
+ * from syncing, and txg - TXG_SIZE has synced.  So the trees it
+ * reads hold only txg's clones, and syncing context, which changes
+ * the syncing txg's trees without their locks, does not touch them.
+ */
+boolean_t
+brt_pending_in_txg(spa_t *spa, const blkptr_t *bp, uint64_t txg)
+{
+	brt_entry_t bre_search;
+	kmutex_t *lock;
+	avl_tree_t *tree;
+	boolean_t found;
+
+	bre_search.bre_bp = *bp;
+	if (BP_GET_DEDUP(bp)) {
+		brt_dedup_shard_t *bds =
+		    &spa->spa_brt_dedup[BRT_DEDUP_SHARD(bp)];
+
+		lock = &bds->bds_lock;
+		tree = &bds->bds_tree[txg & TXG_MASK];
+	} else {
+		brt_vdev_t *brtvd = brt_vdev(spa,
+		    DVA_GET_VDEV(&bp->blk_dva[0]), B_FALSE);
+
+		if (brtvd == NULL)
+			return (B_FALSE);
+		lock = &brtvd->bv_pending_lock;
+		tree = &brtvd->bv_pending_tree[txg & TXG_MASK];
+	}
+	mutex_enter(lock);
+	found = avl_find(tree, &bre_search, NULL) != NULL;
+	mutex_exit(lock);
+	return (found);
+}
+
 typedef struct brt_pending_vdev_arg {
 	spa_t		*bpva_spa;
 	brt_vdev_t	*bpva_brtvd;

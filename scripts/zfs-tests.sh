@@ -207,7 +207,8 @@ find_runfile() {
 # called by the CI.  It will periodically need to be updated as new
 # tests are added, but everything will still work even if a test is not in
 # the database.
-declare -A testdb=(["mmp"]=1226 ["fault"]=908 ["events"]=774 ["raidz"]=712
+declare -A testdb=(["clonedup"]=1900
+["mmp"]=1226 ["fault"]=908 ["events"]=774 ["raidz"]=712
 ["l2arc"]=471 ["slog"]=450 ["zpool_scrub"]=436 ["zpool_import"]=429
 ["bclone"]=413 ["redundancy"]=355 ["replacement"]=320 ["rsend"]=305
 ["trim"]=290 ["compression"]=270 ["direct"]=259 ["zpool_wait"]=254

@@ -2872,7 +2872,10 @@ dmu_read_l0_bps(objset_t *os, uint64_t object, uint64_t offset, uint64_t length,
 		return (error);
 	}
 
-	ASSERT3U(numbufs, <=, *nbpsp);
+	if (numbufs > *nbpsp) {
+		dmu_buf_rele_array(dbp, numbufs, FTAG);
+		return (SET_ERROR(EINVAL));
+	}
 
 	for (int i = 0; i < numbufs; i++) {
 		dbuf = dbp[i];

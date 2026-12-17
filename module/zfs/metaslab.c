@@ -5781,10 +5781,12 @@ remap_blkptr_cb(uint64_t inner_offset, vdev_t *vd, uint64_t offset,
  * callback can be called multiple times if the original indirect DVA refers
  * to another indirect DVA, etc).
  *
- * Returns TRUE if the BP was remapped.
+ * Returns TRUE if the BP was remapped.  With err, a range that a
+ * mapping does not cover sets *err to ECKSUM and returns FALSE.
  */
-boolean_t
-spa_remap_blkptr(spa_t *spa, blkptr_t *bp, spa_remap_cb_t callback, void *arg)
+static boolean_t
+spa_remap_blkptr_impl(spa_t *spa, blkptr_t *bp,
+    spa_remap_cb_t callback, void *arg, int *err)
 {
 	remap_blkptr_cb_arg_t rbca;
 
@@ -5849,13 +5851,46 @@ spa_remap_blkptr(spa_t *spa, blkptr_t *bp, spa_remap_cb_t callback, void *arg)
 	 * as we go from the one indirect vdev to the next one (either concrete
 	 * or indirect again) in that order.
 	 */
-	vd->vdev_ops->vdev_op_remap(vd, offset, size, remap_blkptr_cb, &rbca);
+	if (err == NULL) {
+		vd->vdev_ops->vdev_op_remap(vd, offset, size,
+		    remap_blkptr_cb, &rbca);
+	} else {
+		*err = vdev_indirect_remap_impl(vd, offset, size,
+		    remap_blkptr_cb, &rbca);
+		if (*err != 0)
+			return (B_FALSE);
+	}
 
 	/* Check if the DVA wasn't remapped because it is a split block */
 	if (DVA_GET_VDEV(&rbca.rbca_bp->blk_dva[0]) == vd->vdev_id)
 		return (B_FALSE);
 
 	return (B_TRUE);
+}
+
+boolean_t
+spa_remap_blkptr(spa_t *spa, blkptr_t *bp, spa_remap_cb_t callback,
+    void *arg)
+{
+	return (spa_remap_blkptr_impl(spa, bp, callback, arg, NULL));
+}
+
+/*
+ * spa_remap_blkptr() for a block pointer that can be stale.  Its
+ * DVA[0] can name a range that no removal copied, and then this
+ * returns ECKSUM and can leave bp partly remapped.  Otherwise it
+ * returns 0 and sets *remapped to what spa_remap_blkptr() returns.
+ * callback and arg are as for spa_remap_blkptr().
+ */
+int
+spa_remap_blkptr_stale(spa_t *spa, blkptr_t *bp,
+    spa_remap_cb_t callback, void *arg, boolean_t *remapped)
+{
+	int err = 0;
+
+	*remapped = spa_remap_blkptr_impl(spa, bp, callback, arg,
+	    &err);
+	return (err);
 }
 
 /*
