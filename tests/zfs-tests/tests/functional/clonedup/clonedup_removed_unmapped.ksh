@@ -78,7 +78,8 @@ typeset want="" sum
 log_must truncate -s 512m $va
 log_must truncate -s $MINVDEVSIZE $vb
 log_must zpool create -f -o feature@clonedup=enabled \
-    -O recordsize=128k -O compression=off $TESTPOOL $va $vb
+    -o clonedup_table=$CD_TABLE -O recordsize=128k \
+    -O compression=off $TESTPOOL $va $vb
 log_must zfs create $TESTPOOL/src
 log_must zfs create $TESTPOOL/dst
 log_must zpool set allocating=off $TESTPOOL $vb

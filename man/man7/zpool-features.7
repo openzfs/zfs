@@ -466,6 +466,21 @@ This feature becomes
 when a run other than a dry run starts and returns to being
 .Sy enabled
 when the run completes or is canceled.
+.Pp
+While this feature is enabled, runs also keep the table of known
+duplicates that the
+.Sy clonedup_table
+pool property in
+.Xr zpoolprops 7
+controls.
+The table does not make this feature
+.Sy active .
+Software without the table can import the pool and leaves the table as it is.
+Its scrub lists a damaged entry block as a permanent error under
+.Sy <metadata> ,
+and its
+.Xr zdb 8
+reports the table's objects as leaked.
 .
 .feature org.openzfs device_rebuild yes
 This feature enables the ability for the

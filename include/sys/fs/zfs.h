@@ -325,6 +325,7 @@ typedef enum {
 	ZPOOL_PROP_SELOG_EXPANDSZ,
 	ZPOOL_PROP_SELOG_FRAGMENTATION,
 	ZPOOL_PROP_LAST_CLONEDUP_TXG,
+	ZPOOL_PROP_CLONEDUP_TABLE,
 	ZPOOL_NUM_PROPS
 } zpool_prop_t;
 
@@ -1284,7 +1285,23 @@ typedef enum pool_clonedup_phase {
 	 * even when they run first.
 	 */
 	POOL_CLONEDUP_COUNT,	/* count keys before indexing them */
+	POOL_CLONEDUP_LOAD,	/* read the table at run start */
+	POOL_CLONEDUP_TABLE,	/* write the partition's table */
+	POOL_CLONEDUP_LOOKUP,	/* look new keys up in the table */
+	POOL_CLONEDUP_PRUNE,	/* walk the pool for the table */
+	POOL_CLONEDUP_MERGE,	/* write the pruned table */
 } pool_clonedup_phase_t;
+
+/*
+ * Values of the clonedup_table pool property: 0 is off, and any
+ * other value is ZPOOL_CLONEDUP_TABLE_ON plus the bits below.
+ */
+#define	ZPOOL_CLONEDUP_TABLE_OFF	0
+#define	ZPOOL_CLONEDUP_TABLE_ON		1
+#define	ZPOOL_CLONEDUP_TABLE_SPECIAL	1	/* not data */
+#define	ZPOOL_CLONEDUP_TABLE_FULL	2	/* not sparse */
+#define	ZPOOL_CLONEDUP_TABLE_ALL	4	/* not dups */
+#define	ZPOOL_CLONEDUP_TABLE_MAX	8
 
 typedef enum {
 	CS_NONE,
@@ -1407,7 +1424,15 @@ typedef struct pool_scan_stat {
 	/* clonedup values not stored on disk */
 	uint64_t	pss_clonedup_apply_total; /* to apply */
 	uint64_t	pss_clonedup_apply_done; /* applied */
+	uint64_t	pss_clonedup_walk; /* POOL_CLONEDUP_WALK_* */
 } pool_scan_stat_t;
+
+/*
+ * pss_clonedup_walk: the walk serves every partition, or the prune
+ * fills scope all.
+ */
+#define	POOL_CLONEDUP_WALK_EVERY	(1ULL << 0)
+#define	POOL_CLONEDUP_WALK_FILL		(1ULL << 1)
 
 #define	POOL_SCAN_STAT_VALID(field, uint64_t_field_count) \
 	((uint64_t_field_count * sizeof (uint64_t)) >= \

@@ -311,6 +311,13 @@ dump_write_record(drr_packet_t *item)
 		    item->dp_payload_size,
 		    (u_longlong_t)drrw->drr_key.ddk_prop,
 		    stringify_encryption_fields(&drrw->drr_salt));
+		if (drrw->drr_flags & DRR_WRITE_HINT) {
+			printf("    hint refguid = %llx "
+			    "refobject = %llu refoffset = %llu\n",
+			    (u_longlong_t)drrw->drr_hint_refguid,
+			    (u_longlong_t)drrw->drr_hint_refobject,
+			    (u_longlong_t)drrw->drr_hint_refoffset);
+		}
 	}
 	maybe_dump_payload(item);
 }

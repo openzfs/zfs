@@ -18,7 +18,7 @@
 
 #
 # DESCRIPTION:
-#	zfs receive -k refuses -c and -A.  Where
+#	zfs receive -k refuses -c and -A, and -K refuses -c.  Where
 #	the pass cannot run, the receive still succeeds, runs no pass
 #	and warns on stderr without -v, with its own reason for each
 #	cause.  The causes are a clonedup run holding the index,
@@ -96,6 +96,8 @@ log_must eval "zfs send $TESTPOOL/src@1 > $stream"
 # the options that do not go together
 skips_refused "$combo: -k cannot be used with -c" \
     -k -c $TESTPOOL/src@1
+skips_refused "$combo: -K cannot be used with -c" \
+    -K -c $TESTPOOL/src@1
 
 # -A refuses -k, and leaves the partial receive alone
 log_must eval "head -c $((CD_BS * CD_BLOCKS / 2)) $stream > $part"
@@ -159,7 +161,8 @@ clonedup_leakcheck
 
 # a pool without block_cloning
 log_must zpool destroy -f $TESTPOOL
-log_must zpool create -f -o feature@block_cloning=disabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@block_cloning=disabled \
     -O compression=off $TESTPOOL $(clonedup_disks)
 skips_skipped $stream $TESTPOOL/rcv \
     "the block_cloning feature is not enabled"

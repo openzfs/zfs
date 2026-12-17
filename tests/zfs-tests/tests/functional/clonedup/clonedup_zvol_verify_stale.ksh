@@ -177,7 +177,8 @@ log_must save_tunable TXG_TIMEOUT
 # A small pool keeps the initialize short.
 log_must mkdir $VS_DIR
 log_must truncate -s $MINVDEVSIZE $VS_DIR/v1
-log_must zpool create -f -o feature@clonedup=enabled \
+log_must zpool create -f -o clonedup_table=$CD_TABLE \
+    -o feature@clonedup=enabled \
     -O recordsize=128k -O compression=off $TESTPOOL $VS_DIR/v1
 
 clonedup_write /$TESTPOOL/a $VS_NBLK
