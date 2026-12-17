@@ -15,7 +15,7 @@
 .\" Copyright (c) 2017 Lawrence Livermore National Security, LLC.
 .\" Copyright (c) 2017 Intel Corporation.
 .\"
-.Dd October 20, 2026
+.Dd December 13, 2026
 .Dt ZDB 8
 .Os
 .
@@ -103,6 +103,12 @@
 .Nm
 .Fl -anyraid-map
 .Ar poolname Op Ar vdev Ns …
+.Nm
+.Fl -errlog
+.Op Fl v
+.Op Fl e Oo Fl V Oc Oo Fl p Ar path Oc Ns …
+.Op Fl U Ar cache
+.Ar poolname
 .
 .Sh DESCRIPTION
 The
@@ -470,6 +476,12 @@ Dump the contents of the block reference tables.
 Display the current uberblock.
 .It Fl -anyraid-map
 Display information about the mappings of one or all anyraid vdevs in the pool.
+.It Fl -errlog
+Display the persistent error log of the pool, as reported by
+.Nm zpool Cm status Fl v ,
+as a list of block bookmarks.
+.It Fl -errlog Fl v
+Also resolve each entry to a dataset name and file path, where possible.
 .El
 .Pp
 Other options:
