@@ -2,7 +2,6 @@
 Description=Import ZFS pools by cache file
 Documentation=man:zpool(8)
 DefaultDependencies=no
-Wants=systemd-udev-settle.service
 After=systemd-udev-settle.service
 After=systemd-udev-trigger.service
 After=systemd-modules-load.service
