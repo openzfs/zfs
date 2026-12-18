@@ -48,7 +48,6 @@ int
 zfs_resolve_shortname(const char *name, char *path, size_t len)
 {
 	const char *env = getenv("ZPOOL_IMPORT_PATH");
-	char resolved_path[PATH_MAX];
 
 	if (env) {
 		for (;;) {
@@ -82,13 +81,17 @@ zfs_resolve_shortname(const char *name, char *path, size_t len)
 	 * must contain a directory prefix like './file1' or '../file1'.  Simply
 	 * passing 'file1' is not allowed, as it may match a block device name.
 	 */
-	if ((strncmp(name, "./", 2) == 0 || strncmp(name, "../", 3) == 0) &&
-	    realpath(name, resolved_path) != NULL) {
-		if (access(resolved_path, F_OK) == 0) {
-			if (strlen(resolved_path) + 1 <= len) {
-				if (strlcpy(path, resolved_path, len) < len)
+	if (strncmp(name, "./", 2) == 0 || strncmp(name, "../", 3) == 0) {
+		char *resolved_path = realpath(name, NULL);
+		if (resolved_path != NULL) {
+			if (access(resolved_path, F_OK) == 0 &&
+			    strlen(resolved_path) + 1 <= len) {
+				if (strlcpy(path, resolved_path, len) < len) {
+					free(resolved_path);
 					return (0); /* success */
+				}
 			}
+			free(resolved_path);
 		}
 	}
 	return (errno = ENOENT);
@@ -106,7 +109,7 @@ zfs_strcmp_shortname(const char *name, const char *cmp_name, int wholedisk)
 {
 	int path_len, cmp_len, i = 0, error = ENOENT;
 	char *dir, *env, *envdup = NULL, *tmp = NULL;
-	char path_name[MAXPATHLEN];
+	char *path_name;
 	const char *const *zpool_default_import_path = NULL;
 	size_t count;
 
@@ -115,10 +118,18 @@ zfs_strcmp_shortname(const char *name, const char *cmp_name, int wholedisk)
 
 	if (env) {
 		envdup = strdup(env);
+		if (envdup == NULL)
+			return (ENOMEM);
 		dir = strtok_r(envdup, ":", &tmp);
 	} else {
 		zpool_default_import_path = zpool_default_search_paths(&count);
 		dir = (char *)zpool_default_import_path[i];
+	}
+
+	path_name = malloc(MAXPATHLEN);
+	if (path_name == NULL) {
+		free(envdup);
+		return (ENOMEM);
 	}
 
 	while (dir) {
@@ -146,8 +157,8 @@ zfs_strcmp_shortname(const char *name, const char *cmp_name, int wholedisk)
 		}
 	}
 
-	if (env)
-		free(envdup);
+	free(path_name);
+	free(envdup);
 
 	return (error);
 }
@@ -161,22 +172,37 @@ int
 zfs_strcmp_pathname(const char *name, const char *cmp, int wholedisk)
 {
 	int path_len, cmp_len;
-	char path_name[MAXPATHLEN];
-	char cmp_name[MAXPATHLEN];
-	char *dir, *tmp = NULL;
+	char *path_name;
+	char *cmp_name;
+	size_t j = 0;
 
 	/* Strip redundant slashes if they exist due to ZPOOL_IMPORT_PATH */
-	cmp_name[0] = '\0';
-	(void) strlcpy(path_name, cmp, sizeof (path_name));
-	for (dir = strtok_r(path_name, "/", &tmp);
-	    dir != NULL;
-	    dir = strtok_r(NULL, "/", &tmp)) {
-		strlcat(cmp_name, "/", sizeof (cmp_name));
-		strlcat(cmp_name, dir, sizeof (cmp_name));
+	cmp_name = malloc(strlen(cmp) + 2);
+	if (cmp_name == NULL)
+		return (ENOMEM);
+
+	for (const char *p = cmp; *p != '\0'; ) {
+		while (*p == '/')
+			p++;
+		if (*p == '\0')
+			break;
+		cmp_name[j++] = '/';
+		while (*p != '\0' && *p != '/')
+			cmp_name[j++] = *p++;
+	}
+	cmp_name[j] = '\0';
+
+	if (name[0] != '/') {
+		int err = zfs_strcmp_shortname(name, cmp_name, wholedisk);
+		free(cmp_name);
+		return (err);
 	}
 
-	if (name[0] != '/')
-		return (zfs_strcmp_shortname(name, cmp_name, wholedisk));
+	path_name = malloc(MAXPATHLEN);
+	if (path_name == NULL) {
+		free(cmp_name);
+		return (ENOMEM);
+	}
 
 	(void) strlcpy(path_name, name, MAXPATHLEN);
 	path_len = strlen(path_name);
@@ -184,12 +210,16 @@ zfs_strcmp_pathname(const char *name, const char *cmp, int wholedisk)
 
 	if (wholedisk) {
 		path_len = zfs_append_partition(path_name, MAXPATHLEN);
-		if (path_len == -1)
+		if (path_len == -1) {
+			free(path_name);
+			free(cmp_name);
 			return (ENOMEM);
+		}
 	}
 
-	if ((path_len != cmp_len) || strcmp(path_name, cmp_name))
-		return (ENOENT);
-
-	return (0);
+	int rv = ((path_len != cmp_len) || strcmp(path_name, cmp_name)) ?
+	    ENOENT : 0;
+	free(path_name);
+	free(cmp_name);
+	return (rv);
 }
