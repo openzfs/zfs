@@ -2338,11 +2338,16 @@ ZTS_SCRIPT_FILES = \
 	functional/removal/removal_with_zdb.ksh \
 	functional/removal/removal_with_zil.ksh \
 	functional/removal/remove_attach_mirror.ksh \
+	functional/removal/remove_empty_vdev.ksh \
 	functional/removal/remove_expanded.ksh \
 	functional/removal/remove_indirect.ksh \
+	functional/removal/remove_labels_after_hole.ksh \
 	functional/removal/remove_mirror.ksh \
 	functional/removal/remove_mirror_sanity.ksh \
+	functional/removal/remove_not_empty.ksh \
 	functional/removal/remove_raidz.ksh \
+	functional/removal/remove_raidz_busy.ksh \
+	functional/removal/remove_raidz_empty.ksh \
 	functional/rename_dirs/cleanup.ksh \
 	functional/rename_dirs/rename_dirs_001_pos.ksh \
 	functional/rename_dirs/setup.ksh \
