@@ -834,8 +834,24 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 			} else {
 				blksz = zfsvfs->z_max_blksz;
 			}
-			blksz = MIN(blksz, P2ROUNDUP(end_size,
-			    SPA_MINBLOCKSIZE));
+
+			/*
+			 * Each growth copies the whole first block.  Rounding
+			 * every small append to a sector makes the total copy
+			 * cost quadratic.  Grow in power-of-two steps of at
+			 * most 1/16 of the old block.  Only round up small
+			 * appends, so a single write, a sparse extension or
+			 * a large final write gets no extra padding.
+			 */
+			uint64_t align = SPA_MINBLOCKSIZE;
+			if (woff != 0 && woff == zp->z_size &&
+			    zp->z_blksz >= 32 * SPA_MINBLOCKSIZE) {
+				uint64_t step =
+				    1ULL << (highbit64(zp->z_blksz) - 5);
+				if (n < step)
+					align = step;
+			}
+			blksz = MIN(blksz, P2ROUNDUP(end_size, align));
 			blksz = MAX(blksz, zp->z_blksz);
 		} else {
 			blksz = zp->z_blksz;
