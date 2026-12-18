@@ -161,9 +161,12 @@ do_bad_string(zfs_cmd_t *zc, nvlist_t *innvl)
 	 * string should run pass the end of the packed buffer.
 	 */
 	if (nvpair_value_string(lastseen, &str) != 0) {
-		if (nvpair_value_string_array(lastseen, &arr, &n) == 0)
-			str = arr[n-1];
+		if (nvpair_value_string_array(lastseen, &arr, &n) == 0 &&
+		    n > 0)
+			str = arr[n - 1];
 	}
+	if (str == NULL)
+		return;
 
 	/*
 	 * We now have the last string.  Corrupt everything from the NULL
@@ -173,8 +176,12 @@ do_bad_string(zfs_cmd_t *zc, nvlist_t *innvl)
 	packed = (char *)(uintptr_t)zc->zc_nvlist_src;
 	size = zc->zc_nvlist_src_size;
 
-	off = memmem(packed, size, str, strlen(str));
 	off_size = strlen(str);
+	if (off_size == 0)
+		return;
+	off = memmem(packed, size, str, off_size);
+	if (off == NULL)
+		return;
 
 	memset(&off[off_size - 1], '!', (packed + size) -
 	    (&off[off_size - 1]));
