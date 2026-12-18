@@ -2327,6 +2327,7 @@ ZTS_SCRIPT_FILES = \
 	functional/removal/removal_with_ganging.ksh \
 	functional/removal/removal_with_hole.ksh \
 	functional/removal/removal_with_missing_log.ksh \
+	functional/removal/removal_with_offline_dest.ksh \
 	functional/removal/removal_with_indirect.ksh \
 	functional/removal/removal_with_rebuild.ksh \
 	functional/removal/removal_with_remove.ksh \
