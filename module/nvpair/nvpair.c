@@ -15,6 +15,7 @@
  * Copyright (c) 2015, 2017 by Delphix. All rights reserved.
  * Copyright 2018 RackTop Systems.
  * Copyright (c) 2026, TrueNAS.
+ * Copyright 2026 Oxide Computer Company
  */
 
 /*
@@ -1024,19 +1025,15 @@ nvlist_remove_nvpair(nvlist_t *nvl, nvpair_t *nvp)
  *	DATA_TYPE_STRING_ARRAY
  * Is data == NULL then the size of the string(s) is excluded.
  *
- * If 'max_size' is non-zero, then don't look beyond 'max_size' number of
- * bytes when calculating a value size. Note that 'max_size' should include
- * the NULL terminator byte when calculating string size.  If 'max_size' is 0,
- * it is ignored.
+ * Don't look beyond 'max_size' bytes of a string value, including its NUL
+ * terminator.  For a value that is in a packed nvpair, 'max_size' is the size
+ * of the value region, which can be 0.  For any other value, pass INT32_MAX.
  */
 static int
 i_get_value_size(data_type_t type, const void *data, uint_t nelem,
     size_t max_size)
 {
 	uint64_t value_sz;
-
-	if (max_size == 0)
-		max_size = INT32_MAX;
 
 	if (i_validate_type_nelem(type, nelem) != 0)
 		return (-1);
@@ -1220,7 +1217,7 @@ nvlist_add_common(nvlist_t *nvl, const char *name,
 	 * In case of data types DATA_TYPE_STRING and DATA_TYPE_STRING_ARRAY
 	 * is the size of the string(s) included.
 	 */
-	if ((value_sz = i_get_value_size(type, data, nelem, 0)) < 0)
+	if ((value_sz = i_get_value_size(type, data, nelem, INT32_MAX)) < 0)
 		return (EINVAL);
 
 	if (i_validate_nvpair_value(type, nelem, data) != 0)
