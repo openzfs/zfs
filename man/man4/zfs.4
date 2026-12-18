@@ -2470,6 +2470,17 @@ Intended for testing/debugging.
 Maximum amount of data that can be concurrently issued at once for scrubs and
 resilvers per leaf device, given in bytes.
 .
+.It Sy zfs_scan_vdev_limit_ios Ns = Ns Sy 32 Pq uint
+Maximum number of non-sequential I/Os that can be concurrently issued at once
+for scrubs and resilvers per leaf device, in addition to
+.Sy zfs_scan_vdev_limit .
+It prevents excessive queuing of small random reads, which TXG sync has to
+wait for.
+I/Os within
+.Sy zfs_vdev_read_gap_limit
+from the previous one are not counted, since they are likely to be aggregated.
+Vdevs of only non-rotational devices are not limited.
+.
 .It Sy zfs_send_corrupt_data Ns = Ns Sy 0 Ns | Ns 1 Pq int
 Allow sending of corrupt data (ignore read/checksum errors when sending).
 .
