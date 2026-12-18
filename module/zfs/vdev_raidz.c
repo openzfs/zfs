@@ -2933,6 +2933,15 @@ vdev_raidz_checksum_error(zio_t *zio, raidz_col_t *rc, abd_t *bad_data)
 {
 	vdev_t *vd = zio->io_vd->vdev_child[rc->rc_devidx];
 
+	/*
+	 * A child whose DTL says it lacks this txg holds a stale copy of
+	 * the column. The column is still repaired, but the stale copy is
+	 * not a checksum error of the child. zfs_ereport_is_valid() drops
+	 * the ereport of a leaf read in a DTL region for the same reason.
+	 */
+	if (vdev_dtl_contains(vd, DTL_MISSING, zio->io_txg, 1))
+		return;
+
 	if (!(zio->io_flags & ZIO_FLAG_SPECULATIVE) &&
 	    zio->io_priority != ZIO_PRIORITY_REBUILD) {
 		zio_bad_cksum_t zbc;
