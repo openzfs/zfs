@@ -31,6 +31,7 @@
 /mmap_sync
 /mmapwrite
 /nvlist_to_lua
+/nvlist_unterminated
 /randfree_file
 /randwritecomp
 /read_dos_attributes

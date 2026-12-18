@@ -92,6 +92,9 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_to_lua
 	libzfs_core.la \
 	libnvpair.la
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_unterminated
+%C%_nvlist_unterminated_LDADD = libnvpair.la
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/rm_lnkcnt_zero_file
 %C%_rm_lnkcnt_zero_file_LDADD = -lpthread
 
