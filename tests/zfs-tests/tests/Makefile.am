@@ -2012,6 +2012,7 @@ ZTS_SCRIPT_FILES = \
 	functional/libzfs/cleanup.ksh \
 	functional/libzfs/libzfs_input.ksh \
 	functional/libzfs/libzfs_mnttab_cache.ksh \
+	functional/libzfs/libzfs_nvlist_unterminated.ksh \
 	functional/libzfs/libzfs_unterminated_strings.ksh \
 	functional/libzfs/setup.ksh \
 	functional/limits/cleanup.ksh \
