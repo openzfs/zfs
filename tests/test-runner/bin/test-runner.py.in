@@ -55,9 +55,14 @@ LOG_OUT = 'LOG_OUT'
 LOG_ERR = 'LOG_ERR'
 LOG_FILE_OBJ = None
 LEAKS_FILE = 'leaks'
-# Run argv[2:] after writing its process group to argv[1].
-RECORD_PGID = ('import os, sys\n'
+# Run argv[2:] after writing its process group to argv[1], with the signal
+# dispositions subprocess would have set.
+RECORD_PGID = ('import os, signal, sys\n'
                'open(sys.argv[1], "w").write("%d\\n" % os.getpgrp())\n'
+               'for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):\n'
+               '    sig = getattr(signal, name, None)\n'
+               '    if sig is not None:\n'
+               '        signal.signal(sig, signal.SIG_DFL)\n'
                'os.execvp(sys.argv[2], sys.argv[2:])')
 
 try:
