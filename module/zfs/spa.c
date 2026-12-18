@@ -8960,8 +8960,15 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	} else if (anyraid) {
 		vdev_anyraid_expand(tvd, newvd);
 		vdev_dirty(tvd, VDD_DTL, newvd, txg);
+		/*
+		 * Let this reopen adopt the new child's capacity even when
+		 * autoexpand is disabled, then clear the flag.  Leaving it
+		 * set would let every later open adopt size changes and would
+		 * keep spa_async_remove() from acting on this vdev.
+		 */
 		tvd->vdev_expanding = B_TRUE;
 		vdev_reopen(tvd);
+		tvd->vdev_expanding = B_FALSE;
 		spa->spa_ccw_fail_time = 0;
 		spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
 	} else {
