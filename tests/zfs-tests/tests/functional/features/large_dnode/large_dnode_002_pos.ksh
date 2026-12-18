@@ -58,10 +58,8 @@ for ((i=0; i < ${#prop_values[*]}; i++)) ; do
 	log_must zfs set dnsize=$prop_val $TEST_FS
 	touch $file
 	xattr_size=${xattr_sizes[$i]}
-	xattr_name=user.foo
-	xattr_val=$(dd if=/dev/urandom bs=1 count=$xattr_size |
-	    openssl enc -a -A)
-	log_must setfattr -n $xattr_name -v 0s$xattr_val $file
+	log_must eval "dd if=/dev/urandom bs=1 count=$xattr_size |
+	    set_xattr_stdin foo $file"
 	inodes[$i]=$(ls -li $file | awk '{print $1}')
 done
 

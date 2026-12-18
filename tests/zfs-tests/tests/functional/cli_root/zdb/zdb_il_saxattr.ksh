@@ -56,18 +56,10 @@ log_must dd if=/dev/zero of=$TESTDIR/sync conv=fsync bs=1 count=1
 log_must zpool freeze $TESTPOOL
 
 log_must touch $TESTDIR/file
-case "$UNAME" in
-FreeBSD)
-	log_must eval "printf 'zdbval\\000' | \
-	    setextattr -i user zdbname $TESTDIR/file"
-	log_must setextattr user zdbplain zdbtext $TESTDIR/file
-	;;
-*)
-	# "zdbval" followed by a NUL byte
-	log_must setfattr -n user.zdbname -v 0x7a646276616c00 $TESTDIR/file
-	log_must setfattr -n user.zdbplain -v zdbtext $TESTDIR/file
-	;;
-esac
+
+log_must eval "printf 'zdbval\\000' | \
+    set_xattr_stdin zdbname $TESTDIR/file"
+log_must set_xattr zdbplain zdbtext $TESTDIR/file
 
 log_must zfs unmount $TESTPOOL
 log_must eval "zdb -ivvvvv $TESTPOOL > $OUT"
