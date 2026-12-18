@@ -2243,6 +2243,25 @@ spa_sync_time_logger(spa_t *spa, uint64_t txg, boolean_t force)
 	dmu_tx_commit(tx);
 }
 
+/*
+ * Set spa_final_txg before the pool is unloaded.  After this, nothing may
+ * dirty a txg past the open txg.
+ */
+static void
+spa_set_final_txg(spa_t *spa)
+{
+	uint64_t txg = spa_last_synced_txg(spa) + 1;
+
+	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
+	/*
+	 * The open txg is the last txg that may be dirtied.
+	 */
+	if (spa->spa_sync_on)
+		txg = spa_open_txg(spa);
+	spa->spa_final_txg = txg + TXG_DEFER_SIZE;
+	spa_config_exit(spa, SCL_ALL, FTAG);
+}
+
 static void
 spa_unload_sync_time_logger(spa_t *spa)
 {
@@ -2256,8 +2275,7 @@ spa_unload_sync_time_logger(spa_t *spa)
 	dmu_tx_commit(tx);
 
 	/*
-	 * The caller derives spa_final_txg from spa_last_synced_txg, so this
-	 * write has to reach disk before that happens.
+	 * Sync this write before the caller sets spa_final_txg.
 	 */
 	txg_wait_synced(spa_get_dsl(spa), txg);
 }
@@ -2360,10 +2378,7 @@ spa_unload(spa_t *spa)
 			l2arc_spa_rebuild_stop(spa);
 		}
 
-		spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
-		spa->spa_final_txg = spa_last_synced_txg(spa) +
-		    TXG_DEFER_SIZE + 1;
-		spa_config_exit(spa, SCL_ALL, FTAG);
+		spa_set_final_txg(spa);
 	}
 
 	/*
@@ -8153,12 +8168,8 @@ spa_export_common(const char *pool, int new_state, nvlist_t **oldconfig,
 		if (spa_should_flush_logs_on_unload(spa))
 			spa_unload_log_sm_flush_all(spa);
 
-		if (new_state != POOL_STATE_UNINITIALIZED && !hardforce) {
-			spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
-			spa->spa_final_txg = spa_last_synced_txg(spa) +
-			    TXG_DEFER_SIZE + 1;
-			spa_config_exit(spa, SCL_ALL, FTAG);
-		}
+		if (new_state != POOL_STATE_UNINITIALIZED && !hardforce)
+			spa_set_final_txg(spa);
 	}
 
 export_spa:
