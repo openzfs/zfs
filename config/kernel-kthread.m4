@@ -88,12 +88,121 @@ AC_DEFUN([ZFS_AC_KERNEL_SRC_KTHREAD_DEQUEUE_SIGNAL], [
 	])
 ])
 
+AC_DEFUN([ZFS_AC_KERNEL_KTHREAD_HK_DOMAIN], [
+	dnl #
+	dnl # 5.18 API changed enum hk_flags to enum hk_type and renamed the
+	dnl # HK_FLAG_* values to HK_TYPE_*.
+	dnl #
+	AC_MSG_CHECKING([whether housekeeping_cpumask(HK_TYPE_DOMAIN/HK_TYPE_TICK) is available])
+	ZFS_LINUX_TEST_RESULT([housekeeping_cpumask_hk_type_domain], [
+		AC_MSG_RESULT(yes)
+		AC_DEFINE(HAVE_HK_TYPE_DOMAIN, 1,
+		    [housekeeping_cpumask() takes enum hk_type])
+	], [
+		AC_MSG_RESULT(no)
+		AC_MSG_CHECKING([whether housekeeping_cpumask(HK_FLAG_DOMAIN/HK_FLAG_TICK) is available])
+		ZFS_LINUX_TEST_RESULT([housekeeping_cpumask_hk_flag_domain], [
+			AC_MSG_RESULT(yes)
+			AC_DEFINE(HAVE_HK_FLAG_DOMAIN, 1,
+			    [housekeeping_cpumask() takes enum hk_flags])
+		], [
+			AC_MSG_RESULT(no)
+		])
+	])
+])
+
+AC_DEFUN([ZFS_AC_KERNEL_KTHREAD_AFFINE_PREFERRED], [
+	dnl #
+	dnl # kthread_affine_preferred() was added in 6.14 and exported in 6.17;
+	dnl # HK_TYPE_DOMAIN_BOOT was added in 7.0.  Requiring both selects
+	dnl # preferred affinity, which follows dynamic cpuset isolated partition
+	dnl # updates, on 7.0 and newer kernels.
+	dnl #
+	AC_MSG_CHECKING([whether kthread_affine_preferred() is available])
+	ZFS_LINUX_TEST_RESULT_SYMBOL([kthread_affine_preferred],
+	    [kthread_affine_preferred], [kernel/kthread.c], [
+		AC_MSG_RESULT(yes)
+		AC_DEFINE(HAVE_KTHREAD_AFFINE_PREFERRED, 1,
+		    [kthread_affine_preferred() is available])
+	], [
+		AC_MSG_RESULT(no)
+	])
+])
+
+AC_DEFUN([ZFS_AC_KERNEL_CPUSET_CPU_IS_ISOLATED], [
+	dnl #
+	dnl # cpuset_cpu_is_isolated() is available in 6.8-6.19 and was removed
+	dnl # in 7.0, when cpuset isolated partitions moved to housekeeping updates.
+	dnl #
+	AC_MSG_CHECKING([whether cpuset_cpu_is_isolated() is available])
+	ZFS_LINUX_TEST_RESULT_SYMBOL([cpuset_cpu_is_isolated],
+	    [cpuset_cpu_is_isolated], [kernel/cgroup/cpuset.c], [
+		AC_MSG_RESULT(yes)
+		AC_DEFINE(HAVE_CPUSET_CPU_IS_ISOLATED, 1,
+		    [cpuset_cpu_is_isolated() is available])
+	], [
+		AC_MSG_RESULT(no)
+	])
+])
+
 AC_DEFUN([ZFS_AC_KERNEL_KTHREAD], [
 	ZFS_AC_KERNEL_KTHREAD_COMPLETE_AND_EXIT
 	ZFS_AC_KERNEL_KTHREAD_DEQUEUE_SIGNAL
+	ZFS_AC_KERNEL_KTHREAD_HK_DOMAIN
+	ZFS_AC_KERNEL_KTHREAD_AFFINE_PREFERRED
+	ZFS_AC_KERNEL_CPUSET_CPU_IS_ISOLATED
+])
+
+AC_DEFUN([ZFS_AC_KERNEL_SRC_KTHREAD_HK_DOMAIN], [
+	ZFS_LINUX_TEST_SRC([housekeeping_cpumask_hk_type_domain], [
+		#include <linux/sched/isolation.h>
+	], [
+		const struct cpumask *domain __attribute__ ((unused));
+		const struct cpumask *tick __attribute__ ((unused));
+
+		domain = housekeeping_cpumask(HK_TYPE_DOMAIN);
+		tick = housekeeping_cpumask(HK_TYPE_TICK);
+	])
+
+	ZFS_LINUX_TEST_SRC([housekeeping_cpumask_hk_flag_domain], [
+		#include <linux/sched/isolation.h>
+	], [
+		const struct cpumask *domain __attribute__ ((unused));
+		const struct cpumask *tick __attribute__ ((unused));
+
+		domain = housekeeping_cpumask(HK_FLAG_DOMAIN);
+		tick = housekeeping_cpumask(HK_FLAG_TICK);
+	])
+])
+
+AC_DEFUN([ZFS_AC_KERNEL_SRC_KTHREAD_AFFINE_PREFERRED], [
+	ZFS_LINUX_TEST_SRC([kthread_affine_preferred], [
+		#include <linux/kthread.h>
+		#include <linux/sched/isolation.h>
+	], [
+		const struct cpumask *mask __attribute__ ((unused));
+		int (*affine_preferred)(struct task_struct *,
+		    const struct cpumask *) __attribute__ ((unused));
+
+		mask = housekeeping_cpumask(HK_TYPE_DOMAIN_BOOT);
+		affine_preferred = kthread_affine_preferred;
+	])
+])
+
+AC_DEFUN([ZFS_AC_KERNEL_SRC_CPUSET_CPU_IS_ISOLATED], [
+	ZFS_LINUX_TEST_SRC([cpuset_cpu_is_isolated], [
+		#include <linux/cpuset.h>
+	], [
+		bool isolated __attribute__ ((unused));
+
+		isolated = cpuset_cpu_is_isolated(0);
+	])
 ])
 
 AC_DEFUN([ZFS_AC_KERNEL_SRC_KTHREAD], [
 	ZFS_AC_KERNEL_SRC_KTHREAD_COMPLETE_AND_EXIT
 	ZFS_AC_KERNEL_SRC_KTHREAD_DEQUEUE_SIGNAL
+	ZFS_AC_KERNEL_SRC_KTHREAD_HK_DOMAIN
+	ZFS_AC_KERNEL_SRC_KTHREAD_AFFINE_PREFERRED
+	ZFS_AC_KERNEL_SRC_CPUSET_CPU_IS_ISOLATED
 ])
