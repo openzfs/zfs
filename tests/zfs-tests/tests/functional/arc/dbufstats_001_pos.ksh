@@ -27,9 +27,9 @@
 # 1. Create child filesystems with a user property each, so the dbuf
 #    metadata cache holds more dbufs than the comparison tolerance
 # 2. Generate a file with random data in it
-# 3. Store output from dbufs kstat
-# 4. Store output from dbufstats kstat
-# 5. Compare stats presented in dbufstats with stat generated using
+# 3. Store output from dbufs and dbufstats kstats, retrying until the
+#    dbuf cache counters in two dbufstats reads agree
+# 4. Compare stats presented in dbufstats with stat generated using
 #    dbufstat and the dbufs kstat output
 #
 # The dbufs kstat's "dbc" column is set for a dbuf in either the dbuf
@@ -42,8 +42,10 @@
 #
 
 DBUFSTATS_FILE=$(mktemp -t dbufstats.out.XXXXXX)
+DBUFSTATS_PRE_FILE=$(mktemp -t dbufstats.pre.XXXXXX)
 DBUFS_FILE=$(mktemp -t dbufs.out.XXXXXX)
 TOLERANCE=15
+MAX_ATTEMPTS=10
 NUM_FS=8
 
 function cleanup
@@ -53,12 +55,13 @@ function cleanup
 		datasetexists $TESTPOOL/$TESTFS/fs$i && \
 		    destroy_dataset $TESTPOOL/$TESTFS/fs$i
 	done
-	log_must rm -f $TESTDIR/file $DBUFS_FILE $DBUFSTATS_FILE
+	log_must rm -f $TESTDIR/file $DBUFS_FILE $DBUFSTATS_FILE \
+	    $DBUFSTATS_PRE_FILE
 }
 
-function dbufstats_value # stat_name
+function dbufstats_value # stat_name [file]
 {
-	grep "^$1 " "$DBUFSTATS_FILE" | cut -f2 -d' '
+	grep "^$1 " "${2:-$DBUFSTATS_FILE}" | cut -f2 -d' '
 }
 
 function dbufs_count # [dbufstat_filter]
@@ -89,8 +92,32 @@ done
 log_must file_write -o create -f "$TESTDIR/file" -b 1048576 -c 20 -d R
 sync_all_pools
 
-log_must eval "kstat dbufs > $DBUFS_FILE"
-log_must eval "kstat -g dbufstats > $DBUFSTATS_FILE"
+typeset -i attempts=0
+typeset stat before after changed
+while true; do
+	log_must eval "kstat -g dbufstats > $DBUFSTATS_PRE_FILE"
+	log_must eval "kstat dbufs > $DBUFS_FILE"
+	log_must eval "kstat -g dbufstats > $DBUFSTATS_FILE"
+
+	changed=""
+	for stat in cache_count metadata_cache_count cache_total_evicts; do
+		before=$(dbufstats_value "$stat" "$DBUFSTATS_PRE_FILE")
+		after=$(dbufstats_value "$stat")
+		if [[ "$before" != "$after" ]]; then
+			changed="$changed $stat ($before -> $after)"
+		fi
+	done
+	if [[ -z "$changed" ]]; then
+		break
+	fi
+
+	log_note "dbuf caches changed between reads:$changed"
+	attempts=$((attempts + 1))
+	if ((attempts >= MAX_ATTEMPTS)); then
+		log_fail "dbuf caches kept changing between reads:$changed"
+	fi
+	sleep 1
+done
 
 metadata_count=$(dbufstats_value metadata_cache_count)
 log_note "metadata_cache_count is $metadata_count"
