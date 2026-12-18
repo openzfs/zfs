@@ -1525,6 +1525,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_scrub/zpool_scrub_multiple_copies.ksh \
 	functional/cli_root/zpool_scrub/zpool_scrub_multiple_pools.ksh \
 	functional/cli_root/zpool_scrub/zpool_scrub_offline_device.ksh \
+	functional/cli_root/zpool_scrub/zpool_scrub_pending_resilver.ksh \
 	functional/cli_root/zpool_scrub/zpool_scrub_print_repairing.ksh \
 	functional/cli_root/zpool_scrub/zpool_scrub_replace_same_txg.ksh \
 	functional/cli_root/zpool_scrub/zpool_scrub_resilver_defer_disabled.ksh \
