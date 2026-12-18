@@ -1012,8 +1012,14 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 		/* rewrite all disk labels */
 		vdev_config_dirty(spa->spa_root_vdev);
 
-		if (vdev_resilver_needed(spa->spa_root_vdev,
-		    &scn->scn_phys.scn_min_txg, &scn->scn_phys.scn_max_txg)) {
+		uint64_t dtl_min = 0;
+		uint64_t dtl_max = 0;
+		boolean_t needed = vdev_resilver_needed(spa->spa_root_vdev,
+		    &dtl_min, &dtl_max);
+
+		if (DSL_SCAN_IS_RESILVER(scn) && needed) {
+			scn->scn_phys.scn_min_txg = dtl_min;
+			scn->scn_phys.scn_max_txg = dtl_max;
 			nvlist_t *aux = fnvlist_alloc();
 			fnvlist_add_string(aux, ZFS_EV_RESILVER_TYPE,
 			    "healing");
@@ -1021,6 +1027,18 @@ dsl_scan_setup_sync(void *arg, dmu_tx_t *tx)
 			    ESC_ZFS_RESILVER_START);
 			nvlist_free(aux);
 		} else {
+			/*
+			 * Only a resilver is limited to the txgs which some
+			 * device lacks.  A scrub covers what it was asked for
+			 * even then, repairing the out of date copies it
+			 * reads.  As dsl_scan_done() excises the DTLs below
+			 * scn_max_txg, a scrub of a txg range must also start
+			 * no later than the first txg a device lacks.
+			 */
+			if (DSL_SCAN_IS_SCRUB(scn) && needed) {
+				scn->scn_phys.scn_min_txg = MIN(dtl_min,
+				    scn->scn_phys.scn_min_txg);
+			}
 			spa_event_notify(spa, NULL, NULL, ESC_ZFS_SCRUB_START);
 		}
 
