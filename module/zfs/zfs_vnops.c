@@ -1477,10 +1477,13 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 		if (offset >= zp->z_size) {
 			error = SET_ERROR(ENOENT);
 		} else {
+			/*
+			 * The read can fail (EIO, ECKSUM, ...);
+			 * zil_lwb_commit() then waits for the txg.
+			 */
 			error = dmu_read(os, object, offset, size, buf,
 			    DMU_READ_NO_PREFETCH | DMU_KEEP_CACHING);
 		}
-		ASSERT(error == 0 || error == ENOENT);
 	} else { /* indirect write */
 		ASSERT3P(zio, !=, NULL);
 		/*
