@@ -21,6 +21,7 @@
 #include <sys/spa.h>
 #include <sys/mntent.h>
 #include <sys/vfs.h>
+#include <sys/xvattr.h>
 #include <linux/aio.h>
 #include <linux/dcache_compat.h>
 #include <linux/exportfs.h>
@@ -44,6 +45,11 @@ extern const struct inode_operations zpl_special_inode_operations;
 extern const struct address_space_operations zpl_address_space_operations;
 extern const struct file_operations zpl_file_operations;
 extern const struct file_operations zpl_dir_file_operations;
+extern int zpl_flags_set(const zidmap_t *idmap, struct inode *ip,
+    uint32_t ioctl_flags, xvattr_t *xva);
+extern uint32_t zpl_xflags_get(struct inode *ip);
+extern int zpl_xflags_set(const zidmap_t *idmap, struct inode *ip,
+    uint32_t ioctl_flags, xvattr_t *xva);
 
 /* zpl_super.c */
 extern void zpl_prune_sb(uint64_t nr_to_scan, void *arg);

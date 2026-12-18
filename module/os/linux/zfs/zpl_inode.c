@@ -28,6 +28,10 @@
 #include <sys/zpl.h>
 #include <sys/file.h>
 #include <sys/u8_textprep.h>
+#include <sys/zfs_project.h>
+#ifdef HAVE_FILEATTR
+#include <linux/fileattr.h>
+#endif
 
 static struct dentry *
 zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
@@ -786,10 +790,75 @@ zpl_get_acl(struct inode *ip, int type)
 
 #endif
 
+#ifdef HAVE_FILEATTR
+#ifdef HAVE_FILEATTR_KATTR
+typedef struct file_kattr zpl_fileattr_t;
+#else
+typedef struct fileattr zpl_fileattr_t;
+#endif
+
+/*
+ * On kernels with these operations, the VFS serves FS_IOC_[GS]ETFLAGS and
+ * FS_IOC_FS[GS]ETXATTR through them rather than zpl_ioctl(), and the
+ * file_getattr() and file_setattr() system calls (Linux 6.17) and
+ * overlayfs copy-up work only through them.  The VFS checks ownership,
+ * CAP_LINUX_IMMUTABLE and the project ID before zpl_fileattr_set().
+ */
+static int
+zpl_fileattr_get(struct dentry *dentry, zpl_fileattr_t *fa)
+{
+	struct inode *ip = d_inode(dentry);
+
+	fileattr_fill_xflags(fa, zpl_xflags_get(ip));
+	fa->fsx_projid = ITOZ(ip)->z_projid;
+
+	return (0);
+}
+
+ZPL_IDMAP_IOP_DEFINE(int, zpl_fileattr_set, 2,
+    struct dentry *, dentry, zpl_fileattr_t *, fa)
+{
+	struct inode *ip = d_inode(dentry);
+	cred_t *cr = CRED();
+	xvattr_t xva;
+	fstrans_cookie_t cookie;
+	int error;
+
+	if (fa->flags_valid) {
+		error = zpl_flags_set(idmap, ip, fa->flags, &xva);
+	} else {
+		/* ZFS has no extent size hints. */
+		if (fa->fsx_extsize != 0 || fa->fsx_cowextsize != 0)
+			return (-EOPNOTSUPP);
+		if (!zpl_is_valid_projid(fa->fsx_projid))
+			return (-EINVAL);
+		error = zpl_xflags_set(idmap, ip, fa->fsx_xflags, &xva);
+		if (error == 0) {
+			XVA_SET_REQ(&xva, XAT_PROJID);
+			xva_getxoptattr(&xva)->xoa_projid = fa->fsx_projid;
+		}
+	}
+	if (error)
+		return (error);
+
+	crhold(cr);
+	cookie = spl_fstrans_mark();
+	error = -zfs_setattr_idmap(ITOZ(ip), (vattr_t *)&xva, 0, cr, idmap);
+	spl_fstrans_unmark(cookie);
+	crfree(cr);
+
+	return (error);
+}
+#endif /* HAVE_FILEATTR */
+
 const struct inode_operations zpl_inode_operations = {
 	.setattr	= zpl_setattr,
 	.getattr	= zpl_getattr,
 	.listxattr	= zpl_xattr_list,
+#ifdef HAVE_FILEATTR
+	.fileattr_get	= zpl_fileattr_get,
+	.fileattr_set	= zpl_fileattr_set,
+#endif
 #if defined(CONFIG_FS_POSIX_ACL)
 	.set_acl	= zpl_set_acl,
 #if defined(HAVE_GET_INODE_ACL)
@@ -814,6 +883,10 @@ const struct inode_operations zpl_dir_inode_operations = {
 	.setattr	= zpl_setattr,
 	.getattr	= zpl_getattr,
 	.listxattr	= zpl_xattr_list,
+#ifdef HAVE_FILEATTR
+	.fileattr_get	= zpl_fileattr_get,
+	.fileattr_set	= zpl_fileattr_set,
+#endif
 #if defined(CONFIG_FS_POSIX_ACL)
 	.set_acl	= zpl_set_acl,
 #if defined(HAVE_GET_INODE_ACL)

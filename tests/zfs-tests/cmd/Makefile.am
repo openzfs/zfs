@@ -149,6 +149,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/edonr_test %D%/skein_test \
 
 if BUILD_LINUX
 scripts_zfs_tests_bin_PROGRAMS += %D%/compat_ioctl
+scripts_zfs_tests_bin_PROGRAMS += %D%/file_attr
 scripts_zfs_tests_bin_PROGRAMS += %D%/getfsuuid
 scripts_zfs_tests_bin_PROGRAMS += %D%/getversion
 scripts_zfs_tests_bin_PROGRAMS += %D%/user_ns_exec
