@@ -250,12 +250,32 @@ dmu_tx_count_write(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 			}
 		}
 	} else {
-		zio_t *zio = zio_root(dn->dn_objset->os_spa,
-		    NULL, NULL, ZIO_FLAG_CANFAIL);
+		uint64_t start = off >> dn->dn_datablkshift;
+		uint64_t end = (off + len - 1) >> dn->dn_datablkshift;
+		boolean_t first = P2PHASE(off, dn->dn_datablksz) ||
+		    len < dn->dn_datablksz;
+		boolean_t last = end != start && end <= dnode_maxblkid(dn) &&
+		    P2PHASE(off + len, dn->dn_datablksz);
+		uint64_t ibegin = 0, iend = 0;
+		if (dn->dn_nlevels > 1) {
+			int shift = dn->dn_indblkshift - SPA_BLKPTRSHIFT;
+			ibegin = (start >> shift) + 1;
+			iend = end >> shift;
+		}
+
+		/*
+		 * Only parallel reads need a shared root.  For a single
+		 * check, dbuf_read() creates its own root on a cache miss
+		 * and avoids the ZIO pipeline entirely on a hit.
+		 */
+		zio_t *zio = NULL;
+		if ((first && last) || ibegin < iend) {
+			zio = zio_root(dn->dn_objset->os_spa,
+			    NULL, NULL, ZIO_FLAG_CANFAIL);
+		}
 
 		/* first level-0 block */
-		uint64_t start = off >> dn->dn_datablkshift;
-		if (P2PHASE(off, dn->dn_datablksz) || len < dn->dn_datablksz) {
+		if (first) {
 			err = dmu_tx_check_ioerr(zio, dn, 0, start);
 			if (err != 0) {
 				txh->txh_tx->tx_err = err;
@@ -263,9 +283,7 @@ dmu_tx_count_write(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 		}
 
 		/* last level-0 block */
-		uint64_t end = (off + len - 1) >> dn->dn_datablkshift;
-		if (end != start && end <= dnode_maxblkid(dn) &&
-		    P2PHASE(off + len, dn->dn_datablksz)) {
+		if (last) {
 			err = dmu_tx_check_ioerr(zio, dn, 0, end);
 			if (err != 0) {
 				txh->txh_tx->tx_err = err;
@@ -273,15 +291,10 @@ dmu_tx_count_write(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 		}
 
 		/* level-1 blocks */
-		if (dn->dn_nlevels > 1) {
-			int shft = dn->dn_indblkshift - SPA_BLKPTRSHIFT;
-			for (uint64_t i = (start >> shft) + 1;
-			    i < end >> shft; i++) {
-				err = dmu_tx_check_ioerr(zio, dn, 1, i);
-				if (err != 0) {
-					txh->txh_tx->tx_err = err;
-				}
-			}
+		for (uint64_t i = ibegin; i < iend; i++) {
+			err = dmu_tx_check_ioerr(zio, dn, 1, i);
+			if (err != 0)
+				txh->txh_tx->tx_err = err;
 		}
 
 		err = zio_wait(zio);
@@ -319,21 +332,12 @@ dmu_tx_count_append(dmu_tx_hold_t *txh, uint64_t off, uint64_t len)
 			}
 		}
 	} else {
-		zio_t *zio = zio_root(dn->dn_objset->os_spa,
-		    NULL, NULL, ZIO_FLAG_CANFAIL);
-
-		/* first level-0 block */
+		/* An append never needs more than one read. */
 		uint64_t start = off >> dn->dn_datablkshift;
 		if (P2PHASE(off, dn->dn_datablksz) || len < dn->dn_datablksz) {
-			err = dmu_tx_check_ioerr(zio, dn, 0, start);
-			if (err != 0) {
+			err = dmu_tx_check_ioerr(NULL, dn, 0, start);
+			if (err != 0)
 				txh->txh_tx->tx_err = err;
-			}
-		}
-
-		err = zio_wait(zio);
-		if (err != 0) {
-			txh->txh_tx->tx_err = err;
 		}
 	}
 }
