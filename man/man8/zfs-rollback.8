@@ -20,7 +20,7 @@
 .\" Copyright 2018 Nexenta Systems, Inc.
 .\" Copyright 2019 Joyent, Inc.
 .\"
-.Dd April 28, 2025
+.Dd December 5, 2026
 .Dt ZFS-ROLLBACK 8
 .Os
 .
@@ -50,6 +50,18 @@ Only direct snapshots of the specified filesystem are destroyed by either of
 these options.
 To completely roll back a recursive snapshot, you must roll back the individual
 child snapshots.
+.Pp
+If one of the more recent snapshots cannot be destroyed, for example because it
+has a hold, none of them is destroyed and the dataset is not rolled back.
+With
+.Fl R ,
+the clones of those snapshots, and everything under the clones, have to be
+destroyed first.
+That is not started when one of the snapshots has a hold.
+If it fails part way, or a snapshot then turns out to be busy, what has been
+destroyed by then is not restored.
+That includes a snapshot that was marked for deferred destruction and has lost
+its last clone.
 .Bl -tag -width "-R"
 .It Fl R
 Destroy any more recent snapshots and bookmarks, as well as any clones of those

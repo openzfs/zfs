@@ -4258,13 +4258,35 @@ zfs_snapshot(libzfs_handle_t *hdl, const char *path, boolean_t recursive,
  * of the snapshot first.  If the 'cb_dependent' member is non-zero, then this
  * is a dependent and we should just destroy it without checking the transaction
  * group.
+ *
+ * The snapshots themselves are gathered in 'cb_snaps' first, for zfs_rollback()
+ * to destroy with one request, which destroys all of them or none.  Once
+ * something can't be destroyed there will be no rollback, so the callbacks
+ * return non-zero to end the iteration, and nothing more is destroyed.
  */
 typedef struct rollback_data {
 	const char	*cb_target;		/* the snapshot */
 	uint64_t	cb_create;		/* creation time reference */
 	boolean_t	cb_error;
 	boolean_t	cb_force;
+	boolean_t	cb_held;		/* a snapshot has a hold */
+	nvlist_t	*cb_snaps;		/* snapshots to destroy */
 } rollback_data_t;
+
+static int
+rollback_gather(zfs_handle_t *zhp, void *data)
+{
+	rollback_data_t *cbp = data;
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_CREATETXG) > cbp->cb_create) {
+		fnvlist_add_boolean(cbp->cb_snaps, zhp->zfs_name);
+		if (zfs_prop_get_int(zhp, ZFS_PROP_USERREFS) != 0)
+			cbp->cb_held = B_TRUE;
+	}
+
+	zfs_close(zhp);
+	return (0);
+}
 
 static int
 rollback_destroy_dependent(zfs_handle_t *zhp, void *data)
@@ -4272,13 +4294,19 @@ rollback_destroy_dependent(zfs_handle_t *zhp, void *data)
 	rollback_data_t *cbp = data;
 	prop_changelist_t *clp;
 
+	/* Not every iterator stops at the first error. */
+	if (cbp->cb_error) {
+		zfs_close(zhp);
+		return (-1);
+	}
+
 	/* We must destroy this clone; first unmount it */
 	clp = changelist_gather(zhp, ZFS_PROP_NAME, 0,
 	    cbp->cb_force ? MS_FORCE: 0);
 	if (clp == NULL || changelist_prefix(clp) != 0) {
 		cbp->cb_error = B_TRUE;
 		zfs_close(zhp);
-		return (0);
+		return (-1);
 	}
 	if (zfs_destroy(zhp, B_FALSE) != 0)
 		cbp->cb_error = B_TRUE;
@@ -4288,7 +4316,7 @@ rollback_destroy_dependent(zfs_handle_t *zhp, void *data)
 	changelist_free(clp);
 
 	zfs_close(zhp);
-	return (0);
+	return (cbp->cb_error ? -1 : 0);
 }
 
 static int
@@ -4300,11 +4328,13 @@ rollback_destroy(zfs_handle_t *zhp, void *data)
 		cbp->cb_error |= zfs_iter_dependents_v2(zhp, 0, B_FALSE,
 		    rollback_destroy_dependent, cbp);
 
-		cbp->cb_error |= zfs_destroy(zhp, B_FALSE);
+		/* The snapshots are destroyed together, by zfs_rollback(). */
+		if (zhp->zfs_type != ZFS_TYPE_SNAPSHOT)
+			cbp->cb_error |= zfs_destroy(zhp, B_FALSE);
 	}
 
 	zfs_close(zhp);
-	return (0);
+	return (cbp->cb_error ? -1 : 0);
 }
 
 /*
@@ -4337,10 +4367,34 @@ zfs_rollback(zfs_handle_t *zhp, zfs_handle_t *snap, boolean_t force)
 	if (cb.cb_create > 0)
 		min_txg = cb.cb_create;
 
-	(void) zfs_iter_snapshots_v2(zhp, 0, rollback_destroy, &cb,
-	    min_txg, 0);
+	cb.cb_snaps = fnvlist_alloc();
+	if (zfs_iter_snapshots_v2(zhp, 0, rollback_gather, &cb,
+	    min_txg, 0) != 0)
+		cb.cb_error = B_TRUE;
 
-	(void) zfs_iter_bookmarks_v2(zhp, 0, rollback_destroy, &cb);
+	/*
+	 * The clones of the snapshots have to be destroyed first.  Don't
+	 * start on that if a snapshot has a hold: the request below will be
+	 * refused, and will say which snapshot it is.
+	 */
+	if (!cb.cb_error && !cb.cb_held &&
+	    zfs_iter_snapshots_v2(zhp, 0, rollback_destroy, &cb,
+	    min_txg, 0) != 0)
+		cb.cb_error = B_TRUE;
+
+	/*
+	 * A snapshot that is held or busy can't be destroyed.  Destroying
+	 * the others and then failing would leave neither the rollback nor
+	 * the snapshots, so ask for all of them at once: if any can't be
+	 * destroyed, none is.
+	 */
+	if (!cb.cb_error && zfs_destroy_snaps_nvl(zhp->zfs_hdl, cb.cb_snaps,
+	    B_FALSE) != 0)
+		cb.cb_error = B_TRUE;
+	fnvlist_free(cb.cb_snaps);
+
+	if (!cb.cb_error)
+		(void) zfs_iter_bookmarks_v2(zhp, 0, rollback_destroy, &cb);
 
 	if (cb.cb_error)
 		return (-1);
