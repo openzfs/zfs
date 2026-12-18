@@ -128,6 +128,19 @@ EXPORT_SYMBOL(__thread_create);
  * spl_kthread_create - Wrapper providing pre-3.13 semantics for
  * kthread_create() in which it is not killable and less likely
  * to return -ENOMEM.
+ *
+ * kthread_create() can return -EINTR when the caller has a fatal signal
+ * pending, and it can only be retried with TIF_SIGPENDING clear.  The
+ * signal stays queued, so the flag is recalculated once the thread has
+ * been created.  If it were left clear nothing the caller does afterwards
+ * would notice the signal: issig(), cv_wait_sig() and the kernel's own
+ * interruptible sleeps all test the flag, and since Linux 6.1 the kernel
+ * drops any signal that is sent to a process after a fatal one.
+ *
+ * A caller that goes on to create more threads with the signal pending
+ * may have each of those creations interrupted and retried as well, and
+ * for each interrupted attempt the kernel still starts a thread, which
+ * exits at once.
  */
 struct task_struct *
 spl_kthread_create(int (*func)(void *), void *data, const char namefmt[], ...)
@@ -135,6 +148,7 @@ spl_kthread_create(int (*func)(void *), void *data, const char namefmt[], ...)
 	struct task_struct *tsk;
 	va_list args;
 	char name[TASK_COMM_LEN];
+	boolean_t cleared = B_FALSE;
 
 	va_start(args, namefmt);
 	vsnprintf(name, sizeof (name), namefmt, args);
@@ -144,15 +158,23 @@ spl_kthread_create(int (*func)(void *), void *data, const char namefmt[], ...)
 		if (IS_ERR(tsk)) {
 			if (signal_pending(current)) {
 				clear_thread_flag(TIF_SIGPENDING);
+				cleared = B_TRUE;
 				continue;
 			}
 			if (PTR_ERR(tsk) == -ENOMEM)
 				continue;
-			return (NULL);
-		} else {
-			return (tsk);
+			tsk = NULL;
 		}
+		break;
 	} while (1);
+
+	if (cleared) {
+		spin_lock_irq(&current->sighand->siglock);
+		recalc_sigpending();
+		spin_unlock_irq(&current->sighand->siglock);
+	}
+
+	return (tsk);
 }
 EXPORT_SYMBOL(spl_kthread_create);
 
