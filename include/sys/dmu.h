@@ -1018,6 +1018,13 @@ void dmu_object_size_from_db(dmu_buf_t *db, uint32_t *blksize,
 
 void dmu_object_dnsize_from_db(dmu_buf_t *db, int *dnsize);
 
+/*
+ * Like dmu_object_info_from_db, but only the object type, bonus type and
+ * bonus size, without walking the dnode's block pointers.
+ */
+void dmu_object_type_from_db(dmu_buf_t *db, dmu_object_type_t *type,
+    dmu_object_type_t *bonus_type, uint16_t *bonus_size);
+
 typedef enum {
 	DDS_FLAG_ENCRYPTED = (1<<0),
 	DDS_FLAG_HAS_ENCRYPTED = (1<<7),

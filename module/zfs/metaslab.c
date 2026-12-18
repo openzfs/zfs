@@ -2927,6 +2927,53 @@ metaslab_space_update(metaslab_group_t *mg, int64_t alloc_delta,
 	    defer_delta, ddefer_delta, space_delta, dspace_delta);
 }
 
+/*
+ * A pool imported read-only opens its space maps only to report their
+ * allocated space. Check that a space map header is consistent enough
+ * for the metaslab accounting, fragmentation and weight that read it, so
+ * that a damaged header does not stop the import of a damaged pool.
+ */
+static boolean_t
+metaslab_sm_header_valid(metaslab_t *ms, vdev_t *vd, space_map_t *sm)
+{
+	dmu_object_type_t type;
+	dmu_object_type_t bonus_type;
+	uint16_t bonus_size;
+
+	if (vd->vdev_ashift < ASHIFT_MIN || vd->vdev_ashift > ASHIFT_MAX)
+		return (B_FALSE);
+
+	dmu_object_type_from_db(sm->sm_dbuf, &type, &bonus_type, &bonus_size);
+	if (type != DMU_OT_SPACE_MAP || bonus_type != DMU_OT_SPACE_MAP_HEADER)
+		return (B_FALSE);
+	if (bonus_size != SPACE_MAP_SIZE_V0 &&
+	    bonus_size != sizeof (space_map_phys_t))
+		return (B_FALSE);
+
+	int64_t alloc = sm->sm_phys->smp_alloc;
+	if (alloc < 0 || (uint64_t)alloc > ms->ms_size ||
+	    !IS_P2ALIGNED(alloc, 1ULL << sm->sm_shift))
+		return (B_FALSE);
+
+	/* A header without a histogram reads as zeroed histogram buckets. */
+	if (bonus_size != sizeof (space_map_phys_t))
+		return (B_TRUE);
+
+	/*
+	 * Bucket i counts free segments of at least 2^(i + sm_shift) bytes,
+	 * so together the buckets can't describe more than the metaslab.
+	 */
+	uint64_t left = ms->ms_size;
+	for (int i = 0; i < SPACE_MAP_HISTOGRAM_SIZE; i++) {
+		uint64_t count = sm->sm_phys->smp_histogram[i];
+
+		if (count > (left >> (i + sm->sm_shift)))
+			return (B_FALSE);
+		left -= count << (i + sm->sm_shift);
+	}
+	return (B_TRUE);
+}
+
 int
 metaslab_init(metaslab_group_t *mg, uint64_t id, uint64_t object,
     uint64_t txg, metaslab_t **msp)
@@ -2956,8 +3003,14 @@ metaslab_init(metaslab_group_t *mg, uint64_t id, uint64_t object,
 
 	/*
 	 * We only open space map objects that already exist. All others
-	 * will be opened when we finally allocate an object for it. For
-	 * readonly pools there is no need to open the space map object.
+	 * will be opened when we finally allocate an object for it.
+	 *
+	 * A pool imported read-only, unless zdb or zhack asks for its space
+	 * maps, opens them only to report the allocated space in their headers,
+	 * and never loads their entries. A space map that it can't open,
+	 * or whose header fails validation, counts as no allocated space
+	 * instead of failing the import. A try-import of such a pool
+	 * reports no allocated space, so it opens no space maps.
 	 *
 	 * Note:
 	 * When called from vdev_expand(), we can't call into the DMU as
@@ -2966,17 +3019,32 @@ metaslab_init(metaslab_group_t *mg, uint64_t id, uint64_t object,
 	 * that case, the object parameter is zero though, so we won't
 	 * call into the DMU.
 	 */
-	if (object != 0 && !(spa->spa_mode == SPA_MODE_READ &&
-	    !spa->spa_read_spacemaps)) {
+	boolean_t sm_readonly = (spa->spa_mode == SPA_MODE_READ &&
+	    !spa->spa_read_spacemaps);
+	if (object != 0 && !(sm_readonly &&
+	    spa->spa_load_state == SPA_LOAD_TRYIMPORT)) {
 		error = space_map_open(&ms->ms_sm, mos, object, ms->ms_start,
 		    ms->ms_size, vd->vdev_ashift);
 
-		if (error != 0) {
+		if (error == 0 && sm_readonly &&
+		    !metaslab_sm_header_valid(ms, vd, ms->ms_sm)) {
+			space_map_close(ms->ms_sm);
+			ms->ms_sm = NULL;
+			error = SET_ERROR(ECKSUM);
+		}
+
+		if (error != 0 && !sm_readonly) {
 			kmem_free(ms, sizeof (metaslab_t));
 			return (error);
 		}
+		if (error != 0) {
+			zfs_dbgmsg("metaslab_init: spa %s, vdev_id %llu, "
+			    "ms_id %llu: ignoring space map %llu [error=%d]",
+			    spa_name(spa), (u_longlong_t)vd->vdev_id,
+			    (u_longlong_t)id, (u_longlong_t)object, error);
+		}
 
-		ASSERT(ms->ms_sm != NULL);
+		ASSERT(error != 0 || ms->ms_sm != NULL);
 		ms->ms_allocated_space = space_map_allocated(ms->ms_sm);
 	}
 
