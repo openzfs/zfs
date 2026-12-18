@@ -39,6 +39,15 @@ extern boolean_t gcm_avx_can_use_movbe;
 #define	CCM_MODE			0x00000010
 #define	GCM_MODE			0x00000020
 
+/* memset that the compiler may not drop as a dead store. */
+static inline void *
+explicit_memset(void *s, int c, size_t n)
+{
+	memset(s, c, n);
+	__asm__ __volatile__("" :: "r"(s) : "memory");
+	return (s);
+}
+
 /*
  * cc_keysched:		Pointer to key schedule.
  *
@@ -134,14 +143,7 @@ typedef enum gcm_impl {
  * gcm_ghash:		Stores output from the GHASH function.
  *
  * gcm_processed_data_len:
- *			Length of processed plaintext (encrypt) or
- *			length of processed ciphertext (decrypt).
- *
- * gcm_pt_buf:		Stores the decrypted plaintext returned by
- *			decrypt_final when the computed authentication
- *			tag matches the	user supplied tag.
- *
- * gcm_pt_buf_len:	Length of the plaintext buffer.
+ *			Length of processed plaintext (encrypt).
  *
  * gcm_H:		Subkey.
  *
@@ -157,7 +159,6 @@ typedef struct gcm_ctx {
 	struct common_ctx gcm_common;
 	size_t gcm_tag_len;
 	size_t gcm_processed_data_len;
-	size_t gcm_pt_buf_len;
 	uint32_t gcm_tmp[4];
 	/*
 	 * The offset of gcm_Htable relative to gcm_ghash, (32), is hard coded
@@ -171,7 +172,6 @@ typedef struct gcm_ctx {
 #endif
 	uint64_t gcm_J0[2];
 	uint64_t gcm_len_a_len_c[2];
-	uint8_t *gcm_pt_buf;
 #ifdef CAN_USE_GCM_ASM
 	enum gcm_impl impl;
 #endif
@@ -226,12 +226,6 @@ extern int gcm_mode_encrypt_contiguous_blocks(gcm_ctx_t *, char *, size_t,
     void (*copy_block)(uint8_t *, uint8_t *),
     void (*xor_block)(uint8_t *, uint8_t *));
 
-extern int gcm_mode_decrypt_contiguous_blocks(gcm_ctx_t *, char *, size_t,
-    crypto_data_t *, size_t,
-    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *));
-
 int ccm_encrypt_final(ccm_ctx_t *, crypto_data_t *, size_t,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
     void (*xor_block)(uint8_t *, uint8_t *));
@@ -246,7 +240,8 @@ extern int ccm_decrypt_final(ccm_ctx_t *, crypto_data_t *, size_t,
     void (*copy_block)(uint8_t *, uint8_t *),
     void (*xor_block)(uint8_t *, uint8_t *));
 
-extern int gcm_decrypt_final(gcm_ctx_t *, crypto_data_t *, size_t,
+extern int gcm_decrypt_atomic(gcm_ctx_t *, crypto_data_t *, crypto_data_t *,
+    size_t,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
     void (*xor_block)(uint8_t *, uint8_t *));
 

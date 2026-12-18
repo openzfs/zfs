@@ -27,6 +27,8 @@
 #include <modes/gcm_asm_rename_funcs.h>
 #endif
 
+#define	GCM_BLOCK_LEN 16
+
 #define	GHASH(c, d, t, o) \
 	xor_block((uint8_t *)(d), (uint8_t *)(c)->gcm_ghash); \
 	(o)->mul((uint64_t *)(void *)(c)->gcm_ghash, (c)->gcm_H, \
@@ -65,7 +67,11 @@ static int gcm_mode_encrypt_contiguous_blocks_avx(gcm_ctx_t *, char *, size_t,
     crypto_data_t *, size_t);
 
 static int gcm_encrypt_final_avx(gcm_ctx_t *, crypto_data_t *, size_t);
-static int gcm_decrypt_final_avx(gcm_ctx_t *, crypto_data_t *, size_t);
+static int gcm_decrypt_blocks_avx(gcm_ctx_t *, const uint8_t *, uint8_t *,
+    size_t);
+static void gcm_decrypt_partial_avx(gcm_ctx_t *, const uint8_t *, uint8_t *,
+    size_t);
+static void gcm_decrypt_tag_avx(gcm_ctx_t *, size_t);
 static int gcm_init_avx(gcm_ctx_t *, const uint8_t *, size_t, const uint8_t *,
     size_t, size_t);
 #endif /* ifdef CAN_USE_GCM_ASM */
@@ -276,172 +282,338 @@ gcm_encrypt_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 }
 
 /*
- * This will only deal with decrypting the last block of the input that
- * might not be a multiple of block length.
+ * A cursor over the cd_length bytes of a crypto_data_t starting at
+ * cd_offset. gcm_cursor_run() returns the longest contiguous run at the
+ * current position, so data spread over iovecs is visited in place.
+ */
+typedef struct gcm_cursor {
+	crypto_data_t	*gc_cd;
+	uint_t		gc_vec;
+	size_t		gc_off;
+	size_t		gc_left;
+} gcm_cursor_t;
+
+static int
+gcm_cursor_init(gcm_cursor_t *c, crypto_data_t *cd, size_t len)
+{
+	c->gc_cd = cd;
+	c->gc_left = len;
+	c->gc_vec = 0;
+
+	switch (cd->cd_format) {
+	case CRYPTO_DATA_RAW:
+		if (cd->cd_offset < 0 ||
+		    (size_t)cd->cd_offset + len > cd->cd_raw.iov_len)
+			return (CRYPTO_DATA_LEN_RANGE);
+		c->gc_off = cd->cd_offset;
+		return (CRYPTO_SUCCESS);
+	case CRYPTO_DATA_UIO:
+		if (zfs_uio_segflg(cd->cd_uio) != UIO_SYSSPACE)
+			return (CRYPTO_ARGUMENTS_BAD);
+		c->gc_off = zfs_uio_index_at_offset(cd->cd_uio, cd->cd_offset,
+		    &c->gc_vec);
+		return (CRYPTO_SUCCESS);
+	default:
+		return (CRYPTO_ARGUMENTS_BAD);
+	}
+}
+
+static uint8_t *
+gcm_cursor_run(gcm_cursor_t *c, size_t *lenp)
+{
+	crypto_data_t *cd = c->gc_cd;
+
+	*lenp = 0;
+	if (c->gc_left == 0)
+		return (NULL);
+	if (cd->cd_format == CRYPTO_DATA_RAW) {
+		*lenp = c->gc_left;
+		return ((uint8_t *)cd->cd_raw.iov_base + c->gc_off);
+	}
+	while (c->gc_vec < zfs_uio_iovcnt(cd->cd_uio)) {
+		size_t vlen = zfs_uio_iovlen(cd->cd_uio, c->gc_vec);
+		if (c->gc_off < vlen) {
+			*lenp = MIN(vlen - c->gc_off, c->gc_left);
+			return ((uint8_t *)zfs_uio_iovbase(cd->cd_uio,
+			    c->gc_vec) + c->gc_off);
+		}
+		c->gc_vec++;
+		c->gc_off = 0;
+	}
+	return (NULL);
+}
+
+static void
+gcm_cursor_advance(gcm_cursor_t *c, size_t n)
+{
+	c->gc_off += n;
+	c->gc_left -= n;
+}
+
+/* Copy len bytes into the data under the cursor. */
+static int
+gcm_cursor_put(gcm_cursor_t *c, const uint8_t *src, size_t len)
+{
+	while (len > 0) {
+		size_t run;
+		uint8_t *dst = gcm_cursor_run(c, &run);
+		if (dst == NULL)
+			return (CRYPTO_DATA_LEN_RANGE);
+		run = MIN(run, len);
+		memcpy(dst, src, run);
+		gcm_cursor_advance(c, run);
+		src += run;
+		len -= run;
+	}
+	return (CRYPTO_SUCCESS);
+}
+
+/* Copy len bytes out of the data under the cursor. */
+static int
+gcm_cursor_get(gcm_cursor_t *c, uint8_t *dst, size_t len)
+{
+	while (len > 0) {
+		size_t run;
+		const uint8_t *src = gcm_cursor_run(c, &run);
+		if (src == NULL)
+			return (CRYPTO_DATA_LEN_RANGE);
+		run = MIN(run, len);
+		memcpy(dst, src, run);
+		gcm_cursor_advance(c, run);
+		dst += run;
+		len -= run;
+	}
+	return (CRYPTO_SUCCESS);
+}
+
+/*
+ * Decrypt one block of n bytes, n <= GCM_BLOCK_LEN; only the last block of
+ * a message may be short. The ciphertext is hashed before the keystream is
+ * applied, so in and out may be the same buffer.
  */
 static void
-gcm_decrypt_incomplete_block(gcm_ctx_t *ctx, size_t block_size, size_t index,
+gcm_decrypt_block_generic(gcm_ctx_t *ctx, const gcm_impl_ops_t *gops,
+    const uint8_t *in, uint8_t *out, size_t n,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
     void (*xor_block)(uint8_t *, uint8_t *))
 {
-	uint8_t *datap, *outp, *counterp;
-	uint64_t counter;
 	uint64_t counter_mask = ntohll(0x00000000ffffffffULL);
-	int i;
+	uint8_t *ks = (uint8_t *)ctx->gcm_tmp;
+	uint64_t counter;
 
-	/*
-	 * Increment counter.
-	 * Counter bits are confined to the bottom 32 bits
-	 */
+	if (n < GCM_BLOCK_LEN) {
+		uint8_t *last = (uint8_t *)ctx->gcm_remainder;
+
+		memset(last, 0, GCM_BLOCK_LEN);
+		memcpy(last, in, n);
+		GHASH(ctx, last, ctx->gcm_ghash, gops);
+	} else {
+		GHASH(ctx, in, ctx->gcm_ghash, gops);
+	}
+
+	/* Counter bits are confined to the bottom 32 bits. */
 	counter = ntohll(ctx->gcm_cb[1] & counter_mask);
 	counter = htonll(counter + 1);
 	counter &= counter_mask;
 	ctx->gcm_cb[1] = (ctx->gcm_cb[1] & ~counter_mask) | counter;
 
-	datap = (uint8_t *)ctx->gcm_remainder;
-	outp = &((ctx->gcm_pt_buf)[index]);
-	counterp = (uint8_t *)ctx->gcm_tmp;
-
-	/* authentication tag */
-	memset((uint8_t *)ctx->gcm_tmp, 0, block_size);
-	memcpy((uint8_t *)ctx->gcm_tmp, datap, ctx->gcm_remainder_len);
-
-	/* add ciphertext to the hash */
-	GHASH(ctx, ctx->gcm_tmp, ctx->gcm_ghash, gcm_impl_get_ops());
-
-	/* decrypt remaining ciphertext */
-	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_cb, counterp);
-
-	/* XOR with counter block */
-	for (i = 0; i < ctx->gcm_remainder_len; i++) {
-		outp[i] = datap[i] ^ counterp[i];
-	}
+	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_cb, ks);
+	for (size_t i = 0; i < n; i++)
+		out[i] = in[i] ^ ks[i];
 }
 
-int
-gcm_mode_decrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
-    crypto_data_t *out, size_t block_size,
-    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
-{
-	(void) out, (void) block_size, (void) encrypt_block, (void) copy_block,
-	    (void) xor_block;
-	size_t new_len;
-	uint8_t *new;
-
-	/*
-	 * Copy contiguous ciphertext input blocks to plaintext buffer.
-	 * Ciphertext will be decrypted in the final.
-	 */
-	if (length > 0) {
-		new_len = ctx->gcm_pt_buf_len + length;
-		new = vmem_alloc(new_len, KM_SLEEP);
-		if (new == NULL) {
-			vmem_free(ctx->gcm_pt_buf, ctx->gcm_pt_buf_len);
-			ctx->gcm_pt_buf = NULL;
-			return (CRYPTO_HOST_MEMORY);
-		}
-
-		if (ctx->gcm_pt_buf != NULL) {
-			memcpy(new, ctx->gcm_pt_buf, ctx->gcm_pt_buf_len);
-			vmem_free(ctx->gcm_pt_buf, ctx->gcm_pt_buf_len);
-		} else {
-			ASSERT0(ctx->gcm_pt_buf_len);
-		}
-
-		ctx->gcm_pt_buf = new;
-		ctx->gcm_pt_buf_len = new_len;
-		memcpy(&ctx->gcm_pt_buf[ctx->gcm_processed_data_len], data,
-		    length);
-		ctx->gcm_processed_data_len += length;
-	}
-
-	ctx->gcm_remainder_len = 0;
-	return (CRYPTO_SUCCESS);
-}
-
-int
-gcm_decrypt_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
+/* Decrypt len bytes, a multiple of GCM_BLOCK_LEN, from in to out. */
+static int
+gcm_decrypt_blocks(gcm_ctx_t *ctx, const uint8_t *in, uint8_t *out,
+    size_t len,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
     void (*xor_block)(uint8_t *, uint8_t *))
 {
 #ifdef CAN_USE_GCM_ASM
 	if (ctx->impl != GCM_IMPL_GENERIC)
-		return (gcm_decrypt_final_avx(ctx, out, block_size));
+		return (gcm_decrypt_blocks_avx(ctx, in, out, len));
 #endif
+	const gcm_impl_ops_t *gops = gcm_impl_get_ops();
 
-	const gcm_impl_ops_t *gops;
-	size_t pt_len;
-	size_t remainder;
-	uint8_t *ghash;
-	uint8_t *blockp;
-	uint8_t *cbp;
-	uint64_t counter;
-	uint64_t counter_mask = ntohll(0x00000000ffffffffULL);
-	int processed = 0, rv;
-
-	ASSERT(ctx->gcm_processed_data_len == ctx->gcm_pt_buf_len);
-
-	gops = gcm_impl_get_ops();
-	pt_len = ctx->gcm_processed_data_len - ctx->gcm_tag_len;
-	ghash = (uint8_t *)ctx->gcm_ghash;
-	blockp = ctx->gcm_pt_buf;
-	remainder = pt_len;
-	while (remainder > 0) {
-		/* Incomplete last block */
-		if (remainder < block_size) {
-			memcpy(ctx->gcm_remainder, blockp, remainder);
-			ctx->gcm_remainder_len = remainder;
-			/*
-			 * not expecting anymore ciphertext, just
-			 * compute plaintext for the remaining input
-			 */
-			gcm_decrypt_incomplete_block(ctx, block_size,
-			    processed, encrypt_block, xor_block);
-			ctx->gcm_remainder_len = 0;
-			goto out;
-		}
-		/* add ciphertext to the hash */
-		GHASH(ctx, blockp, ghash, gops);
-
-		/*
-		 * Increment counter.
-		 * Counter bits are confined to the bottom 32 bits
-		 */
-		counter = ntohll(ctx->gcm_cb[1] & counter_mask);
-		counter = htonll(counter + 1);
-		counter &= counter_mask;
-		ctx->gcm_cb[1] = (ctx->gcm_cb[1] & ~counter_mask) | counter;
-
-		cbp = (uint8_t *)ctx->gcm_tmp;
-		encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_cb, cbp);
-
-		/* XOR with ciphertext */
-		xor_block(cbp, blockp);
-
-		processed += block_size;
-		blockp += block_size;
-		remainder -= block_size;
-	}
-out:
-	ctx->gcm_len_a_len_c[1] = htonll(CRYPTO_BYTES2BITS(pt_len));
-	GHASH(ctx, ctx->gcm_len_a_len_c, ghash, gops);
-	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_J0,
-	    (uint8_t *)ctx->gcm_J0);
-	xor_block((uint8_t *)ctx->gcm_J0, ghash);
-
-	/* compare the input authentication tag with what we calculated */
-	if (memcmp(&ctx->gcm_pt_buf[pt_len], ghash, ctx->gcm_tag_len)) {
-		/* They don't match */
-		return (CRYPTO_INVALID_MAC);
-	} else {
-		rv = crypto_put_output_data(ctx->gcm_pt_buf, out, pt_len);
-		if (rv != CRYPTO_SUCCESS)
-			return (rv);
-		out->cd_offset += pt_len;
+	for (; len > 0; len -= GCM_BLOCK_LEN) {
+		gcm_decrypt_block_generic(ctx, gops, in, out, GCM_BLOCK_LEN,
+		    encrypt_block, xor_block);
+		in += GCM_BLOCK_LEN;
+		out += GCM_BLOCK_LEN;
 	}
 	return (CRYPTO_SUCCESS);
+}
+
+/* Decrypt the last n < GCM_BLOCK_LEN bytes of the message. */
+static void
+gcm_decrypt_partial(gcm_ctx_t *ctx, const uint8_t *in, uint8_t *out,
+    size_t n,
+    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
+    void (*xor_block)(uint8_t *, uint8_t *))
+{
+#ifdef CAN_USE_GCM_ASM
+	if (ctx->impl != GCM_IMPL_GENERIC) {
+		gcm_decrypt_partial_avx(ctx, in, out, n);
+		return;
+	}
+#endif
+	gcm_decrypt_block_generic(ctx, gcm_impl_get_ops(), in, out, n,
+	    encrypt_block, xor_block);
+}
+
+/* Fold in the length block and turn gcm_ghash into the expected tag. */
+static void
+gcm_decrypt_tag(gcm_ctx_t *ctx, size_t ct_len,
+    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
+    void (*xor_block)(uint8_t *, uint8_t *))
+{
+#ifdef CAN_USE_GCM_ASM
+	if (ctx->impl != GCM_IMPL_GENERIC) {
+		gcm_decrypt_tag_avx(ctx, ct_len);
+		return;
+	}
+#endif
+	const gcm_impl_ops_t *gops = gcm_impl_get_ops();
+
+	ctx->gcm_len_a_len_c[1] = htonll(CRYPTO_BYTES2BITS(ct_len));
+	GHASH(ctx, ctx->gcm_len_a_len_c, ctx->gcm_ghash, gops);
+	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_J0,
+	    (uint8_t *)ctx->gcm_J0);
+	xor_block((uint8_t *)ctx->gcm_J0, (uint8_t *)ctx->gcm_ghash);
+}
+
+/*
+ * Decrypt and authenticate a whole message in one pass. The last
+ * gcm_tag_len bytes of ct are the tag; the ciphertext before it is
+ * decrypted straight into pt. Only a block that straddles an iovec boundary
+ * passes through a block-sized bounce buffer. The plaintext is wiped again
+ * when the tag does not match, so the caller never sees unauthenticated
+ * data. On success pt->cd_offset is advanced past the plaintext.
+ */
+int
+gcm_decrypt_atomic(gcm_ctx_t *ctx, crypto_data_t *ct, crypto_data_t *pt,
+    size_t block_size,
+    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
+    void (*xor_block)(uint8_t *, uint8_t *))
+{
+	gcm_cursor_t in, out;
+	uint8_t bounce_in[GCM_BLOCK_LEN];
+	uint8_t bounce_out[GCM_BLOCK_LEN];
+	uint8_t tag[GCM_BLOCK_LEN];
+	size_t bounce_len = 0;
+	size_t ct_len, ct_left;
+	uint8_t diff = 0;
+	int rv;
+
+	ASSERT3U(block_size, ==, GCM_BLOCK_LEN);
+	ASSERT3U(ctx->gcm_tag_len, <=, GCM_BLOCK_LEN);
+
+	if (ct->cd_length < ctx->gcm_tag_len)
+		return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
+	ct_len = ct->cd_length - ctx->gcm_tag_len;
+
+	if ((rv = gcm_cursor_init(&in, ct, ct->cd_length)) != CRYPTO_SUCCESS)
+		return (rv);
+	if ((rv = gcm_cursor_init(&out, pt, ct_len)) != CRYPTO_SUCCESS)
+		return (rv);
+
+	for (ct_left = ct_len; ct_left > 0; ) {
+		size_t ilen, olen, n;
+		const uint8_t *ip = gcm_cursor_run(&in, &ilen);
+		uint8_t *op;
+
+		if (ip == NULL) {
+			rv = CRYPTO_ENCRYPTED_DATA_LEN_RANGE;
+			goto fail;
+		}
+		ilen = MIN(ilen, ct_left);
+
+		/* Gather a block that straddles input iovecs. */
+		if (bounce_len > 0 || ilen < GCM_BLOCK_LEN) {
+			n = MIN(GCM_BLOCK_LEN - bounce_len, ilen);
+			memcpy(bounce_in + bounce_len, ip, n);
+			gcm_cursor_advance(&in, n);
+			bounce_len += n;
+			ct_left -= n;
+			if (bounce_len < GCM_BLOCK_LEN)
+				continue;
+			rv = gcm_decrypt_blocks(ctx, bounce_in, bounce_out,
+			    GCM_BLOCK_LEN, encrypt_block, xor_block);
+			if (rv == CRYPTO_SUCCESS)
+				rv = gcm_cursor_put(&out, bounce_out,
+				    GCM_BLOCK_LEN);
+			if (rv != CRYPTO_SUCCESS)
+				goto fail;
+			bounce_len = 0;
+			continue;
+		}
+
+		if ((op = gcm_cursor_run(&out, &olen)) == NULL) {
+			rv = CRYPTO_DATA_LEN_RANGE;
+			goto fail;
+		}
+		n = MIN(ilen, olen) & ~((size_t)GCM_BLOCK_LEN - 1);
+		if (n == 0) {
+			/* Less than a block left in this output iovec. */
+			memcpy(bounce_in, ip, GCM_BLOCK_LEN);
+			gcm_cursor_advance(&in, GCM_BLOCK_LEN);
+			ct_left -= GCM_BLOCK_LEN;
+			rv = gcm_decrypt_blocks(ctx, bounce_in, bounce_out,
+			    GCM_BLOCK_LEN, encrypt_block, xor_block);
+			if (rv == CRYPTO_SUCCESS)
+				rv = gcm_cursor_put(&out, bounce_out,
+				    GCM_BLOCK_LEN);
+			if (rv != CRYPTO_SUCCESS)
+				goto fail;
+			continue;
+		}
+		rv = gcm_decrypt_blocks(ctx, ip, op, n, encrypt_block,
+		    xor_block);
+		if (rv != CRYPTO_SUCCESS)
+			goto fail;
+		gcm_cursor_advance(&in, n);
+		gcm_cursor_advance(&out, n);
+		ct_left -= n;
+	}
+
+	if (bounce_len > 0) {
+		gcm_decrypt_partial(ctx, bounce_in, bounce_out, bounce_len,
+		    encrypt_block, xor_block);
+		if ((rv = gcm_cursor_put(&out, bounce_out, bounce_len)) !=
+		    CRYPTO_SUCCESS)
+			goto fail;
+	}
+
+	if ((rv = gcm_cursor_get(&in, tag, ctx->gcm_tag_len)) !=
+	    CRYPTO_SUCCESS) {
+		rv = CRYPTO_ENCRYPTED_DATA_LEN_RANGE;
+		goto fail;
+	}
+	gcm_decrypt_tag(ctx, ct_len, encrypt_block, xor_block);
+
+	for (size_t i = 0; i < ctx->gcm_tag_len; i++)
+		diff |= tag[i] ^ ((uint8_t *)ctx->gcm_ghash)[i];
+	if (diff != 0) {
+		rv = CRYPTO_INVALID_MAC;
+		goto fail;
+	}
+
+	explicit_memset(bounce_out, 0, sizeof (bounce_out));
+	pt->cd_offset += ct_len;
+	return (CRYPTO_SUCCESS);
+
+fail:
+	explicit_memset(bounce_out, 0, sizeof (bounce_out));
+	if (gcm_cursor_init(&out, pt, ct_len) == CRYPTO_SUCCESS) {
+		size_t run;
+		uint8_t *p;
+
+		while ((p = gcm_cursor_run(&out, &run)) != NULL) {
+			explicit_memset(p, 0, run);
+			gcm_cursor_advance(&out, run);
+		}
+	}
+	return (rv);
 }
 
 static int
@@ -983,7 +1155,6 @@ MODULE_PARM_DESC(icp_gcm_impl, "Select gcm implementation.");
 #endif /* defined(__KERNEL) */
 
 #ifdef CAN_USE_GCM_ASM
-#define	GCM_BLOCK_LEN 16
 /*
  * The openssl asm routines are 6x aggregated and need that many bytes
  * at minimum.
@@ -1465,14 +1636,15 @@ static size_t aesni_gcm_decrypt_avx2(const uint8_t *in, uint8_t *out,
 #endif /* if CAN_USE_GCM_ASM >= 2 */
 
 /*
- * Finalize decryption: We just have accumulated crypto text, so now we
- * decrypt it here inplace.
+ * Decrypt len bytes, a multiple of GCM_BLOCK_LEN, from in to out, holding
+ * the FPU for at most gcm_avx_chunk_size bytes at a time. The stitched
+ * routines hash the ciphertext as they read it, so in and out may alias.
  */
 static int
-gcm_decrypt_final_avx(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size)
+gcm_decrypt_blocks_avx(gcm_ctx_t *ctx, const uint8_t *in, uint8_t *out,
+    size_t len)
 {
-	ASSERT3U(ctx->gcm_processed_data_len, ==, ctx->gcm_pt_buf_len);
-	ASSERT3U(block_size, ==, 16);
+	ASSERT0(len % GCM_BLOCK_LEN);
 	ASSERT3S(((aes_key_t *)ctx->gcm_keysched)->ops->needs_byteswap, ==,
 	    B_FALSE);
 
@@ -1483,104 +1655,102 @@ gcm_decrypt_final_avx(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size)
 	    aesni_gcm_decrypt_avx2 :
 #endif
 	    aesni_gcm_decrypt_avx;
-	size_t pt_len = ctx->gcm_processed_data_len - ctx->gcm_tag_len;
-	uint8_t *datap = ctx->gcm_pt_buf;
 	const aes_key_t *key = ((aes_key_t *)ctx->gcm_keysched);
 	uint32_t *cb = (uint32_t *)ctx->gcm_cb;
 	uint64_t *htable = ctx->gcm_Htable;
 	uint64_t *ghash = ctx->gcm_ghash;
 	uint32_t *tmp = (uint32_t *)ctx->gcm_tmp;
-	int rv = CRYPTO_SUCCESS;
-	size_t bleft, done;
+	size_t done;
 	kfpu_ctx_t kctx;
 
 	/*
-	 * Decrypt in chunks of gcm_avx_chunk_size, which is asserted to be
-	 * greater or equal than GCM_AVX_MIN_ENCRYPT_BYTES, and a multiple of
-	 * GCM_AVX_MIN_DECRYPT_BYTES.
+	 * gcm_avx_chunk_size is a multiple of GCM_AVX_MIN_DECRYPT_BYTES and
+	 * at least GCM_AVX_MIN_ENCRYPT_BYTES.
 	 */
-	for (bleft = pt_len; bleft >= chunk_size; bleft -= chunk_size) {
+	while (len >= chunk_size) {
 		kfpu_begin(&kctx);
-		done = decrypt_blocks(datap, datap, chunk_size,
+		done = decrypt_blocks(in, out, chunk_size,
 		    (const void *)key, ctx->gcm_cb, htable, ghash);
 		clear_fpu_regs();
 		kfpu_end(&kctx);
-		if (done != chunk_size) {
+		if (done != chunk_size)
 			return (CRYPTO_FAILED);
-		}
-		datap += done;
+		in += done;
+		out += done;
+		len -= done;
 	}
-	/* Decrypt remainder, which is less than chunk size, in one go. */
+
 	kfpu_begin(&kctx);
-	if (bleft >= GCM_AVX_MIN_DECRYPT_BYTES) {
-		done = decrypt_blocks(datap, datap, bleft,
+	if (len >= GCM_AVX_MIN_DECRYPT_BYTES) {
+		done = decrypt_blocks(in, out, len,
 		    (const void *)key, ctx->gcm_cb, htable, ghash);
 		if (done == 0) {
 			clear_fpu_regs();
 			kfpu_end(&kctx);
 			return (CRYPTO_FAILED);
 		}
-		datap += done;
-		bleft -= done;
+		in += done;
+		out += done;
+		len -= done;
 	}
-	ASSERT(bleft < GCM_AVX_MIN_DECRYPT_BYTES);
+	ASSERT3U(len, <, GCM_AVX_MIN_DECRYPT_BYTES);
 
-	/*
-	 * Now less than GCM_AVX_MIN_DECRYPT_BYTES bytes remain,
-	 * decrypt them block by block.
-	 */
-	while (bleft > 0) {
-		/* Incomplete last block. */
-		if (bleft < block_size) {
-			uint8_t *lastb = (uint8_t *)ctx->gcm_remainder;
-
-			memset(lastb, 0, block_size);
-			memcpy(lastb, datap, bleft);
-			/* The GCM processing. */
-			GHASH_AVX(ctx, lastb, block_size);
-			aes_encrypt_intel(key->encr_ks.ks32, key->nr, cb, tmp);
-			for (size_t i = 0; i < bleft; i++) {
-				datap[i] = lastb[i] ^ ((uint8_t *)tmp)[i];
-			}
-			break;
-		}
-		/* The GCM processing. */
-		GHASH_AVX(ctx, datap, block_size);
+	/* Fewer than GCM_AVX_MIN_DECRYPT_BYTES remain: one block at a time. */
+	while (len > 0) {
+		GHASH_AVX(ctx, in, GCM_BLOCK_LEN);
 		aes_encrypt_intel(key->encr_ks.ks32, key->nr, cb, tmp);
-		gcm_xor_avx((uint8_t *)tmp, datap);
+		if (out != in)
+			memcpy(out, in, GCM_BLOCK_LEN);
+		gcm_xor_avx((uint8_t *)tmp, out);
 		gcm_incr_counter_block(ctx);
-
-		datap += block_size;
-		bleft -= block_size;
+		in += GCM_BLOCK_LEN;
+		out += GCM_BLOCK_LEN;
+		len -= GCM_BLOCK_LEN;
 	}
-	if (rv != CRYPTO_SUCCESS) {
-		clear_fpu_regs();
-		kfpu_end(&kctx);
-		return (rv);
-	}
-	/* Decryption done, finish the tag. */
-	ctx->gcm_len_a_len_c[1] = htonll(CRYPTO_BYTES2BITS(pt_len));
-	GHASH_AVX(ctx, (uint8_t *)ctx->gcm_len_a_len_c, block_size);
-	aes_encrypt_intel(key->encr_ks.ks32, key->nr, (uint32_t *)ctx->gcm_J0,
-	    (uint32_t *)ctx->gcm_J0);
-
-	gcm_xor_avx((uint8_t *)ctx->gcm_J0, (uint8_t *)ghash);
-
-	/* We are done with the FPU, restore its state. */
 	clear_fpu_regs();
 	kfpu_end(&kctx);
-
-	/* Compare the input authentication tag with what we calculated. */
-	if (memcmp(&ctx->gcm_pt_buf[pt_len], ghash, ctx->gcm_tag_len)) {
-		/* They don't match. */
-		return (CRYPTO_INVALID_MAC);
-	}
-	rv = crypto_put_output_data(ctx->gcm_pt_buf, out, pt_len);
-	if (rv != CRYPTO_SUCCESS) {
-		return (rv);
-	}
-	out->cd_offset += pt_len;
 	return (CRYPTO_SUCCESS);
+}
+
+/* Decrypt the last n < GCM_BLOCK_LEN bytes of the message. */
+static void
+gcm_decrypt_partial_avx(gcm_ctx_t *ctx, const uint8_t *in, uint8_t *out,
+    size_t n)
+{
+	const aes_key_t *key = ((aes_key_t *)ctx->gcm_keysched);
+	uint8_t *lastb = (uint8_t *)ctx->gcm_remainder;
+	uint8_t *tmp = (uint8_t *)ctx->gcm_tmp;
+	kfpu_ctx_t kctx;
+
+	ASSERT3U(n, <, GCM_BLOCK_LEN);
+
+	memset(lastb, 0, GCM_BLOCK_LEN);
+	memcpy(lastb, in, n);
+	kfpu_begin(&kctx);
+	GHASH_AVX(ctx, lastb, GCM_BLOCK_LEN);
+	aes_encrypt_intel(key->encr_ks.ks32, key->nr, (uint32_t *)ctx->gcm_cb,
+	    (uint32_t *)tmp);
+	clear_fpu_regs();
+	kfpu_end(&kctx);
+	for (size_t i = 0; i < n; i++)
+		out[i] = lastb[i] ^ tmp[i];
+}
+
+/* Fold in the length block and turn gcm_ghash into the expected tag. */
+static void
+gcm_decrypt_tag_avx(gcm_ctx_t *ctx, size_t ct_len)
+{
+	const aes_key_t *key = ((aes_key_t *)ctx->gcm_keysched);
+	kfpu_ctx_t kctx;
+
+	kfpu_begin(&kctx);
+	ctx->gcm_len_a_len_c[1] = htonll(CRYPTO_BYTES2BITS(ct_len));
+	GHASH_AVX(ctx, (uint8_t *)ctx->gcm_len_a_len_c, GCM_BLOCK_LEN);
+	aes_encrypt_intel(key->encr_ks.ks32, key->nr, (uint32_t *)ctx->gcm_J0,
+	    (uint32_t *)ctx->gcm_J0);
+	gcm_xor_avx((uint8_t *)ctx->gcm_J0, (uint8_t *)ctx->gcm_ghash);
+	clear_fpu_regs();
+	kfpu_end(&kctx);
 }
 
 /*
