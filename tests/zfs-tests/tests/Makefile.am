@@ -2134,6 +2134,7 @@ ZTS_SCRIPT_FILES = \
 	functional/pool_checkpoint/checkpoint_bclone.ksh \
 	functional/pool_checkpoint/checkpoint_big_rewind.ksh \
 	functional/pool_checkpoint/checkpoint_capacity.ksh \
+	functional/pool_checkpoint/checkpoint_claimed_zil.ksh \
 	functional/pool_checkpoint/checkpoint_conf_change.ksh \
 	functional/pool_checkpoint/checkpoint_discard_busy.ksh \
 	functional/pool_checkpoint/checkpoint_discard.ksh \
