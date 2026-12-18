@@ -382,6 +382,24 @@ recv_check_large_blocks(dsl_dataset_t *ds, uint64_t featureflags)
 	return (0);
 }
 
+/*
+ * Backstop for receives that replace the head across the encryption
+ * boundary (--allow-encryption-change): such a receive cannot preserve
+ * the destination's mounts, because the new head cannot be mounted
+ * until its key is loaded, so a mount surviving the receive would be
+ * orphaned by the later mount of the new head. Require the destination
+ * and the datasets below it to be unmounted. libzfs refuses mounted
+ * descendants with a clearer error before issuing the receive.
+ */
+static int
+recv_begin_enc_change_mount_check(dsl_dataset_t *ds)
+{
+	if (dsl_dataset_long_held(ds))
+		return (SET_ERROR(EBUSY));
+
+	return (dsl_dir_mounted_descendants_check(ds->ds_dir));
+}
+
 static int
 recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
     uint64_t fromguid, uint64_t featureflags)
@@ -481,9 +499,37 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		/* Sanity check the incremental recv */
 		uint64_t obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
 
-		/* Can't perform a raw receive on top of a non-raw receive */
-		if (!encrypted && raw)
-			return (SET_ERROR(EINVAL));
+		/*
+		 * Can't perform a raw receive on top of a non-raw receive,
+		 * unless the user explicitly opted in to replacing the head
+		 * across the encryption boundary (-F and
+		 * --allow-encryption-change).
+		 */
+		if (!encrypted && raw) {
+			if (!(drba->drba_cookie->drc_force &&
+			    drba->drba_cookie->drc_allow_enc_change))
+				return (SET_ERROR(EINVAL));
+
+			error = recv_begin_enc_change_mount_check(ds);
+			if (error != 0)
+				return (error);
+
+			/*
+			 * Replacing the head across the encryption boundary
+			 * is only supported when no child inherits its
+			 * encryption from this dir.
+			 */
+			error = dsl_dir_enc_inheriting_children_check(
+			    ds->ds_dir);
+			if (error != 0)
+				return (error);
+			/*
+			 * The head will be replaced across the
+			 * encryption boundary: the key must be
+			 * installed now, not deferred to the end.
+			 */
+			drba->drba_cookie->drc_enc_transition = B_TRUE;
+		}
 
 		/* Encryption is incompatible with embedded data */
 		if (encrypted && embed)
@@ -569,9 +615,36 @@ recv_begin_check_existing_impl(dmu_recv_begin_arg_t *drba, dsl_dataset_t *ds,
 		 * encrypted filesystems. This would require the
 		 * dsl dir to point to the old encryption key and
 		 * the new one at the same time during the receive.
+		 * Exception: a raw stream received with -F and
+		 * --allow-encryption-change may replace the head across
+		 * the encryption boundary; the dsl dir's crypto object is
+		 * swapped along with the head in the same tx.
 		 */
-		if ((!encrypted && raw) || encrypted)
-			return (SET_ERROR(EINVAL));
+		if ((!encrypted && raw) || encrypted) {
+			if (!(drba->drba_cookie->drc_allow_enc_change && raw))
+				return (SET_ERROR(EINVAL));
+
+			error = recv_begin_enc_change_mount_check(ds);
+			if (error != 0)
+				return (error);
+
+			/*
+			 * Replacing the head across the encryption boundary
+			 * is only supported when no child inherits its
+			 * encryption from this dir, since such children
+			 * would be left referencing the old crypto object.
+			 */
+			error = dsl_dir_enc_inheriting_children_check(
+			    ds->ds_dir);
+			if (error != 0)
+				return (error);
+			/*
+			 * The head will be replaced across the
+			 * encryption boundary: the key must be
+			 * installed now, not deferred to the end.
+			 */
+			drba->drba_cookie->drc_enc_transition = B_TRUE;
+		}
 
 		/*
 		 * Perform the same encryption checks we would if
@@ -1355,6 +1428,23 @@ dmu_recv_begin(const char *tofs, const char *tosnap,
 	drc->drc_resumable = resumable;
 	drc->drc_cred = cr;
 	drc->drc_clone = (origin != NULL);
+	drc->drc_enc_transition = B_FALSE;
+
+	/*
+	 * libzfs passes --allow-encryption-change as a boolean
+	 * "allow_encryption_change" entry in localprops. Remove it here so
+	 * it is never applied as a dataset property.
+	 */
+	if (localprops != NULL) {
+		boolean_t allow_enc_change = B_FALSE;
+
+		if (nvlist_lookup_boolean_value(localprops,
+		    "allow_encryption_change", &allow_enc_change) == 0) {
+			drc->drc_allow_enc_change = allow_enc_change;
+			(void) nvlist_remove_all(localprops,
+			    "allow_encryption_change");
+		}
+	}
 
 	if (drc->drc_drrb->drr_magic == BSWAP_64(DMU_BACKUP_MAGIC)) {
 		drc->drc_byteswap = B_TRUE;
@@ -1383,6 +1473,17 @@ dmu_recv_begin(const char *tofs, const char *tosnap,
 	drc->drc_voff = *voffp;
 	drc->drc_featureflags =
 	    DMU_GET_FEATUREFLAGS(drc->drc_drrb->drr_versioninfo);
+
+	/*
+	 * --allow-encryption-change only applies to forced raw receives
+	 * that replace an existing dataset head; reject it otherwise.
+	 */
+	if (drc->drc_allow_enc_change &&
+	    (!force || !(drc->drc_featureflags & DMU_BACKUP_FEATURE_RAW))) {
+		crfree(cr);
+		drc->drc_cred = NULL;
+		return (SET_ERROR(EINVAL));
+	}
 
 	uint32_t payloadlen = drc->drc_drr_begin->drr_payloadlen;
 
@@ -5460,14 +5561,18 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 
 		if (!drc->drc_heal) {
 			/*
-			 * If this is a new dataset we set the key immediately.
-			 * Otherwise we don't want to change the key until we
-			 * are sure the rest of the receive succeeded so we
-			 * stash the keynvl away until then.
+			 * If this is a new dataset, or a receive that changes
+			 * the target's encryption, we set the key immediately:
+			 * the objset created for the %recv clone must be
+			 * written out with the new key available. Otherwise we
+			 * don't want to change the key until we are sure the
+			 * rest of the receive succeeded, so we stash the
+			 * keynvl away until then.
 			 */
 			err = dsl_crypto_recv_raw(spa_name(drc->drc_os->os_spa),
 			    drc->drc_ds->ds_object, drc->drc_fromsnapobj,
-			    drc->drc_drrb->drr_type, keynvl, drc->drc_newfs);
+			    drc->drc_drrb->drr_type, keynvl,
+			    drc->drc_newfs || drc->drc_enc_transition);
 			if (err != 0)
 				goto out;
 		}
@@ -5477,7 +5582,7 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 		(void) nvlist_lookup_uint64(keynvl, "to_ivset_guid",
 		    &drc->drc_ivset_guid);
 
-		if (!drc->drc_newfs)
+		if (!drc->drc_newfs && !drc->drc_enc_transition)
 			drc->drc_keynvl = fnvlist_dup(keynvl);
 	}
 
@@ -5729,7 +5834,8 @@ dmu_recv_end_check(void *arg, dmu_tx_t *tx)
 		}
 
 		error = dsl_dataset_clone_swap_check_impl(drc->drc_ds,
-		    origin_head, drc->drc_force, drc->drc_owner, tx);
+		    origin_head, drc->drc_force, drc->drc_owner,
+		    drc->drc_enc_transition, drc->drc_raw, tx);
 		if (error != 0) {
 			dsl_dataset_rele(origin_head, FTAG);
 			return (error);
