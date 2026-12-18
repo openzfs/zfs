@@ -253,7 +253,14 @@ redact_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
 	if (rta->cancel)
 		return (SET_ERROR(EINTR));
 
-	if (rta->ignore_object == zb->zb_object)
+	/*
+	 * Once we've made a record for a deleted object, ignore everything
+	 * else in it.  Until there has been one ignore_object is 0, which is
+	 * also the meta-dnode's object number, and the holes in the meta-dnode
+	 * must not be ignored.
+	 */
+	if (zb->zb_object != DMU_META_DNODE_OBJECT &&
+	    rta->ignore_object == zb->zb_object)
 		return (0);
 
 	/*
@@ -632,9 +639,14 @@ update_redaction_list(struct merge_data *md, objset_t *os,
 		list_insert_tail(&md->md_redact_block_pending, rbln);
 	}
 
+	/*
+	 * Everything before the block that's being coalesced is in the list or
+	 * is pending, so that is the place to resume from.
+	 */
 	if (gethrtime() > md->md_last_time +
 	    redaction_list_update_interval_ns) {
-		commit_rl_updates(os, md, object, blkid);
+		commit_rl_updates(os, md, coalesce->rbp_object,
+		    coalesce->rbp_blkid);
 	}
 }
 
@@ -873,7 +885,7 @@ hold_next_object(objset_t *os, struct redact_record *rec, const void *tag,
 
 static int
 perform_redaction(objset_t *os, redaction_list_t *rl,
-    struct redact_merge_thread_arg *rmta)
+    struct redact_merge_thread_arg *rmta, boolean_t resuming)
 {
 	int err = 0;
 	bqueue_t *q = &rmta->q;
@@ -892,9 +904,34 @@ perform_redaction(objset_t *os, redaction_list_t *rl,
 	}
 	dnode_t *dn = NULL;
 	uint64_t prev_obj = 0;
+	/*
+	 * If this redaction is being resumed, everything before the place the
+	 * list says it got to is in the list already.
+	 */
+	uint64_t resume_object = 0;
+	uint64_t resume_blkid = 0;
+	if (resuming) {
+		resume_object = rl->rl_phys->rlp_last_object;
+		resume_blkid = rl->rl_phys->rlp_last_blkid;
+	}
 	for (rec = bqueue_dequeue(q); !rec->eos_marker && err == 0;
 	    rec = get_next_redact_record(q, rec)) {
 		ASSERT3U(rec->start_object, !=, 0);
+		/*
+		 * The traversals resume from that place too, but they give
+		 * the whole of a hole, or of a deleted object, that it is in,
+		 * so a record can start before it.
+		 */
+		if (rec->end_object < resume_object ||
+		    (rec->end_object == resume_object &&
+		    rec->end_blkid < resume_blkid))
+			continue;
+		if (rec->start_object < resume_object ||
+		    (rec->start_object == resume_object &&
+		    rec->start_blkid < resume_blkid)) {
+			rec->start_object = resume_object;
+			rec->start_blkid = resume_blkid;
+		}
 		uint64_t object;
 		if (prev_obj != rec->start_object) {
 			object = rec->start_object - 1;
@@ -940,7 +977,7 @@ perform_redaction(objset_t *os, redaction_list_t *rl,
 		if (dn != NULL)
 			prev_obj = object;
 	}
-	if (err == 0 && dn != NULL)
+	if (dn != NULL)
 		dnode_rele(dn, FTAG);
 
 	if (err == ESRCH)
@@ -951,17 +988,36 @@ perform_redaction(objset_t *os, redaction_list_t *rl,
 	kmem_free(rec, sizeof (*rec));
 
 	/*
-	 * There may be a block that's being coalesced, sync that out before we
-	 * return.
+	 * The merge thread has finished, and so has every traversal.  If one
+	 * of them failed, the redaction has failed too.
 	 */
-	if (err == 0 && md.md_coalesce_block.rbp_size_count != 0) {
-		struct redact_block_list_node *rbln =
-		    kmem_alloc(sizeof (struct redact_block_list_node),
-		    KM_SLEEP);
-		rbln->block = md.md_coalesce_block;
-		list_insert_tail(&md.md_redact_block_pending, rbln);
+	for (int i = 0; err == 0 && i < rmta->numsnaps; i++)
+		err = rmta->thr_args[i].error_code;
+
+	if (err == 0) {
+		/*
+		 * There may be a block that's being coalesced, sync that out
+		 * before we return, and mark the list as complete.
+		 */
+		if (md.md_coalesce_block.rbp_size_count != 0) {
+			struct redact_block_list_node *rbln =
+			    kmem_alloc(sizeof (struct redact_block_list_node),
+			    KM_SLEEP);
+			rbln->block = md.md_coalesce_block;
+			list_insert_tail(&md.md_redact_block_pending, rbln);
+		}
+		commit_rl_updates(os, &md, UINT64_MAX, UINT64_MAX);
+	} else if (md.md_coalesce_block.rbp_size_count != 0) {
+		/*
+		 * The redaction didn't finish, so the list must not be marked
+		 * as complete.  Everything before the block that's being
+		 * coalesced is in the list or is pending; sync that out and
+		 * record where that block starts, so that rerunning the
+		 * command resumes from there.
+		 */
+		commit_rl_updates(os, &md, md.md_coalesce_block.rbp_object,
+		    md.md_coalesce_block.rbp_blkid);
 	}
-	commit_rl_updates(os, &md, UINT64_MAX, UINT64_MAX);
 
 	/*
 	 * Wait for all the redaction info to sync out before we return, so that
@@ -1149,7 +1205,7 @@ dmu_redact_snap(const char *snapname, nvlist_t *redactnvl,
 	rmta->thr_args = args;
 	(void) thread_create(NULL, 0, redact_merge_thread, rmta, 0, curproc,
 	    TS_RUN, minclsyspri);
-	err = perform_redaction(os, new_rl, rmta);
+	err = perform_redaction(os, new_rl, rmta, resuming);
 	bqueue_destroy(&rmta->q);
 	kmem_free(rmta, sizeof (struct redact_merge_thread_arg));
 
