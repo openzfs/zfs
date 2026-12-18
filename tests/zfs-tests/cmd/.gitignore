@@ -8,6 +8,7 @@
 /clone_mmap_write
 /compat_ioctl
 /crypto_test
+/zio_encrypt_suspend
 /devname2devid
 /dio_append_fallocate
 /dir_rd_update
