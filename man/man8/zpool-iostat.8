@@ -248,9 +248,9 @@ the measurements will be sampled from the end of the interval.
 .El
 .
 .Sh EXAMPLES
-.\" These are, respectively, examples 13, 16 from zpool.8
+.\" These are, respectively, examples 14, 18 from zpool.8
 .\" Make sure to update them bidirectionally
-.Ss Example 13 : No Adding Cache Devices to a ZFS Pool
+.Ss Example 1 : No Adding Cache Devices to a ZFS Pool
 The following command adds two disks for use as cache devices to a ZFS storage
 pool:
 .Dl # Nm zpool Cm add Ar pool Sy cache Pa sdc sdd
@@ -263,7 +263,7 @@ Capacity and reads can be monitored using the
 subcommand as follows:
 .Dl # Nm zpool Cm iostat Fl v Ar pool 5
 .
-.Ss Example 16 : No Adding output columns
+.Ss Example 2 : No Adding output columns
 Additional columns can be added to the
 .Nm zpool Cm status No and Nm zpool Cm iostat No output with Fl c .
 .Bd -literal -compact -offset Ds

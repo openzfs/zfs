@@ -19,7 +19,7 @@
 .\" Copyright (c) 2021, Colm Buckley <colm@tuatha.org>
 .\" Copyright (c) 2026 by Klara, Inc.
 .\"
-.Dd July 11, 2022
+.Dd December 18, 2026
 .Dt ZPOOL-CREATE 8
 .Os
 .
@@ -201,7 +201,7 @@ block devices.
 .El
 .
 .Sh EXAMPLES
-.\" These are, respectively, examples 1, 2, 3, 4, 11, 12 from zpool.8
+.\" These are, respectively, examples 1, 2, 3, 4, 12, 13 from zpool.8
 .\" Make sure to update them bidirectionally
 .Ss Example 1 : No Creating a RAID-Z Storage Pool
 The following command creates a pool with a single raidz root vdev that
@@ -226,6 +226,17 @@ purposes.
 .Ss Example 5 : No Managing Hot Spares
 The following command creates a new pool with an available hot spare:
 .Dl # Nm zpool Cm create Ar tank Sy mirror Pa sda sdb Sy spare Pa sdc
+.Pp
+If one of the disks were to fail, the pool would be reduced to the degraded
+state.
+The failed device can be replaced using the following command:
+.Dl # Nm zpool Cm replace Ar tank Pa sda sdd
+.Pp
+Once the data has been resilvered, the spare is automatically removed and is
+made available for use should another device fail.
+The hot spare can be permanently removed from the pool using the following
+command:
+.Dl # Nm zpool Cm remove Ar tank Pa sdc
 .
 .Ss Example 6 : No Creating a ZFS Pool with Mirrored Separate Intent Logs
 The following command creates a ZFS storage pool consisting of two, two-way
