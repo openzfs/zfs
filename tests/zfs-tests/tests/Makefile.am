@@ -1544,6 +1544,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_set/vdev_set_scheduler.ksh \
 	functional/cli_root/zpool_set/vdev_set_allocating.ksh \
 	functional/cli_root/zpool_set/vdev_set_path.ksh \
+	functional/cli_root/zpool_set/vdev_set_validate.ksh \
 	functional/cli_root/zpool_set/zpool_set_common.kshlib \
 	functional/cli_root/zpool_set/zpool_set_001_pos.ksh \
 	functional/cli_root/zpool_set/zpool_set_002_neg.ksh \
