@@ -17,6 +17,7 @@
  * Copyright (c) 2023, Klara Inc.
  */
 
+#include <pthread.h>
 #include <stddef.h>
 #include <string.h>
 #include <libzfs.h>
@@ -87,6 +88,7 @@ typedef struct zfs_case {
 	id_t		zc_remove_timer;
 	char		*zc_fru;
 	er_timeval_t	zc_when;
+	er_timeval_t	zc_last;	/* latest ereport (0 if none) */
 } zfs_case_t;
 
 #define	CASE_DATA			"data"
@@ -100,6 +102,7 @@ typedef struct zfs_de_stats {
 	fmd_stat_t	vdev_drops;
 	fmd_stat_t	import_drops;
 	fmd_stat_t	resource_drops;
+	fmd_stat_t	old_cases;
 } zfs_de_stats_t;
 
 zfs_de_stats_t zfs_stats = {
@@ -107,13 +110,21 @@ zfs_de_stats_t zfs_stats = {
 	{ "dev_drops", FMD_TYPE_UINT64, "ereports dropped (dev during open)"},
 	{ "vdev_drops", FMD_TYPE_UINT64, "ereports dropped (weird vdev types)"},
 	{ "import_drops", FMD_TYPE_UINT64, "ereports dropped (during import)" },
-	{ "resource_drops", FMD_TYPE_UINT64, "resource related ereports" }
+	{ "resource_drops", FMD_TYPE_UINT64, "resource related ereports" },
+	{ "old_cases", FMD_TYPE_UINT64, "cases from before load" }
 };
 
 /* wait 15 seconds after a removal */
 static hrtime_t zfs_remove_timeout = SEC2NSEC(15);
 
 static list_t zfs_cases;
+
+/*
+ * Events arrive on the agents thread, but zfs_fm_timeout() runs on a timer
+ * thread.  This lock keeps them from using the case list and the libzfs
+ * handle at the same time.
+ */
+static pthread_mutex_t zfs_cases_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define	ZFS_MAKE_RSRC(type)	\
     FM_RSRC_CLASS "." ZFS_ERROR_CLASS "." type
@@ -381,6 +392,65 @@ zpool_find_load_time(zpool_handle_t *zhp, void *arg)
 	return (0);
 }
 
+/*
+ * Look up when the pool with this guid was loaded, if it's imported.
+ */
+static boolean_t
+zfs_pool_load_time(fmd_hdl_t *hdl, uint64_t pool_guid, er_timeval_t *loaded)
+{
+	libzfs_handle_t *zhdl = fmd_hdl_getspecific(hdl);
+	struct load_time_arg la;
+
+	la.lt_guid = pool_guid;
+	la.lt_time = loaded;
+	la.lt_found = B_FALSE;
+
+	return (zhdl != NULL &&
+	    zpool_iter(zhdl, zpool_find_load_time, &la) == 0 && la.lt_found);
+}
+
+static boolean_t
+timeval_earlier(const er_timeval_t *a, const er_timeval_t *b)
+{
+	return (a->ertv_sec < b->ertv_sec ||
+	    (a->ertv_sec == b->ertv_sec && a->ertv_nsec < b->ertv_nsec));
+}
+
+/*
+ * Does this case have errors that could lead to a diagnosis?
+ */
+static boolean_t
+zfs_case_has_errors(fmd_hdl_t *hdl, zfs_case_t *zcp)
+{
+	return (zcp->zc_data.zc_has_remove_timer ||
+	    (zcp->zc_data.zc_serd_io[0] != '\0' &&
+	    fmd_serd_active(hdl, zcp->zc_data.zc_serd_io)) ||
+	    (zcp->zc_data.zc_serd_checksum[0] != '\0' &&
+	    fmd_serd_active(hdl, zcp->zc_data.zc_serd_checksum)) ||
+	    (zcp->zc_data.zc_serd_slow_io[0] != '\0' &&
+	    fmd_serd_active(hdl, zcp->zc_data.zc_serd_slow_io)));
+}
+
+/*
+ * Forget the errors a case has seen: cancel its remove timer and reset its
+ * SERD engines.
+ */
+static void
+zfs_case_reset(fmd_hdl_t *hdl, zfs_case_t *zcp)
+{
+	if (zcp->zc_data.zc_has_remove_timer) {
+		fmd_timer_remove(hdl, zcp->zc_remove_timer);
+		zcp->zc_data.zc_has_remove_timer = 0;
+		zfs_case_serialize(zcp);
+	}
+	if (zcp->zc_data.zc_serd_io[0] != '\0')
+		fmd_serd_reset(hdl, zcp->zc_data.zc_serd_io);
+	if (zcp->zc_data.zc_serd_checksum[0] != '\0')
+		fmd_serd_reset(hdl, zcp->zc_data.zc_serd_checksum);
+	if (zcp->zc_data.zc_serd_slow_io[0] != '\0')
+		fmd_serd_reset(hdl, zcp->zc_data.zc_serd_slow_io);
+}
+
 static void
 zfs_purge_cases(fmd_hdl_t *hdl)
 {
@@ -417,12 +487,29 @@ zfs_purge_cases(fmd_hdl_t *hdl)
 		return;
 
 	/*
-	 * Remove those cases which were not found.
+	 * Remove those cases which were not found.  We can get to an export's
+	 * event after the pool has been imported again, so a case that was
+	 * found may have only errors from before the current import (zc_when):
+	 * forget those.
 	 */
 	for (zcp = list_head(&zfs_cases); zcp != NULL; zcp = next) {
 		next = list_next(&zfs_cases, zcp);
-		if (!zcp->zc_present)
+		if (!zcp->zc_present) {
 			fmd_case_close(hdl, zcp->zc_case);
+		} else if (zcp->zc_last.ertv_sec != 0 &&
+		    timeval_earlier(&zcp->zc_last, &zcp->zc_when) &&
+		    !fmd_case_solved(hdl, zcp->zc_case) &&
+		    zfs_case_has_errors(hdl, zcp)) {
+			fmd_hdl_debug(hdl, "pool %llx vdev %llx: resetting "
+			    "case, last ereport time %lld.%lld, "
+			    "pool load time = %lld.%lld",
+			    zcp->zc_data.zc_pool_guid,
+			    zcp->zc_data.zc_vdev_guid,
+			    zcp->zc_last.ertv_sec, zcp->zc_last.ertv_nsec,
+			    zcp->zc_when.ertv_sec, zcp->zc_when.ertv_nsec);
+			zfs_stats.old_cases.fmds_value.ui64++;
+			zfs_case_reset(hdl, zcp);
+		}
 	}
 }
 
@@ -448,6 +535,20 @@ zfs_case_retire(fmd_hdl_t *hdl, zfs_case_t *zcp)
 }
 
 /*
+ * Did every ereport in this case arrive before its pool's current import?
+ * They then describe an earlier import, and mustn't be used to diagnose this
+ * one (see zfs_fm_recv()).
+ */
+static boolean_t
+zfs_case_predates_load(fmd_hdl_t *hdl, zfs_case_t *zcp, er_timeval_t *loaded)
+{
+	/* A case without ereports holds nothing from an earlier import. */
+	return (zcp->zc_last.ertv_sec != 0 &&
+	    zfs_pool_load_time(hdl, zcp->zc_data.zc_pool_guid, loaded) &&
+	    timeval_earlier(&zcp->zc_last, loaded));
+}
+
+/*
  * Solve a given ZFS case.  This first checks to make sure the diagnosis is
  * still valid, as well as cleaning up any pending timer associated with the
  * case.
@@ -456,9 +557,27 @@ static void
 zfs_case_solve(fmd_hdl_t *hdl, zfs_case_t *zcp, const char *faultname)
 {
 	nvlist_t *detector, *fault;
+	er_timeval_t loaded;
 	boolean_t serialize;
 	nvlist_t *fru = NULL;
 	fmd_hdl_debug(hdl, "solving fault '%s'", faultname);
+
+	/*
+	 * Exporting or destroying a pool closes its cases (see
+	 * zfs_purge_cases()), but we can get to that event after the pool has
+	 * been imported again, and by then a remove timer or an ereport from
+	 * before the export can solve the case.  Closing the case frees zcp.
+	 */
+	if (zfs_case_predates_load(hdl, zcp, &loaded)) {
+		fmd_hdl_debug(hdl, "pool %llx vdev %llx: closing case, "
+		    "last ereport time %lld.%lld, pool load time = %lld.%lld",
+		    zcp->zc_data.zc_pool_guid, zcp->zc_data.zc_vdev_guid,
+		    zcp->zc_last.ertv_sec, zcp->zc_last.ertv_nsec,
+		    loaded.ertv_sec, loaded.ertv_nsec);
+		zfs_stats.old_cases.fmds_value.ui64++;
+		fmd_case_close(hdl, zcp->zc_case);
+		return;
+	}
 
 	/*
 	 * Construct the detector from the case data.  The detector is in the
@@ -494,13 +613,6 @@ zfs_case_solve(fmd_hdl_t *hdl, zfs_case_t *zcp, const char *faultname)
 		zfs_case_serialize(zcp);
 
 	nvlist_free(detector);
-}
-
-static boolean_t
-timeval_earlier(er_timeval_t *a, er_timeval_t *b)
-{
-	return (a->ertv_sec < b->ertv_sec ||
-	    (a->ertv_sec == b->ertv_sec && a->ertv_nsec < b->ertv_nsec));
 }
 
 static void
@@ -547,11 +659,9 @@ zfs_fm_serd_record(fmd_hdl_t *hdl, const char *name, fmd_event_t *ep,
 	return (fired);
 }
 
-/*
- * Main fmd entry point.
- */
 static void
-zfs_fm_recv(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl, const char *class)
+zfs_fm_recv_locked(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl,
+    const char *class)
 {
 	zfs_case_t *zcp, *dcp;
 	int32_t pool_state;
@@ -688,16 +798,7 @@ zfs_fm_recv(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl, const char *class)
 		 * Haven't yet seen this pool, but same situation
 		 * may apply.
 		 */
-		libzfs_handle_t *zhdl = fmd_hdl_getspecific(hdl);
-		struct load_time_arg la;
-
-		la.lt_guid = pool_guid;
-		la.lt_time = &pool_load;
-		la.lt_found = B_FALSE;
-
-		if (zhdl != NULL &&
-		    zpool_iter(zhdl, zpool_find_load_time, &la) == 0 &&
-		    la.lt_found == B_TRUE) {
+		if (zfs_pool_load_time(hdl, pool_guid, &pool_load)) {
 			pool_found = B_TRUE;
 
 			if (timeval_earlier(&er_when, &pool_load)) {
@@ -793,19 +894,7 @@ zfs_fm_recv(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl, const char *class)
 			 * We reset the SERD engine, and cancel any pending
 			 * timers.
 			 */
-			if (zcp->zc_data.zc_has_remove_timer) {
-				fmd_timer_remove(hdl, zcp->zc_remove_timer);
-				zcp->zc_data.zc_has_remove_timer = 0;
-				zfs_case_serialize(zcp);
-			}
-			if (zcp->zc_data.zc_serd_io[0] != '\0')
-				fmd_serd_reset(hdl, zcp->zc_data.zc_serd_io);
-			if (zcp->zc_data.zc_serd_checksum[0] != '\0')
-				fmd_serd_reset(hdl,
-				    zcp->zc_data.zc_serd_checksum);
-			if (zcp->zc_data.zc_serd_slow_io[0] != '\0')
-				fmd_serd_reset(hdl,
-				    zcp->zc_data.zc_serd_slow_io);
+			zfs_case_reset(hdl, zcp);
 		} else if (fmd_nvl_class_match(hdl, nvl,
 		    ZFS_MAKE_RSRC(FM_RESOURCE_STATECHANGE))) {
 			uint64_t state = 0;
@@ -827,6 +916,8 @@ zfs_fm_recv(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl, const char *class)
 	 * Associate the ereport with this case.
 	 */
 	fmd_case_add_ereport(hdl, zcp->zc_case, ep);
+	if (timeval_earlier(&zcp->zc_last, &er_when))
+		zcp->zc_last = er_when;
 
 	/*
 	 * Don't do anything else if this case is already solved.
@@ -1051,16 +1142,36 @@ zfs_fm_recv(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl, const char *class)
 }
 
 /*
+ * Main fmd entry point.
+ */
+static void
+zfs_fm_recv(fmd_hdl_t *hdl, fmd_event_t *ep, nvlist_t *nvl, const char *class)
+{
+	(void) pthread_mutex_lock(&zfs_cases_lock);
+	zfs_fm_recv_locked(hdl, ep, nvl, class);
+	(void) pthread_mutex_unlock(&zfs_cases_lock);
+}
+
+/*
  * The timeout is fired when we diagnosed an I/O error, and it was not due to
  * device removal (which would cause the timeout to be cancelled).
  */
 static void
 zfs_fm_timeout(fmd_hdl_t *hdl, id_t id, void *data)
 {
-	zfs_case_t *zcp = data;
+	zfs_case_t *zcp;
 
-	if (id == zcp->zc_remove_timer)
-		zfs_case_solve(hdl, zcp, "fault.fs.zfs.vdev.io");
+	(void) pthread_mutex_lock(&zfs_cases_lock);
+	/* The case may have been closed and freed while the timer fired. */
+	for (zcp = list_head(&zfs_cases); zcp != NULL;
+	    zcp = list_next(&zfs_cases, zcp)) {
+		if (zcp == data && zcp->zc_data.zc_has_remove_timer &&
+		    id == zcp->zc_remove_timer) {
+			zfs_case_solve(hdl, zcp, "fault.fs.zfs.vdev.io");
+			break;
+		}
+	}
+	(void) pthread_mutex_unlock(&zfs_cases_lock);
 }
 
 /*
