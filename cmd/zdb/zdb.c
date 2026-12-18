@@ -400,18 +400,35 @@ iterate_through_spacemap_logs(spa_t *spa, zdb_log_sm_cb_t cb, void *arg)
 	for (spa_log_sm_t *sls = avl_first(&spa->spa_sm_logs_by_txg);
 	    sls; sls = AVL_NEXT(&spa->spa_sm_logs_by_txg, sls)) {
 		space_map_t *sm = NULL;
-		VERIFY0(space_map_open(&sm, spa_meta_objset(spa),
-		    sls->sls_sm_obj, 0, UINT64_MAX, SPA_MINBLOCKSHIFT));
+		int error = space_map_open(&sm, spa_meta_objset(spa),
+		    sls->sls_sm_obj, 0, UINT64_MAX, SPA_MINBLOCKSHIFT);
+		if (error == 0) {
+			unflushed_iter_cb_arg_t uic = {
+				.uic_spa = spa,
+				.uic_txg = sls->sls_txg,
+				.uic_arg = arg,
+				.uic_cb = cb
+			};
+			error = space_map_iterate(sm, space_map_length(sm),
+			    iterate_through_spacemap_logs_cb, &uic);
+			space_map_close(sm);
+		}
 
-		unflushed_iter_cb_arg_t uic = {
-			.uic_spa = spa,
-			.uic_txg = sls->sls_txg,
-			.uic_arg = arg,
-			.uic_cb = cb
-		};
-		VERIFY0(space_map_iterate(sm, space_map_length(sm),
-		    iterate_through_spacemap_logs_cb, &uic));
-		space_map_close(sm);
+		/*
+		 * The entries of later logs can depend on the ones that
+		 * could not be read (e.g. a FREE of a segment that was
+		 * allocated in this log), so stop at the first error
+		 * rather than skip the unreadable log.
+		 */
+		if (error != 0) {
+			(void) printf("ERROR: failed to read log space map "
+			    "object %llu (txg %llu): error %d; unflushed "
+			    "changes from this txg on are ignored\n",
+			    (u_longlong_t)sls->sls_sm_obj,
+			    (u_longlong_t)sls->sls_txg, error);
+			corruption_found = B_TRUE;
+			break;
+		}
 	}
 	spa_config_exit(spa, SCL_CONFIG, FTAG);
 }
