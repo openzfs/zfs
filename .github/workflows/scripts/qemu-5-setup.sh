@@ -40,6 +40,13 @@ sudo zfs snapshot zpool/openzfs@now
 # setup the testing vm's
 PUBKEY=$(cat ~/.ssh/id_ed25519.pub)
 
+# Start up our lightweight webserver to serve up ZTS test group names to
+# the VMs.  At this point we don't have common.sh built from common.sh.in (and
+# we don't want to run configure on the runner to get it), so just fake what
+# we need from the source directory to get the webserver to run.
+echo "Starting ZTS webserver"
+SCRIPT_COMMON=./scripts/common.sh.in RUNFILE_DIR=./tests/runfiles nohup > /var/tmp/nohup.txt ./scripts/zfs-tests.sh -W &
+
 # start testing VMs
 for ((i=1; i<=VMs; i++)); do
   echo "Creating disk for vm$i..."
