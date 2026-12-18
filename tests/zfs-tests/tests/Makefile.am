@@ -431,6 +431,15 @@ ZTS_DATA_FILES = \
 	functional/rsend/embedded-uncompressed-64.zsend.bz2 \
 	functional/rsend/embspill.dat.bz2 \
 	functional/rsend/fs.tar.gz \
+	functional/rsend/recv-skip-large-begin.zsend.bz2 \
+	functional/rsend/recv-skip-large-begin-nvlist.zsend.bz2 \
+	functional/rsend/recv-skip-large-embedded.zsend.bz2 \
+	functional/rsend/recv-skip-large-first-begin.zsend.bz2 \
+	functional/rsend/recv-skip-large-first-begin-nvlist.zsend.bz2 \
+	functional/rsend/recv-skip-large-object.zsend.bz2 \
+	functional/rsend/recv-skip-large-spill.zsend.bz2 \
+	functional/rsend/recv-skip-large-write.zsend.bz2 \
+	functional/rsend/recv-skip-large-write-max.zsend.bz2 \
 	functional/rsend/rsend.cfg \
 	functional/rsend/rsend.kshlib \
 	functional/rsend/spill-raw-compress-empty.zsend.bz2 \
@@ -2253,6 +2262,7 @@ ZTS_SCRIPT_FILES = \
 	functional/redacted_send/redacted_origin.ksh \
 	functional/redacted_send/redacted_panic.ksh \
 	functional/redacted_send/redacted_props.ksh \
+	functional/redacted_send/redacted_recv_dryrun.ksh \
 	functional/redacted_send/redacted_resume.ksh \
 	functional/redacted_send/redacted_size.ksh \
 	functional/redacted_send/redacted_volume.ksh \
@@ -2409,6 +2419,7 @@ ZTS_SCRIPT_FILES = \
 	functional/rsend/recv_dedup_encrypted_zvol.ksh \
 	functional/rsend/recv_dedup.ksh \
 	functional/rsend/recv_dot_name_neg.ksh \
+	functional/rsend/recv_skip_large_payload.ksh \
 	functional/rsend/recv_validate_001_neg.ksh \
 	functional/rsend/recv_write_compress_neg.ksh \
 	functional/rsend/rsend_001_pos.ksh \
