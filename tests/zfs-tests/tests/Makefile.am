@@ -1759,6 +1759,7 @@ ZTS_SCRIPT_FILES = \
 	functional/dedup/setup.ksh \
 	functional/dedup/dedup_bclone.ksh \
 	functional/dedup/dedup_bclone_pruned.ksh \
+	functional/dedup/dedup_default_checksum.ksh \
 	functional/dedup/dedup_fdt_create.ksh \
 	functional/dedup/dedup_fdt_import.ksh \
 	functional/dedup/dedup_fdt_pacing.ksh \
