@@ -1374,6 +1374,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_get/zpool_get_004_neg.ksh \
 	functional/cli_root/zpool_get/zpool_get_005_pos.ksh \
 	functional/cli_root/zpool_get/zpool_get_006_pos.ksh \
+	functional/cli_root/zpool_get/zpool_list_vdev_props.ksh \
 	functional/cli_root/zpool_history/cleanup.ksh \
 	functional/cli_root/zpool_history/setup.ksh \
 	functional/cli_root/zpool_history/zpool_history_001_neg.ksh \
