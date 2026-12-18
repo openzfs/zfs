@@ -811,7 +811,7 @@ error:
 }
 
 static boolean_t
-encryption_feature_is_enabled(zpool_handle_t *zph)
+feature_is_enabled(zpool_handle_t *zph, spa_feature_t feat)
 {
 	nvlist_t *features;
 	uint64_t feat_refcount;
@@ -821,14 +821,18 @@ encryption_feature_is_enabled(zpool_handle_t *zph)
 	    < SPA_VERSION_FEATURES)
 		return (B_FALSE);
 
-	/* check for crypto feature */
 	features = zpool_get_features(zph);
 	if (!features || nvlist_lookup_uint64(features,
-	    spa_feature_table[SPA_FEATURE_ENCRYPTION].fi_guid,
-	    &feat_refcount) != 0)
+	    spa_feature_table[feat].fi_guid, &feat_refcount) != 0)
 		return (B_FALSE);
 
 	return (B_TRUE);
+}
+
+static boolean_t
+encryption_feature_is_enabled(zpool_handle_t *zph)
+{
+	return (feature_is_enabled(zph, SPA_FEATURE_ENCRYPTION));
 }
 
 static int
@@ -981,6 +985,26 @@ zfs_crypto_get_encryption_root(zfs_handle_t *zhp, boolean_t *is_encroot,
 		strcpy(buf, prop_encroot);
 
 	return (0);
+}
+
+/*
+ * Return a copy of the encryption root's alternate key slots, keyed by slot
+ * number. The stats channel carries them for the encryption root only, so
+ * callers must pass a root handle. A root with no slots yields an empty
+ * nvlist rather than an error; the copy belongs to the caller.
+ */
+int
+zfs_crypto_get_keyslots(zfs_handle_t *zhp, nvlist_t **keyslots_out)
+{
+	nvlist_t *slots;
+
+	if (zhp->zfs_props == NULL)
+		return (EINVAL);
+
+	if (nvlist_lookup_nvlist(zhp->zfs_props, "keyslots", &slots) != 0)
+		return (nvlist_alloc(keyslots_out, NV_UNIQUE_NAME, 0));
+
+	return (nvlist_dup(slots, keyslots_out, 0));
 }
 
 int
@@ -1261,6 +1285,14 @@ int
 zfs_crypto_load_key(zfs_handle_t *zhp, boolean_t noop,
     const char *alt_keylocation)
 {
+	return (zfs_crypto_load_key_slot(zhp, noop, alt_keylocation,
+	    DSL_CRYPTO_KEY_SLOT_PRIMARY));
+}
+
+int
+zfs_crypto_load_key_slot(zfs_handle_t *zhp, boolean_t noop,
+    const char *alt_keylocation, uint64_t slot)
+{
 	int ret, attempts = 0;
 	char errbuf[ERRBUFLEN];
 	uint64_t keystatus, iters = 0, salt = 0;
@@ -1274,6 +1306,12 @@ zfs_crypto_load_key(zfs_handle_t *zhp, boolean_t noop,
 
 	(void) snprintf(errbuf, sizeof (errbuf),
 	    "Key load error");
+
+	if (slot == 0) {
+		zfs_error_aux(zhp->zfs_hdl, "Slot 0 is not a key slot.");
+		ret = EINVAL;
+		goto error;
+	}
 
 	/* check that encryption is enabled for the pool */
 	if (!encryption_feature_is_enabled(zhp->zpool_hdl)) {
@@ -1311,12 +1349,55 @@ zfs_crypto_load_key(zfs_handle_t *zhp, boolean_t noop,
 	}
 
 	/*
+	 * A slot above the primary one carries its own derivation parameters,
+	 * which the kernel publishes through the "keyslots" stats entry. Check
+	 * that the slot exists before prompting for, or fetching, any key.
+	 */
+	if (slot >= DSL_CRYPTO_KEY_SLOT_PRIMARY + 1) {
+		nvlist_t *slots = NULL, *slotnvl = NULL;
+		char name[32];
+
+		if (!feature_is_enabled(zhp->zpool_hdl,
+		    SPA_FEATURE_KEYSLOTS)) {
+			zfs_error_aux(zhp->zfs_hdl,
+			    "pool does not have the keyslots feature enabled");
+			ret = ENOTSUP;
+			goto error;
+		}
+
+		ret = zfs_crypto_get_keyslots(zhp, &slots);
+		if (ret != 0) {
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Failed to get key slots for '%s'.",
+			    zfs_get_name(zhp));
+			goto error;
+		}
+
+		(void) snprintf(name, sizeof (name), "%llu",
+		    (u_longlong_t)slot);
+		if (nvlist_lookup_nvlist(slots, name, &slotnvl) != 0) {
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu does not exist",
+			    (u_longlong_t)slot);
+			nvlist_free(slots);
+			ret = ENOENT;
+			goto error;
+		}
+
+		keyformat = ZFS_KEYFORMAT_NONE;
+		(void) nvlist_lookup_uint64(slotnvl, "keyformat", &keyformat);
+		(void) nvlist_lookup_uint64(slotnvl, "pbkdf2salt", &salt);
+		(void) nvlist_lookup_uint64(slotnvl, "pbkdf2iters", &iters);
+		nvlist_free(slots);
+	}
+
+	/*
 	 * if the caller has elected to override the keylocation property
 	 * use that instead
 	 */
 	if (alt_keylocation != NULL) {
 		keylocation = alt_keylocation;
-	} else {
+	} else if (slot == DSL_CRYPTO_KEY_SLOT_PRIMARY) {
 		ret = zfs_prop_get(zhp, ZFS_PROP_KEYLOCATION, prop_keylocation,
 		    sizeof (prop_keylocation), NULL, NULL, 0, B_TRUE);
 		if (ret != 0) {
@@ -1326,6 +1407,42 @@ zfs_crypto_load_key(zfs_handle_t *zhp, boolean_t noop,
 			goto error;
 		}
 
+		keylocation = prop_keylocation;
+	} else {
+		nvlist_t *props = zfs_get_user_props(zhp);
+		nvlist_t *propval;
+		const char *loc = NULL;
+		char name[40];
+
+		/*
+		 * keylocation_<n> is an unregistered property, so it can
+		 * only be read out of the user property nvlist.
+		 */
+		(void) snprintf(name, sizeof (name), "keylocation_%llu",
+		    (u_longlong_t)slot);
+		if (props != NULL &&
+		    nvlist_lookup_nvlist(props, name, &propval) == 0)
+			(void) nvlist_lookup_string(propval, ZPROP_VALUE,
+			    &loc);
+
+		/* a stored "none" is not a usable source */
+		if (loc == NULL || strcmp(loc, "none") == 0) {
+			zfs_error_aux(zhp->zfs_hdl,
+			    "slot %llu has no stored keylocation; "
+			    "specify -L", (u_longlong_t)slot);
+			ret = EINVAL;
+			goto error;
+		}
+
+		if (strlen(loc) >= sizeof (prop_keylocation)) {
+			zfs_error_aux(zhp->zfs_hdl,
+			    "keylocation_%llu is too long", (u_longlong_t)slot);
+			ret = EINVAL;
+			goto error;
+		}
+
+		(void) strlcpy(prop_keylocation, loc,
+		    sizeof (prop_keylocation));
 		keylocation = prop_keylocation;
 	}
 
@@ -1341,7 +1458,8 @@ zfs_crypto_load_key(zfs_handle_t *zhp, boolean_t noop,
 	}
 
 	/* passphrase formats require a salt and pbkdf2_iters property */
-	if (keyformat == ZFS_KEYFORMAT_PASSPHRASE) {
+	if (slot == DSL_CRYPTO_KEY_SLOT_PRIMARY &&
+	    keyformat == ZFS_KEYFORMAT_PASSPHRASE) {
 		salt = zfs_prop_get_int(zhp, ZFS_PROP_PBKDF2_SALT);
 		iters = zfs_prop_get_int(zhp, ZFS_PROP_PBKDF2_ITERS);
 	}
@@ -1366,7 +1484,8 @@ try_again:
 	correctible = B_FALSE;
 
 	/* pass the wrapping key and noop flag to the ioctl */
-	ret = lzc_load_key(zhp->zfs_name, noop, key_data, WRAPPING_KEY_LEN);
+	ret = lzc_load_key_slot(zhp->zfs_name, noop, key_data,
+	    WRAPPING_KEY_LEN, slot);
 	if (ret != 0) {
 		switch (ret) {
 		case EPERM:
@@ -1391,6 +1510,15 @@ try_again:
 			zfs_error_aux(zhp->zfs_hdl,
 			    "Incorrect key provided for '%s'.",
 			    zfs_get_name(zhp));
+			break;
+		case ENOENT:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu does not exist",
+			    (u_longlong_t)slot);
+			break;
+		case ENOTSUP:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "pool does not have the keyslots feature enabled");
 			break;
 		case ZFS_ERR_CRYPTO_NOTSUP:
 			zfs_error_aux(zhp->zfs_hdl,
@@ -1427,6 +1555,617 @@ error:
 	attempts++;
 	if (can_retry && correctible && attempts < MAX_KEY_PROMPT_ATTEMPTS)
 		goto try_again;
+
+	return (ret);
+}
+
+/*
+ * Convert the raw `-o` nvlist the CLI builds into the typed property nvlist
+ * the create path uses. Only the three derivation properties are accepted, as
+ * for change-key, and zfs_valid_proplist() converts and validates the values,
+ * so a slot's parameters are checked exactly the way zfs create's are.
+ */
+static int
+zfs_crypto_verify_keyslot_nvlist(zfs_handle_t *zhp, nvlist_t *props,
+    nvlist_t **props_out, char *errbuf)
+{
+	nvpair_t *elem = NULL;
+	nvlist_t *new_props;
+
+	while ((elem = nvlist_next_nvpair(props, elem)) != NULL) {
+		switch (zfs_name_to_prop(nvpair_name(elem))) {
+		case ZFS_PROP_KEYFORMAT:
+		case ZFS_PROP_KEYLOCATION:
+		case ZFS_PROP_PBKDF2_ITERS:
+			break;
+		default:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Only keyformat, keylocation and pbkdf2iters "
+			    "may be specified when adding a key slot.");
+			return (EINVAL);
+		}
+	}
+
+	new_props = zfs_valid_proplist(zhp->zfs_hdl, zhp->zfs_type, props,
+	    zfs_prop_get_int(zhp, ZFS_PROP_ZONED), zhp, zhp->zpool_hdl,
+	    B_TRUE, errbuf);
+	if (new_props == NULL)
+		return (EINVAL);
+
+	*props_out = new_props;
+	return (0);
+}
+
+/*
+ * Convert the raw `-o` nvlist of a rewrap. Only keylocation and pbkdf2iters are
+ * accepted: a slot's type is fixed when it is created, so keyformat is refused
+ * here rather than being silently ignored, and the kernel refuses a format that
+ * differs from the slot's own. No properties at all is valid, so `props` may be
+ * NULL. As for add, zfs_valid_proplist() converts and validates the values.
+ */
+static int
+zfs_crypto_verify_rewrap_keyslot_nvlist(zfs_handle_t *zhp, nvlist_t *props,
+    nvlist_t **props_out, char *errbuf)
+{
+	nvpair_t *elem = NULL;
+	nvlist_t *new_props;
+
+	*props_out = NULL;
+	if (props == NULL)
+		return (0);
+
+	while ((elem = nvlist_next_nvpair(props, elem)) != NULL) {
+		switch (zfs_name_to_prop(nvpair_name(elem))) {
+		case ZFS_PROP_KEYLOCATION:
+		case ZFS_PROP_PBKDF2_ITERS:
+			break;
+		case ZFS_PROP_KEYFORMAT:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "A key slot's keyformat is fixed; only "
+			    "keylocation and pbkdf2iters may be "
+			    "specified when rewrapping a key slot.");
+			return (EINVAL);
+		default:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Only keylocation and pbkdf2iters may be "
+			    "specified when rewrapping a key slot.");
+			return (EINVAL);
+		}
+	}
+
+	new_props = zfs_valid_proplist(zhp->zfs_hdl, zhp->zfs_type, props,
+	    zfs_prop_get_int(zhp, ZFS_PROP_ZONED), zhp, zhp->zpool_hdl,
+	    B_TRUE, errbuf);
+	if (new_props == NULL)
+		return (EINVAL);
+
+	*props_out = new_props;
+	return (0);
+}
+
+/*
+ * One refusal for any slot verb aimed below the encryption root. The verb and
+ * its preposition are the only part that differs, so the sentence lives here
+ * rather than being duplicated at each site.
+ */
+static void
+zfs_crypto_keyslot_root_error(zfs_handle_t *zhp, const char *verb,
+    const char *encroot)
+{
+	zfs_error_aux(zhp->zfs_hdl,
+	    "Key slots must be %s the encryption root of '%s' (%s).",
+	    verb, zfs_get_name(zhp), encroot);
+}
+
+/*
+ * Add a key slot to an encryption root. `props` carries the slot's derivation
+ * parameters as the CLI's raw `-o` values (keyformat, and optionally
+ * keylocation and pbkdf2iters), which are converted and validated here exactly
+ * as change-key's are. The secret is obtained and derived by the same helpers
+ * zfs create uses, so a slot is created exactly the way a dataset's first key
+ * is. On success *slot_out holds the slot that was used.
+ */
+int
+zfs_crypto_add_keyslot(zfs_handle_t *zhp, uint64_t slot, nvlist_t *props,
+    uint64_t *slot_out)
+{
+	int ret;
+	char errbuf[ERRBUFLEN];
+	char prop_encroot[MAXNAMELEN];
+	nvlist_t *typed_props = NULL;
+	uint64_t keyformat = ZFS_KEYFORMAT_NONE;
+	const char *keylocation = NULL;
+	uint8_t *key_data = NULL;
+	uint_t key_datalen = 0;
+	boolean_t is_encroot;
+
+	(void) snprintf(errbuf, sizeof (errbuf),
+	    "Key slot add error");
+
+	/* slot 1 is the compatibility floor; a new slot starts at 2 */
+	if (slot == DSL_CRYPTO_KEY_SLOT_PRIMARY) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "slot 1 is the primary slot; new slots start at 2");
+		ret = EINVAL;
+		goto error;
+	}
+
+	if (props == NULL) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "A keyformat is required to add a key slot.");
+		ret = EINVAL;
+		goto error;
+	}
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) == ZIO_CRYPT_OFF) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "'%s' is not encrypted.", zfs_get_name(zhp));
+		ret = EINVAL;
+		goto error;
+	}
+
+	/*
+	 * Take the raw properties and convert them the way the create path
+	 * does, so the values are validated in one place rather than in each
+	 * caller. The dataset handle is passed so that checks which depend on
+	 * the target (such as keylocation='none' on an encrypted dataset)
+	 * report the same messages zfs set does.
+	 */
+	ret = zfs_crypto_verify_keyslot_nvlist(zhp, props, &typed_props,
+	    errbuf);
+	if (ret != 0)
+		goto error;
+	props = typed_props;
+
+	/* a keyformat is required: it says how the key is derived */
+	ret = nvlist_lookup_uint64(props,
+	    zfs_prop_to_name(ZFS_PROP_KEYFORMAT), &keyformat);
+	if (ret != 0 || keyformat == ZFS_KEYFORMAT_NONE) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "A keyformat is required to add a key slot.");
+		ret = EINVAL;
+		goto error;
+	}
+
+	/* slots live on the encryption root's key object, as for load-key */
+	ret = zfs_crypto_get_encryption_root(zhp, &is_encroot, prop_encroot);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "Failed to get encryption root for '%s'.",
+		    zfs_get_name(zhp));
+		goto error;
+	} else if (!is_encroot) {
+		zfs_crypto_keyslot_root_error(zhp, "added to", prop_encroot);
+		ret = EINVAL;
+		goto error;
+	}
+
+	/* check the feature and the loaded key before asking for a secret */
+	if (!feature_is_enabled(zhp->zpool_hdl, SPA_FEATURE_KEYSLOTS)) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "pool does not have the keyslots feature enabled");
+		ret = ENOTSUP;
+		goto error;
+	}
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) !=
+	    ZFS_KEYSTATUS_AVAILABLE) {
+		zfs_error_aux(zhp->zfs_hdl, "key must be loaded to add a slot");
+		ret = EACCES;
+		goto error;
+	}
+
+	/* default to prompt if no keylocation is specified, as create does */
+	(void) nvlist_lookup_string(props,
+	    zfs_prop_to_name(ZFS_PROP_KEYLOCATION), &keylocation);
+	if (keylocation == NULL) {
+		keylocation = (char *)"prompt";
+		ret = nvlist_add_string(props,
+		    zfs_prop_to_name(ZFS_PROP_KEYLOCATION), keylocation);
+		if (ret != 0)
+			goto error;
+	}
+
+	/*
+	 * Get the secret and derive the slot's wrapping key through the create
+	 * path: it prompts or reads the location, checks the key's length,
+	 * generates the passphrase salt, defaults the iteration count, and adds
+	 * the parameters the kernel records for the slot.
+	 */
+	ret = populate_create_encryption_params_nvlists(zhp->zfs_hdl, zhp,
+	    B_TRUE, keyformat, keylocation, props, &key_data, &key_datalen);
+	if (ret != 0)
+		goto error;
+
+	ret = lzc_keyslot_add(zhp->zfs_name, slot, props, key_data,
+	    key_datalen, slot_out);
+	if (ret != 0) {
+		switch (ret) {
+		case EPERM:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Permission denied.");
+			break;
+		case EACCES:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key must be loaded to add a slot");
+			break;
+		case EEXIST:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu is already in use",
+			    (u_longlong_t)slot);
+			break;
+		case EINVAL:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Invalid parameters provided for dataset %s.",
+			    zfs_get_name(zhp));
+			break;
+		case ENOTSUP:
+			/*
+			 * The feature is checked above, so ENOTSUP here
+			 * means the key object predates the slot format.
+			 */
+			zfs_error_aux(zhp->zfs_hdl,
+			    "'%s' was created with an encryption version that "
+			    "cannot hold key slots.", zfs_get_name(zhp));
+			break;
+		case E2BIG:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "keylocation is too long");
+			break;
+		}
+		goto error;
+	}
+
+	free(key_data);
+	nvlist_free(typed_props);
+
+	return (0);
+
+error:
+	free(key_data);
+	nvlist_free(typed_props);
+	zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, errbuf);
+
+	return (ret);
+}
+
+/*
+ * Remove a key slot from an encryption root. Slot 1 is the compatibility floor
+ * and is never removed. Removal is metadata-only, but it still requires the
+ * root's key to be loaded, so a recovery slot cannot be removed without the
+ * primary key. The kernel deletes the slot's keylocation_<n> in the same
+ * transaction.
+ */
+int
+zfs_crypto_remove_keyslot(zfs_handle_t *zhp, uint64_t slot)
+{
+	int ret;
+	char errbuf[ERRBUFLEN];
+	char prop_encroot[MAXNAMELEN];
+	boolean_t is_encroot;
+
+	(void) snprintf(errbuf, sizeof (errbuf),
+	    "Key slot remove error");
+
+	if (slot == 0) {
+		zfs_error_aux(zhp->zfs_hdl, "Slot 0 is not a key slot.");
+		ret = EINVAL;
+		goto error;
+	}
+
+	if (slot == DSL_CRYPTO_KEY_SLOT_PRIMARY) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "slot 1 is the primary slot and cannot be removed");
+		ret = EINVAL;
+		goto error;
+	}
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) == ZIO_CRYPT_OFF) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "'%s' is not encrypted.", zfs_get_name(zhp));
+		ret = EINVAL;
+		goto error;
+	}
+
+	/* slots live on the encryption root's key object, as for add */
+	ret = zfs_crypto_get_encryption_root(zhp, &is_encroot, prop_encroot);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "Failed to get encryption root for '%s'.",
+		    zfs_get_name(zhp));
+		goto error;
+	} else if (!is_encroot) {
+		zfs_crypto_keyslot_root_error(zhp, "removed from",
+		    prop_encroot);
+		ret = EINVAL;
+		goto error;
+	}
+
+	if (!feature_is_enabled(zhp->zpool_hdl, SPA_FEATURE_KEYSLOTS)) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "pool does not have the keyslots feature enabled");
+		ret = ENOTSUP;
+		goto error;
+	}
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) !=
+	    ZFS_KEYSTATUS_AVAILABLE) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "key must be loaded to remove a slot");
+		ret = EACCES;
+		goto error;
+	}
+
+	ret = lzc_keyslot_remove(zhp->zfs_name, slot);
+	if (ret != 0) {
+		switch (ret) {
+		case EPERM:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Permission denied.");
+			break;
+		case EACCES:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key must be loaded to remove a slot");
+			break;
+		case ENOENT:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu does not exist",
+			    (u_longlong_t)slot);
+			break;
+		case EINVAL:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Invalid parameters provided for dataset %s.",
+			    zfs_get_name(zhp));
+			break;
+		case ENOTSUP:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "pool does not have the keyslots feature enabled");
+			break;
+		}
+		goto error;
+	}
+
+	return (0);
+
+error:
+	zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, errbuf);
+
+	return (ret);
+}
+
+/*
+ * Rewrap a key slot: replace the secret that unlocks slot n, keeping the slot
+ * number and the slot's keyformat. The old secret is never read: the root's key
+ * must be loaded, and wkey_1 in memory is what authorises the operation, the
+ * same authority keyslot remove plus keyslot add already need.
+ */
+int
+zfs_crypto_rewrap_keyslot(zfs_handle_t *zhp, uint64_t slot, nvlist_t *props)
+{
+	int ret;
+	char errbuf[ERRBUFLEN];
+	char prop_encroot[MAXNAMELEN];
+	char num[32];
+	nvlist_t *typed_props = NULL, *slots = NULL, *slotnvl = NULL;
+	uint64_t keyformat = ZFS_KEYFORMAT_NONE;
+	uint64_t iters = 0;
+	const char *keylocation = NULL;
+	uint8_t *key_data = NULL;
+	uint_t key_datalen = 0;
+	boolean_t is_encroot;
+
+	(void) snprintf(errbuf, sizeof (errbuf),
+	    "Key slot rewrap error");
+
+	if (slot == 0) {
+		zfs_error_aux(zhp->zfs_hdl, "Slot 0 is not a key slot.");
+		ret = EINVAL;
+		goto error;
+	}
+
+	/* slot 1's entries wrap the master key; rekeying it is change-key's */
+	if (slot == DSL_CRYPTO_KEY_SLOT_PRIMARY) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "slot 1 is the primary slot; use 'zfs change-key' to "
+		    "rekey it");
+		ret = EINVAL;
+		goto error;
+	}
+
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) == ZIO_CRYPT_OFF) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "'%s' is not encrypted.", zfs_get_name(zhp));
+		ret = EINVAL;
+		goto error;
+	}
+
+	/*
+	 * Take the raw properties and convert them the way the create path
+	 * does, so the values are validated in one place rather than in each
+	 * caller. No property at all is valid here, so an empty set is
+	 * allocated to carry the defaults.
+	 */
+	ret = zfs_crypto_verify_rewrap_keyslot_nvlist(zhp, props,
+	    &typed_props, errbuf);
+	if (ret != 0)
+		goto error;
+
+	if (typed_props == NULL)
+		typed_props = fnvlist_alloc();
+	props = typed_props;
+
+	/* slots live on the encryption root's key object, as for add */
+	ret = zfs_crypto_get_encryption_root(zhp, &is_encroot, prop_encroot);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "Failed to get encryption root for '%s'.",
+		    zfs_get_name(zhp));
+		goto error;
+	} else if (!is_encroot) {
+		zfs_crypto_keyslot_root_error(zhp, "rewrapped for",
+		    prop_encroot);
+		ret = EINVAL;
+		goto error;
+	}
+
+	/* check the feature and the loaded key before asking for a secret */
+	if (!feature_is_enabled(zhp->zpool_hdl, SPA_FEATURE_KEYSLOTS)) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "pool does not have the keyslots feature enabled");
+		ret = ENOTSUP;
+		goto error;
+	}
+
+	/*
+	 * This also loads the handle, which the slot-list channel needs:
+	 * zfs_crypto_get_keyslots() is EINVAL on an unloaded handle.
+	 */
+	if (zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) !=
+	    ZFS_KEYSTATUS_AVAILABLE) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "key must be loaded to rewrap a slot");
+		ret = EACCES;
+		goto error;
+	}
+
+	/*
+	 * The slot's type is fixed, so it comes from the slot-list channel and
+	 * not from the command line. A slot whose parameter entries cannot be
+	 * read is absent from that channel, which is why the kernel's
+	 * corrupt-slot EINVAL is reachable only through the ioctl.
+	 */
+	(void) snprintf(num, sizeof (num), "%llu", (u_longlong_t)slot);
+	ret = zfs_crypto_get_keyslots(zhp, &slots);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "Failed to get key slots for '%s'.", zfs_get_name(zhp));
+		goto error;
+	}
+	if (nvlist_lookup_nvlist(slots, num, &slotnvl) != 0) {
+		zfs_error_aux(zhp->zfs_hdl, "key slot %llu does not exist",
+		    (u_longlong_t)slot);
+		ret = ENOENT;
+		goto error;
+	}
+	(void) nvlist_lookup_uint64(slotnvl, "keyformat", &keyformat);
+	(void) nvlist_lookup_uint64(slotnvl, "pbkdf2iters", &iters);
+
+	/*
+	 * A slot that is in the channel but whose stored type is not one we
+	 * support cannot be rewrapped: nothing could derive the new secret.
+	 */
+	if (keyformat >= ZFS_KEYFORMAT_FORMATS ||
+	    keyformat == ZFS_KEYFORMAT_NONE) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "key slot %llu is corrupt; remove it and add a new one",
+		    (u_longlong_t)slot);
+		ret = EINVAL;
+		goto error;
+	}
+
+	/*
+	 * Hand the recorded type to the kernel too: it refuses a request whose
+	 * format differs from KEYFORMAT_<n>, so an ioctl caller cannot change a
+	 * slot's type. This is the only place props gains a keyformat; the CLI
+	 * refuses -o keyformat outright.
+	 */
+	ret = nvlist_add_uint64(props,
+	    zfs_prop_to_name(ZFS_PROP_KEYFORMAT), keyformat);
+	if (ret != 0)
+		goto error;
+
+	/* default to prompt if no keylocation is specified, as create does */
+	(void) nvlist_lookup_string(props,
+	    zfs_prop_to_name(ZFS_PROP_KEYLOCATION), &keylocation);
+	if (keylocation == NULL) {
+		keylocation = (char *)"prompt";
+		ret = nvlist_add_string(props,
+		    zfs_prop_to_name(ZFS_PROP_KEYLOCATION), keylocation);
+		if (ret != 0)
+			goto error;
+	}
+
+	/*
+	 * A rewrap changes the secret, not the slot's work factor: an omitted
+	 * pbkdf2iters keeps the slot's current count instead of resetting it to
+	 * the default, so a hardened slot is not silently weakened. An explicit
+	 * -o overrides it. Only passphrase slots carry a count; for raw/hex the
+	 * helper requires pbkdf2iters absent, so nothing is injected.
+	 */
+	if (keyformat == ZFS_KEYFORMAT_PASSPHRASE &&
+	    !nvlist_exists(props, zfs_prop_to_name(ZFS_PROP_PBKDF2_ITERS))) {
+		if (iters < MIN_PBKDF2_ITERATIONS) {
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu has pbkdf2iters %llu below the "
+			    "minimum %d; specify -o pbkdf2iters",
+			    (u_longlong_t)slot, (u_longlong_t)iters,
+			    MIN_PBKDF2_ITERATIONS);
+			ret = EINVAL;
+			goto error;
+		}
+		ret = nvlist_add_uint64(props,
+		    zfs_prop_to_name(ZFS_PROP_PBKDF2_ITERS), iters);
+		if (ret != 0)
+			goto error;
+	}
+
+	/* new secret, new salt, new IV; the iteration count is set above */
+	ret = populate_create_encryption_params_nvlists(zhp->zfs_hdl, zhp,
+	    B_TRUE, keyformat, keylocation, props, &key_data, &key_datalen);
+	if (ret != 0)
+		goto error;
+
+	ret = lzc_keyslot_rewrap(zhp->zfs_name, slot, props, key_data,
+	    key_datalen);
+	if (ret != 0) {
+		switch (ret) {
+		case EPERM:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "Permission denied.");
+			break;
+		case EACCES:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key must be loaded to rewrap a slot");
+			break;
+		case ENOENT:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu does not exist",
+			    (u_longlong_t)slot);
+			break;
+		case ENOTSUP:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "pool does not have the keyslots feature enabled");
+			break;
+		case EINVAL:
+			/*
+			 * libzfs has validated the properties and read the
+			 * slot's type, so a kernel EINVAL here means the slot
+			 * changed under us: its keyformat is unreadable or
+			 * unsupported.
+			 */
+			zfs_error_aux(zhp->zfs_hdl,
+			    "key slot %llu is corrupt; remove it and add a "
+			    "new one", (u_longlong_t)slot);
+			break;
+		case E2BIG:
+			zfs_error_aux(zhp->zfs_hdl,
+			    "keylocation is too long");
+			break;
+		}
+		goto error;
+	}
+
+	free(key_data);
+	nvlist_free(slots);
+	nvlist_free(typed_props);
+
+	return (0);
+
+error:
+	free(key_data);
+	nvlist_free(slots);
+	nvlist_free(typed_props);
+	zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, errbuf);
 
 	return (ret);
 }
@@ -1581,6 +2320,63 @@ error:
 	return (ret);
 }
 
+/*
+ * Refuse a key change on an encryption root that holds alternate slots. Every
+ * slot is wrapped under the primary wrapping key, so replacing it would make
+ * all of them unusable. The kernel enforces this as well; this is the half that
+ * runs before any key is prompted for, kept in one place so that the condition
+ * and the message cannot drift between callers.
+ *
+ * Reports its own error, so callers must not report it again.
+ */
+int
+zfs_crypto_change_key_slots_check(zfs_handle_t *zhp)
+{
+	int ret;
+	uint_t count = 0;
+	boolean_t is_encroot;
+	nvlist_t *slots = NULL;
+	nvpair_t *elem;
+
+	ret = zfs_crypto_get_encryption_root(zhp, &is_encroot, NULL);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl,
+		    "Failed to get encryption root for '%s'.",
+		    zfs_get_name(zhp));
+		zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, "Key change error");
+		return (ret);
+	}
+
+	/* a non-root rewrap leaves the root's primary key alone */
+	if (!is_encroot)
+		return (0);
+
+	ret = zfs_crypto_get_keyslots(zhp, &slots);
+	if (ret != 0) {
+		zfs_error_aux(zhp->zfs_hdl, "Failed to get key slots for '%s'.",
+		    zfs_get_name(zhp));
+		zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, "Key change error");
+		return (ret);
+	}
+
+	for (elem = nvlist_next_nvpair(slots, NULL); elem != NULL;
+	    elem = nvlist_next_nvpair(slots, elem))
+		count++;
+	nvlist_free(slots);
+
+	if (count == 0)
+		return (0);
+
+	zfs_error_aux(zhp->zfs_hdl,
+	    "cannot change key: '%s' has %llu extra key slot(s); changing the "
+	    "primary key would make them unusable; remove them with "
+	    "'zfs keyslot remove -S <n>' first",
+	    zfs_get_name(zhp), (u_longlong_t)count);
+	zfs_error(zhp->zfs_hdl, EZFS_CRYPTOFAILED, "Key change error");
+
+	return (EINVAL);
+}
+
 int
 zfs_crypto_rewrap(zfs_handle_t *zhp, nvlist_t *raw_props, boolean_t inheritkey)
 {
@@ -1637,6 +2433,17 @@ zfs_crypto_rewrap(zfs_handle_t *zhp, nvlist_t *raw_props, boolean_t inheritkey)
 		ret = EINVAL;
 		goto error;
 	}
+
+	/*
+	 * Refuse before anything prompts for a key: on an encryption root
+	 * that holds alternate slots the kernel would refuse anyway, but only
+	 * after the user had typed a new passphrase. The helper reports its
+	 * own error, so return directly: the error label would print a second
+	 * message.
+	 */
+	ret = zfs_crypto_change_key_slots_check(zhp);
+	if (ret != 0)
+		return (ret);
 
 	/* validate the provided properties */
 	ret = zfs_crypto_verify_rewrap_nvlist(zhp, raw_props, inheritkey,

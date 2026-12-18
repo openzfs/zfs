@@ -236,7 +236,8 @@ process_user_props(zfs_handle_t *zhp, nvlist_t *props)
 
 	elem = NULL;
 	while ((elem = nvlist_next_nvpair(props, elem)) != NULL) {
-		if (!zfs_prop_user(nvpair_name(elem)))
+		if (!zfs_prop_user(nvpair_name(elem)) &&
+		    !zfs_prop_keyslot_location(nvpair_name(elem), NULL))
 			continue;
 
 		nvlist_t *propval = fnvpair_value_nvlist(elem);
@@ -828,6 +829,42 @@ zfs_which_resv_prop(zfs_handle_t *zhp, zfs_prop_t *resv_prop)
 }
 
 /*
+ * Validate a key location value for keylocation and keylocation_<n>, so both
+ * reject the same string the same way. Returns B_TRUE when acceptable;
+ * otherwise the error has already been raised.
+ */
+static boolean_t
+zfs_valid_keylocation_value(libzfs_handle_t *hdl, zfs_handle_t *zhp,
+    const char *propname, const char *strval, const char *errbuf)
+{
+	if (!zfs_prop_valid_keylocation(strval, B_FALSE)) {
+		zfs_error_aux(hdl, "invalid %s", propname);
+		(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+		return (B_FALSE);
+	}
+
+	if (zhp != NULL) {
+		uint64_t crypt = zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION);
+
+		if (crypt == ZIO_CRYPT_OFF && strcmp(strval, "none") != 0) {
+			zfs_error_aux(hdl, "%s must be 'none' for "
+			    "unencrypted datasets", propname);
+			(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+			return (B_FALSE);
+		}
+
+		if (crypt != ZIO_CRYPT_OFF && strcmp(strval, "none") == 0) {
+			zfs_error_aux(hdl, "%s must not be 'none' for "
+			    "encrypted datasets", propname);
+			(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+			return (B_FALSE);
+		}
+	}
+
+	return (B_TRUE);
+}
+
+/*
  * Given an nvlist of properties to set, validates that they are correct, and
  * parses any numeric properties (index, boolean, etc) if they are specified as
  * strings.
@@ -896,6 +933,35 @@ zfs_valid_proplist(libzfs_handle_t *hdl, zfs_type_t type, nvlist_t *nvl,
 			    "this property can not be modified for snapshots");
 			(void) zfs_error(hdl, EZFS_PROPTYPE, errbuf);
 			goto error;
+		}
+
+		/*
+		 * A per-slot key location is an unregistered string
+		 * property whose semantics belong to slot 1's
+		 * keylocation, so it is type-checked here the way a user
+		 * property is and its value is checked the way
+		 * keylocation's is. The checks that need the dataset
+		 * (encryption root only) run in the kernel, in
+		 * zfs_prop_set_special().
+		 */
+		if (zfs_prop_keyslot_location(propname, NULL)) {
+			if (nvpair_type(elem) != DATA_TYPE_STRING) {
+				zfs_error_aux(hdl, "'%s' must be a string",
+				    propname);
+				(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+				goto error;
+			}
+
+			(void) nvpair_value_string(elem, &strval);
+			if (!zfs_valid_keylocation_value(hdl, zhp, propname,
+			    strval, errbuf))
+				goto error;
+
+			if (nvlist_add_string(ret, propname, strval) != 0) {
+				(void) no_memory(hdl);
+				goto error;
+			}
+			continue;
 		}
 
 		if (prop == ZPROP_USERPROP && zfs_prop_userquota(propname)) {
@@ -1251,35 +1317,9 @@ badlabel:
 			break;
 
 		case ZFS_PROP_KEYLOCATION:
-			if (!zfs_prop_valid_keylocation(strval, B_FALSE)) {
-				zfs_error_aux(hdl,
-				    "invalid keylocation");
-				(void) zfs_error(hdl, EZFS_BADPROP, errbuf);
+			if (!zfs_valid_keylocation_value(hdl, zhp, propname,
+			    strval, errbuf))
 				goto error;
-			}
-
-			if (zhp != NULL) {
-				uint64_t crypt =
-				    zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION);
-
-				if (crypt == ZIO_CRYPT_OFF &&
-				    strcmp(strval, "none") != 0) {
-					zfs_error_aux(hdl,
-					    "keylocation must be 'none' "
-					    "for unencrypted datasets");
-					(void) zfs_error(hdl, EZFS_BADPROP,
-					    errbuf);
-					goto error;
-				} else if (crypt != ZIO_CRYPT_OFF &&
-				    strcmp(strval, "none") == 0) {
-					zfs_error_aux(hdl,
-					    "keylocation must not be 'none' "
-					    "for encrypted datasets");
-					(void) zfs_error(hdl, EZFS_BADPROP,
-					    errbuf);
-					goto error;
-				}
-			}
 			break;
 
 		case ZFS_PROP_PBKDF2_ITERS:
@@ -1851,6 +1891,15 @@ zfs_prop_inherit(zfs_handle_t *zhp, const char *propname, boolean_t received)
 	    "cannot inherit %s for '%s'", propname, zhp->zfs_name);
 
 	zc.zc_cookie = received;
+
+	/*
+	 * A per-slot key location is not inheritable, exactly like slot 1's
+	 * keylocation: both are local to the encryption root, and a child
+	 * inheriting one would name a source for key material it does not own.
+	 */
+	if (zfs_prop_keyslot_location(propname, NULL))
+		return (zfs_error(hdl, EZFS_PROPNONINHERIT, errbuf));
+
 	if ((prop = zfs_name_to_prop(propname)) == ZPROP_USERPROP) {
 		/*
 		 * For user properties, the amount of work we have to do is very
