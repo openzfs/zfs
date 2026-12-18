@@ -36,6 +36,8 @@ typedef struct spa_vdev_removal {
 	kmutex_t	svr_lock;
 	kcondvar_t	svr_cv;
 	boolean_t	svr_thread_exit;
+	/* Threads in spa_vdev_remove_suspend(), which still use svr_lock. */
+	uint_t		svr_suspend_waiters;
 
 	/*
 	 * New mappings to write out each txg.
