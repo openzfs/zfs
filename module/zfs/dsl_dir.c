@@ -1193,7 +1193,9 @@ dsl_dir_space_towrite(dsl_dir_t *dd)
 /*
  * How much space would dd have available if ancestor had delta applied
  * to it?  If ondiskonly is set, we're only interested in what's
- * on-disk, not estimated pending changes.
+ * on-disk, not estimated pending changes, except in syncing context,
+ * where the space already claimed by the sync tasks of the syncing
+ * txg is included.
  */
 uint64_t
 dsl_dir_space_available(dsl_dir_t *dd,
@@ -1217,8 +1219,19 @@ dsl_dir_space_available(dsl_dir_t *dd,
 	if (dsl_dir_phys(dd)->dd_quota != 0)
 		quota = dsl_dir_phys(dd)->dd_quota;
 	used = dsl_dir_phys(dd)->dd_used_bytes;
-	if (!ondiskonly)
+	if (!ondiskonly) {
 		used += dsl_dir_space_towrite(dd);
+	} else if (dsl_pool_sync_context(dd->dd_pool)) {
+		/*
+		 * Sync tasks run after dsl_dir_sync() has written out all
+		 * the dirty data and cleared the syncing txg's slot.  What
+		 * is in that slot now is the exact space claimed by the
+		 * sync tasks checked earlier in this txg, which is not yet
+		 * reflected in dd_used_bytes, so account it as used.
+		 */
+		used += dd->dd_space_towrite[
+		    spa_syncing_txg(dd->dd_pool->dp_spa) & TXG_MASK];
+	}
 
 	if (dd->dd_parent == NULL) {
 		uint64_t poolsize = dsl_pool_adjustedsize(dd->dd_pool,
@@ -1566,6 +1579,28 @@ dsl_dir_lock_enter(dsl_dir_t *dd, boolean_t nested)
 	}
 }
 
+/*
+ * Space charged to dd_used_bytes in syncing context fulfills the earlier
+ * estimate or claim in dd_space_towrite[] of the syncing txg, so consume
+ * it to avoid counting the same space twice until dsl_dir_sync().  The
+ * estimates may be inflated or missing, so clamp the slot at zero.
+ */
+static void
+dsl_dir_towrite_consume(dsl_dir_t *dd, int64_t used, dmu_tx_t *tx)
+{
+	uint64_t *slot = &dd->dd_space_towrite[tx->tx_txg & TXG_MASK];
+	uint64_t old, new;
+
+	if (used <= 0)
+		return;
+	do {
+		old = atomic_load_64(slot);
+		if (old == 0)
+			return;
+		new = old - MIN(old, (uint64_t)used);
+	} while (atomic_cas_64(slot, old, new) != old);
+}
+
 static void
 dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
     int64_t used, int64_t compressed, int64_t uncompressed,
@@ -1597,6 +1632,7 @@ dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
 	ddp->dd_used_bytes += used;
 	ddp->dd_uncompressed_bytes += uncompressed;
 	ddp->dd_compressed_bytes += compressed;
+	dsl_dir_towrite_consume(dd, used, tx);
 
 	if (ddp->dd_flags & DD_FLAG_USED_BREAKDOWN) {
 		ASSERT(used >= 0 || ddp->dd_used_breakdown[type] >= -used);
@@ -1676,6 +1712,7 @@ dsl_dir_diduse_transfer_space_impl(dsl_dir_t *dd, int64_t used,
 	ddp->dd_used_bytes += used;
 	ddp->dd_uncompressed_bytes += uncompressed;
 	ddp->dd_compressed_bytes += compressed;
+	dsl_dir_towrite_consume(dd, used, tx);
 
 	if (ddp->dd_flags & DD_FLAG_USED_BREAKDOWN) {
 		ASSERT(tonew - used <= 0 ||
@@ -1859,6 +1896,10 @@ dsl_dir_set_reservation_check(void *arg, dmu_tx_t *tx)
 		    (dsl_dir_phys(dd)->dd_quota > 0 &&
 		    newval > dsl_dir_phys(dd)->dd_quota))
 			error = SET_ERROR(ENOSPC);
+		else if (dd->dd_parent != NULL && dmu_tx_is_syncing(tx)) {
+			/* Claim the space from the following checks. */
+			dsl_dir_willuse_space(dd->dd_parent, delta, tx);
+		}
 	}
 
 	dsl_dataset_rele(ds, FTAG);
