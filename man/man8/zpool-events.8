@@ -18,7 +18,7 @@
 .\" Copyright (c) 2017 Open-E, Inc. All Rights Reserved.
 .\" Copyright (c) 2024, 2025, Klara, Inc.
 .\"
-.Dd October 18, 2026
+.Dd December 17, 2026
 .Dt ZPOOL-EVENTS 8
 .Os
 .
@@ -55,6 +55,29 @@ Follow mode.
 Scripted mode.
 Do not display headers, and separate fields by a
 single tab instead of arbitrary space.
+Each event is printed on one line consisting of the time, a tab, and the
+event class.
+When used with
+.Fl v ,
+that line is followed by one line per payload member, with the name and
+value separated by a tab, and an empty line follows the payload of each
+event.
+An embedded nvlist has no line of its own; its members are named
+.Sy parent.member ,
+with nesting repeated, as in
+.Sy a.b.c ,
+and members of an nvlist array are named
+.Sy name[index].member .
+Values are printed as without
+.Fl H
+but without quotes.
+Array elements are separated by a single space.
+Some values include a human-readable annotation with the number, such as
+.Sy ONLINE (0x7)
+or
+.Sy 0x10 [ISSUE_ASYNC] .
+Strings are not escaped, so a value may contain blanks; split each line at
+the first tab.
 .It Fl v
 Print the entire payload for each event.
 .El
