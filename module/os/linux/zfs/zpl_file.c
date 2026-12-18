@@ -975,8 +975,8 @@ __zpl_ioctl_getflags(struct inode *ip)
 	return (ioctl_flags);
 }
 
-static uint32_t
-__zpl_ioctl_getxflags(struct inode *ip)
+uint32_t
+zpl_xflags_get(struct inode *ip)
 {
 	uint64_t zfs_flags = ITOZ(ip)->z_pflags;
 	uint32_t ioctl_flags = 0;
@@ -1016,8 +1016,13 @@ zpl_ioctl_getflags(struct file *filp, void __user *arg)
 
 #define	fchange(f0, f1, b0, b1) (!((f0) & (b0)) != !((f1) & (b1)))
 
-static int
-__zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
+/*
+ * Check a change of a file's FS_*_FL flags and fill in xva for
+ * zfs_setattr().  idmap is that of the mount, for the owner check.
+ */
+int
+zpl_flags_set(const zidmap_t *idmap, struct inode *ip, uint32_t ioctl_flags,
+    xvattr_t *xva)
 {
 	uint64_t zfs_flags = ITOZ(ip)->z_pflags;
 	xoptattr_t *xoap;
@@ -1034,7 +1039,7 @@ __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_inode_owner_or_capable(zfs_init_idmap, ip))
+	if (!zpl_inode_owner_or_capable(idmap, ip))
 		return (-EACCES);
 
 	xva_init(xva);
@@ -1062,8 +1067,13 @@ __zpl_ioctl_setflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 	return (0);
 }
 
-static int
-__zpl_ioctl_setxflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
+/*
+ * Check a change of a file's FS_XFLAG_* flags and fill in xva for
+ * zfs_setattr().  idmap is that of the mount, for the owner check.
+ */
+int
+zpl_xflags_set(const zidmap_t *idmap, struct inode *ip, uint32_t ioctl_flags,
+    xvattr_t *xva)
 {
 	uint64_t zfs_flags = ITOZ(ip)->z_pflags;
 	xoptattr_t *xoap;
@@ -1078,7 +1088,7 @@ __zpl_ioctl_setxflags(struct inode *ip, uint32_t ioctl_flags, xvattr_t *xva)
 	    !capable(CAP_LINUX_IMMUTABLE))
 		return (-EPERM);
 
-	if (!zpl_inode_owner_or_capable(zfs_init_idmap, ip))
+	if (!zpl_inode_owner_or_capable(idmap, ip))
 		return (-EACCES);
 
 	xva_init(xva);
@@ -1119,7 +1129,7 @@ zpl_ioctl_setflags(struct file *filp, void __user *arg)
 	if (copy_from_user(&flags, arg, sizeof (flags)))
 		return (-EFAULT);
 
-	err = __zpl_ioctl_setflags(ip, flags, &xva);
+	err = zpl_flags_set(zfs_init_idmap, ip, flags, &xva);
 	if (err)
 		return (err);
 
@@ -1139,7 +1149,7 @@ zpl_ioctl_getxattr(struct file *filp, void __user *arg)
 	struct inode *ip = file_inode(filp);
 	int err;
 
-	fsx.fsx_xflags = __zpl_ioctl_getxflags(ip);
+	fsx.fsx_xflags = zpl_xflags_get(ip);
 	fsx.fsx_projid = ITOZ(ip)->z_projid;
 	err = copy_to_user(arg, &fsx, sizeof (fsx));
 
@@ -1163,7 +1173,7 @@ zpl_ioctl_setxattr(struct file *filp, void __user *arg)
 	if (!zpl_is_valid_projid(fsx.fsx_projid))
 		return (-EINVAL);
 
-	err = __zpl_ioctl_setxflags(ip, fsx.fsx_xflags, &xva);
+	err = zpl_xflags_set(zfs_init_idmap, ip, fsx.fsx_xflags, &xva);
 	if (err)
 		return (err);
 

@@ -317,6 +317,7 @@ elif sys.platform.startswith('linux'):
         'idmap_mount/idmap_mount_003': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_004': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_005': ['SKIP', idmap_reason],
+        'idmap_mount/idmap_mount_006': ['SKIP', idmap_reason],
         'io/io_uring': ['SKIP', 'io_uring support required'],
         'stat/statx_dioalign': ['SKIP', statx_reason],
         'stat/statx_dioreadalign': ['SKIP', statx_reason],

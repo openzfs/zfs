@@ -722,6 +722,7 @@ ZTS_SCRIPT_FILES = \
 	functional/chattr/chattr_002_neg.ksh \
 	functional/chattr/chattr_003_neg.ksh \
 	functional/chattr/chattr_004_neg.ksh \
+	functional/chattr/chattr_005_pos.ksh \
 	functional/chattr/cleanup.ksh \
 	functional/chattr/setup.ksh \
 	functional/channel_program/lua_core/cleanup.ksh \
@@ -2884,6 +2885,7 @@ ZTS_SCRIPT_FILES = \
 	functional/idmap_mount/idmap_mount_003.ksh \
 	functional/idmap_mount/idmap_mount_004.ksh \
 	functional/idmap_mount/idmap_mount_005.ksh \
+	functional/idmap_mount/idmap_mount_006.ksh \
 	unit/libtest/destroy_pool_root.ksh \
 	unit/libtest/get_debug_device.ksh \
 	unit/libtest/logapi.ksh
