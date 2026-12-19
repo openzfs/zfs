@@ -37,8 +37,8 @@
 #    DISC-MAX  discard max bytes
 #   DISC-ZERO  discard zeroes data
 #
-# If the script is run as just 'lsblk' then print out disk size, vendor,
-# and model number.
+# If the script is run as just 'lsblk' then print out the vdev size and
+# the disk vendor and model number.
 
 
 helpstr="
@@ -46,7 +46,7 @@ label:	Show filesystem label.
 model:	Show disk model number.
 size:	Show the disk capacity.
 vendor:	Show the disk vendor.
-lsblk:	Show the disk size, vendor, and model number."
+lsblk:	Show the vdev size, disk vendor, and model number."
 
 script="${0##*/}"
 
@@ -81,9 +81,18 @@ for i in $list ; do
 		continue
 	fi
 
+	# In the combined lsblk output, show the size of the vdev itself,
+	# while vendor and model come from the underlying disk.
+	# shellcheck disable=SC2154
+	if [ "$script" = "lsblk" ] && [ "$i" = "size" ] &&
+	    [ -b "$VDEV_PATH" ] ; then
+		path="${VDEV_PATH}"
+	else
+		path="${somepath}"
+	fi
 
 	val=""
-	if val=$(eval "lsblk -dl -n -o $i $somepath 2>/dev/null") ; then
+	if val=$(eval "lsblk -dl -n -o $i $path 2>/dev/null") ; then
 		# Remove leading/trailing whitespace from value
 		val=$(echo "$val" | sed -e 's/^[[:space:]]*//' \
 		     -e 's/[[:space:]]*$//')
