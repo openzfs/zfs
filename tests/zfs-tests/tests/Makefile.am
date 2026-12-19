@@ -2552,6 +2552,7 @@ ZTS_SCRIPT_FILES = \
 	functional/slog/slog_replay_fs_split_truncate.ksh \
 	functional/slog/slog_replay_fs_split_write.ksh \
 	functional/slog/slog_replay_fs_times.ksh \
+	functional/slog/slog_replay_fs_truncate.ksh \
 	functional/slog/slog_replay_fs_xattr_dir.ksh \
 	functional/slog/slog_replay_fs_xattr_dir_replace.ksh \
 	functional/slog/slog_replay_indirect_eof.ksh \
