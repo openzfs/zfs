@@ -27,16 +27,17 @@
 # trip ASSERT(msp->ms_weight & METASLAB_ACTIVE_MASK) in
 # metaslab_group_alloc().
 #
-# The metaslab_verify_weight_delay_ms tunable makes the verification of
-# an active metaslab wait, so that a ZIL write can be issued against the
-# log device's active metaslab while it is being verified.
+# A delay at the injection point metaslab:verify_weight makes the
+# verification of an active metaslab wait, so that a ZIL write can be
+# issued against the log device's active metaslab while it is being
+# verified.
 #
 # STRATEGY:
 #	1. Create a pool with a separate log device and sync=always.
 #	2. Write synchronously, so the ZIL activates a log metaslab, and
 #	   sync the pool so that metaslab is clean but has unflushed changes.
-#	3. Set metaslab_verify_weight_delay_ms and request a flush of all
-#	   metaslabs with `zpool condense -t log_spacemap`.
+#	3. Delay metaslab:verify_weight with zinject and request a flush
+#	   of all metaslabs with `zpool condense -t log_spacemap`.
 #	4. Once dbgmsg shows the log metaslab's verification has started,
 #	   write synchronously again, allocating from that metaslab.
 #	5. Verify that the write completes.
@@ -51,7 +52,7 @@ DELAY_MS=500
 
 function cleanup
 {
-	restore_tunable METASLAB_VERIFY_WEIGHT_DELAY_MS
+	[[ -n $id ]] && zinject -c $id
 	restore_tunable ZFS_FLAGS
 	if poolexists $LOGSM_POOL; then
 		log_must zpool destroy -f $LOGSM_POOL
@@ -61,18 +62,20 @@ function cleanup
 log_onexit cleanup
 
 #
-# Number of delayed verifications of metaslabs of the log device (which is
-# top-level vdev 1) seen in the debug log so far.
+# Number of times the delayed point was reached on an active metaslab of
+# the log device (top-level vdev 1), as logged in the debug log so far.
 #
 function log_delays
 {
 	kstat dbgmsg | grep -c \
-	    "delaying [0-9]* ms: spa $LOGSM_POOL vdev 1 "
+	    "zinject: metaslab:verify_weight in $LOGSM_POOL: vdev 1 "
 }
 
 log_assert "Verifying a metaslab's weight does not disturb allocations"
 
-log_must save_tunable METASLAB_VERIFY_WEIGHT_DELAY_MS
+verify_inject_points
+
+typeset id
 log_must save_tunable ZFS_FLAGS
 
 # ZFS_DEBUG_METASLAB_VERIFY
@@ -93,7 +96,8 @@ for round in 1 2 3 4 5; do
 	sync_pool $LOGSM_POOL
 
 	typeset before=$(log_delays)
-	log_must set_tunable32 METASLAB_VERIFY_WEIGHT_DELAY_MS $DELAY_MS
+	id=$(zinject -q -n metaslab:verify_weight -D $DELAY_MS $LOGSM_POOL)
+	log_must test -n "$id"
 	log_must zpool condense -t log_spacemap $LOGSM_POOL
 
 	typeset -i i=0
@@ -119,9 +123,12 @@ for round in 1 2 3 4 5; do
 		kill -0 $pid 2>/dev/null && \
 		    log_fail "write during weight verification did not complete"
 		wait $pid || log_fail "write during weight verification failed"
+		(($(inject_point_field $id INJECT) > 0)) || \
+		    log_fail "the verification was not delayed"
 	fi
 
-	log_must set_tunable32 METASLAB_VERIFY_WEIGHT_DELAY_MS 0
+	log_must zinject -c $id
+	id=""
 	log_must zpool wait -t condense $LOGSM_POOL
 	$hit && break
 	log_note "round $round: log metaslab was not verified, retrying"

@@ -55,14 +55,6 @@ uint64_t metaslab_force_ganging = SPA_MAXBLOCKSIZE + 1;
 uint_t metaslab_force_ganging_pct = 3;
 
 /*
- * For testing, delay the weight verification of active metaslabs by this
- * many milliseconds (see metaslab_verify_weight_and_frag()).  This widens
- * the window during which concurrent allocators may observe the metaslab
- * while it is being verified.
- */
-static uint_t metaslab_verify_weight_delay_ms = 0;
-
-/*
  * In pools where the log space map feature is not enabled we touch
  * multiple metaslabs (and their respective space maps) with each
  * transaction group. Thus, we benefit from having a small space map
@@ -2404,11 +2396,16 @@ metaslab_verify_weight_and_frag(metaslab_t *msp)
 	uint64_t frag = msp->ms_fragmentation;
 	uint64_t max_segsize = msp->ms_max_size;
 
-	if (was_active != 0 && metaslab_verify_weight_delay_ms != 0) {
-		zfs_dbgmsg("delaying %u ms: spa %s vdev %llu ms %llu",
-		    metaslab_verify_weight_delay_ms, spa_name(vd->vdev_spa),
-		    (u_longlong_t)vd->vdev_id, (u_longlong_t)msp->ms_id);
-		delay(MSEC_TO_TICK(metaslab_verify_weight_delay_ms));
+	/*
+	 * Injection point for tests: "zinject -n metaslab:verify_weight -D"
+	 * delays the verification of an active metaslab, which widens the
+	 * window in which allocators may look at it meanwhile.  ms_lock is
+	 * held, so don't pause here.
+	 */
+	if (was_active != 0) {
+		(void) ZINJECT_POINT(vd->vdev_spa, "metaslab:verify_weight",
+		    "vdev %llu ms %llu", (u_longlong_t)vd->vdev_id,
+		    (u_longlong_t)msp->ms_id);
 	}
 
 	/*
@@ -6624,9 +6621,6 @@ ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, force_ganging, U64, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, force_ganging_pct, UINT, ZMOD_RW,
 	"Percentage of large blocks that will be forced to be gang blocks");
-
-ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, verify_weight_delay_ms, UINT,
-	ZMOD_RW, "Delay weight verification of active metaslabs (testing)");
 
 ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, df_max_search, UINT, ZMOD_RW,
 	"Max distance (bytes) to search forward before using size tree");
