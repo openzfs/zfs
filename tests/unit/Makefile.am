@@ -25,7 +25,8 @@ UNIT_TESTS = \
 	%D%/test_backtrace \
 	%D%/test_timer \
 	%D%/test_zfs_file \
-	%D%/test_indirect_mapping
+	%D%/test_indirect_mapping \
+	%D%/test_sa
 
 # extra test binaries. not unit/correctness tests as such, but use the same
 # framework. not run by `make unit`, but will work with `T=` etc
@@ -185,6 +186,20 @@ nodist_%C%_test_indirect_mapping_SOURCES = \
 	%D%/test_indirect_mapping.c
 
 %C%_test_indirect_mapping_LDADD = \
+	libspl.la \
+	libunit.la
+
+
+%C%_test_sa_CFLAGS = $(AM_CFLAGS)
+
+nodist_%C%_test_sa_SOURCES = \
+	module/avl/avl.c \
+	module/zfs/sa.c
+
+%C%_test_sa_SOURCES = \
+	%D%/test_sa.c
+
+%C%_test_sa_LDADD = \
 	libspl.la \
 	libunit.la
 
