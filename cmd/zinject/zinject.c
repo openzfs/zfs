@@ -95,10 +95,11 @@
  * INJECTION POINTS
  *
  * With the -n option, zinject acts at a named injection point in the code:
- * a call to zio_handle_func_injection(), behind a test of
- * zio_injection_enabled.  It can force an error return there, for error paths
- * that would otherwise be difficult to test, or delay or pause the thread
- * that reaches it, to open a race window deterministically.
+ * a ZINJECT_POINT() or ZINJECT_POINT_STOP() in the module (sys/zinject.h),
+ * so "git grep ZINJECT_POINT" lists them all.  It can force an error return
+ * there, for error paths that would otherwise be difficult to test, or delay
+ * or pause the thread that reaches it, to open a race window
+ * deterministically.
  *
  *      zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
  *          [-f freq] <pool>

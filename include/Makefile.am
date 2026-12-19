@@ -144,6 +144,7 @@ COMMON_H = \
 	sys/zfs_znode.h \
 	sys/zil.h \
 	sys/zil_impl.h \
+	sys/zinject.h \
 	sys/zio.h \
 	sys/zio_checksum.h \
 	sys/zio_compress.h \
