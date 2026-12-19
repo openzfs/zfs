@@ -661,6 +661,27 @@ zpl_write_cache_pages(struct address_space *mapping,
 			folio_lock(folio);
 
 			/*
+			 * If writeback is already in progress, wait for it to
+			 * finish, but with the folio unlocked. A syncing
+			 * writeback only ends when zil_commit() has written
+			 * its log record, and that commit may first need the
+			 * range lock for an earlier write to this file (in
+			 * zfs_get_data()). zfs_write() holds that range lock,
+			 * and an assigned tx, while update_pages() takes the
+			 * folio lock, so waiting here with the folio locked
+			 * deadlocks the file and stops the txg from
+			 * quiescing. Our reference keeps the folio while it
+			 * is unlocked; recheck it once it's locked again.
+			 */
+			while (folio->mapping == mapping &&
+			    folio_test_dirty(folio) &&
+			    folio_test_writeback(folio)) {
+				folio_unlock(folio);
+				folio_wait_bit(folio, PG_writeback);
+				folio_lock(folio);
+			}
+
+			/*
 			 * If the folio has been remapped, or is no longer
 			 * dirty, then there's nothing to do.
 			 */
@@ -669,15 +690,6 @@ zpl_write_cache_pages(struct address_space *mapping,
 				folio_unlock(folio);
 				continue;
 			}
-
-			/*
-			 * If writeback is already in progress, wait for it to
-			 * finish. We continue after this even if the page
-			 * ends up clean; zfs_putpage() will skip it if no
-			 * further work is required.
-			 */
-			while (folio_test_writeback(folio))
-				folio_wait_bit(folio, PG_writeback);
 
 			/*
 			 * Write it out and collect any error. zfs_putpage()
@@ -699,6 +711,31 @@ zpl_write_cache_pages(struct address_space *mapping,
 	return (err);
 }
 #endif
+
+/*
+ * Commit what zpl_writepages() logged, so its syncing writebacks can end.
+ */
+static int
+zpl_writepages_commit(zfsvfs_t *zfsvfs, znode_t *zp)
+{
+	int error;
+
+	if ((error = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+
+	if (zfsvfs->z_log != NULL) {
+		/*
+		 * We don't want to block here if the pool suspends, because
+		 * this is not a syncing op by itself, but might be part of one
+		 * that the caller will coordinate.
+		 */
+		error = -zil_commit_flags(zfsvfs->z_log, zp->z_id,
+		    ZIL_COMMIT_NOW);
+	}
+
+	zpl_exit(zfsvfs, FTAG);
+	return (error);
+}
 
 static int
 zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
@@ -726,40 +763,44 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 	wbc->sync_mode = WB_SYNC_NONE;
 	result = zpl_write_cache_pages(mapping, wbc, &for_sync);
 	if (sync_mode != wbc->sync_mode) {
-		if ((result = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
-			return (result);
-
-		if (zfsvfs->z_log != NULL) {
-			/*
-			 * We don't want to block here if the pool suspends,
-			 * because this is not a syncing op by itself, but
-			 * might be part of one that the caller will
-			 * coordinate.
-			 */
-			result = -zil_commit_flags(zfsvfs->z_log, zp->z_id,
-			    ZIL_COMMIT_NOW);
-		}
-
-		zpl_exit(zfsvfs, FTAG);
-
 		/*
 		 * If zil_commit_flags() failed, it's unclear what state things
 		 * are currently in. putpage() has written back out what it can
 		 * to the DMU, but it may not be on disk. We have little choice
 		 * but to escape.
 		 */
-		if (result != 0)
+		if ((result = zpl_writepages_commit(zfsvfs, zp)) != 0) {
+			wbc->sync_mode = sync_mode;
 			return (result);
+		}
 
 		/*
-		 * We need to call write_cache_pages() again (we can't just
-		 * return after the commit) because the previous call in
-		 * non-SYNC mode does not guarantee that we got all the dirty
-		 * pages (see the implementation of write_cache_pages() for
-		 * details). That being said, this is a no-op in most cases.
+		 * We need a second pass (we can't just return after the
+		 * commit) because the first, in non-SYNC mode, skips pages
+		 * already under writeback and may stop early (see the
+		 * implementation of write_cache_pages() for details). That
+		 * being said, this is a no-op in most cases.
+		 *
+		 * The second pass doesn't run in SYNC mode either: there,
+		 * write_cache_pages() waits for a page's writeback with the
+		 * page locked. A syncing writeback ends only once zil_commit()
+		 * has run, and that may need the range lock for an earlier
+		 * write, in zfs_get_data(). zfs_write() holds that range lock,
+		 * and an assigned tx, while update_pages() locks the page, so
+		 * that wait deadlocks the file and stops the txg from
+		 * quiescing (#20227). Instead, wait for writeback already
+		 * under way with no page locked, write out in non-SYNC mode
+		 * what is still dirty, and commit that too. A page that goes
+		 * under writeback again after our wait was taken by another
+		 * writeback, with its current contents; our caller waits for
+		 * that, as after any WB_SYNC_ALL writepages.
 		 */
-		wbc->sync_mode = sync_mode;
+		(void) filemap_fdatawait_keep_errors(mapping);
+		wbc->nr_to_write = LONG_MAX;
 		result = zpl_write_cache_pages(mapping, wbc, &for_sync);
+		if (result == 0)
+			result = zpl_writepages_commit(zfsvfs, zp);
+		wbc->sync_mode = sync_mode;
 	}
 	return (result);
 }
