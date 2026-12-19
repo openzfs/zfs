@@ -49,12 +49,16 @@ log_must file_write -o create -f "$TESTDIR/file" -b 1048576 -c 1 -d R
 sync_all_pools
 
 objid=$(get_objnum "$TESTDIR/file")
-log_note "Object ID for $TESTDIR/file is $objid"
+# The dbufs kstat spans all pools.  Another dataset can already have
+# buffers on the MFU list for the same object number.
+objset=$(get_prop objsetid $TESTPOOL/$TESTFS)
+filter="pool=$TESTPOOL,objset=$objset,object=$objid"
+log_note "$TESTDIR/file: $filter"
 
 log_must eval "kstat dbufs > $DBUFS_FILE"
-dbuf=$(dbufstat -bxn -i "$DBUFS_FILE" -F "object=$objid" | wc -l)
-mru=$(dbufstat -bxn -i "$DBUFS_FILE" -F "object=$objid,list=1" | wc -l)
-mfu=$(dbufstat -bxn -i "$DBUFS_FILE" -F "object=$objid,list=3" | wc -l)
+dbuf=$(dbufstat -bxn -i "$DBUFS_FILE" -F "$filter" | wc -l)
+mru=$(dbufstat -bxn -i "$DBUFS_FILE" -F "$filter,list=1" | wc -l)
+mfu=$(dbufstat -bxn -i "$DBUFS_FILE" -F "$filter,list=3" | wc -l)
 log_note "dbuf count is $dbuf, mru count is $mru, mfu count is $mfu"
 verify_ne "0" "$mru" "mru count"
 verify_eq "0" "$mfu" "mfu count"
@@ -62,9 +66,9 @@ verify_eq "0" "$mfu" "mfu count"
 log_must sleep 1
 log_must eval "cat $TESTDIR/file > /dev/null"
 log_must eval "kstat dbufs > $DBUFS_FILE"
-dbuf=$(dbufstat -bxn -i "$DBUFS_FILE" -F "object=$objid" | wc -l)
-mru=$(dbufstat -bxn -i "$DBUFS_FILE" -F "object=$objid,list=1" | wc -l)
-mfu=$(dbufstat -bxn -i "$DBUFS_FILE" -F "object=$objid,list=3" | wc -l)
+dbuf=$(dbufstat -bxn -i "$DBUFS_FILE" -F "$filter" | wc -l)
+mru=$(dbufstat -bxn -i "$DBUFS_FILE" -F "$filter,list=1" | wc -l)
+mfu=$(dbufstat -bxn -i "$DBUFS_FILE" -F "$filter,list=3" | wc -l)
 log_note "dbuf count is $dbuf, mru count is $mru, mfu count is $mfu"
 verify_ne "0" "$mfu" "mfu count"
 
