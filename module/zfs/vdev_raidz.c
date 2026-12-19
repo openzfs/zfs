@@ -5296,20 +5296,11 @@ spa_raidz_expand_thread(void *arg, zthr_t *zthr)
 			 * ends if we are cancelled (by an export), and we then
 			 * copy nothing more.
 			 */
-			if (zio_injection_enabled) {
-				zio_inject_point_t zp = {
-					.zp_name = "raidz_expand:reflow",
-					.zp_stop = raidz_reflow_cancelled,
-					.zp_stop_arg = zthr,
-				};
-				int error = 0;
-				(void) zio_handle_point_injection(spa, &zp,
-				    &error);
-				if (zp.zp_stopped) {
-					spa_config_enter(spa, SCL_CONFIG, FTAG,
-					    RW_READER);
-					continue;
-				}
+			if (ZINJECT_POINT_STOP(spa, "raidz_expand:reflow",
+			    raidz_reflow_cancelled, zthr, NULL)) {
+				spa_config_enter(spa, SCL_CONFIG, FTAG,
+				    RW_READER);
+				continue;
 			}
 
 			/*

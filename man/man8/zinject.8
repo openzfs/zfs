@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 5, 2026
+.Dd December 19, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -211,9 +211,11 @@ Act at the injection point named
 .Ar point
 in
 .Ar pool .
-An injection point is a call to
-.Fn zio_handle_func_injection
-in the module.
+An injection point is a use of
+.Fn ZINJECT_POINT
+or a variant of it in the module source, so searching the source for
+.Sy ZINJECT_POINT
+lists them all.
 .Bl -tag -width "-A pause"
 .It Fl e Ar errno
 Return
