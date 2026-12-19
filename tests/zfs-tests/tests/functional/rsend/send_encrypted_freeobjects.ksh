@@ -27,9 +27,9 @@
 #
 # Strategy:
 # 1. Create a new encrypted filesystem
-# 2. Create file f1 as the first object in some block (here object 128)
+# 2. Create file f1 as the first object in a dnode block
 # 3. Take snapshot A
-# 4. Create file f2 as the second object in the same block (here object 129)
+# 4. Create file f2 as the second object in the same block
 # 5. Delete f1
 # 6. Take snapshot B
 # 7. Receive a full raw encrypted send of A
@@ -37,24 +37,35 @@
 #
 verify_runnable "both"
 
-function create_object_with_num
-{
-	file=$1
-	num=$2
+# Reuse one CPU's dnode allocation chunk across the snapshot.
+if is_linux || is_freebsd; then
+	log_must pin_to_single_cpu $$
+fi
 
+function create_object_with_offset
+{
+	typeset listing
+
+	file=$1
+	offset=$2
+
+	# A dnode block holds 32 legacy-sized objects.
 	tries=100
 	for ((i=0; i<$tries; i++)); do
-		touch $file
-		onum=$(ls -li $file | awk '{print $1}')
+		log_must touch "$file"
+		listing=$(ls -di "$file") || log_fail "Cannot stat $file"
+		read -r onum _ <<< "$listing"
+		[[ $onum == [1-9]*([0-9]) ]] ||
+		    log_fail "Invalid object number for $file"
 
-		if [[ $onum -ne $num ]] ; then
-			rm -f $file
+		if [[ $((onum % 32)) -ne $offset ]] ; then
+			log_must rm -f "$file"
 		else
 			break
 		fi
 	done
 	if [[ $i -eq $tries ]]; then
-		log_fail "Failed to create object with number $num"
+		log_fail "Failed to create object with block offset $offset"
 	fi
 }
 
@@ -84,9 +95,12 @@ log_must eval "echo 'password' > $keyfile"
 log_must zfs create -o xattr=sa -o dnodesize=legacy -o encryption=on \
 	-o keyformat=passphrase -o keylocation=file://$keyfile $POOL/$sendds
 
-create_object_with_num $f1 128
+create_object_with_offset $f1 0
+first_object=$onum
 log_must zfs snap $POOL/$sendds@A
-create_object_with_num $f2 129
+create_object_with_offset $f2 1
+log_must test $onum -eq $((first_object + 1))
+log_note "Using objects $first_object and $onum"
 log_must rm $f1
 log_must zfs snap $POOL/$sendds@B
 
