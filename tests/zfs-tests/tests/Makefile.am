@@ -580,6 +580,7 @@ ZTS_SCRIPT_FILES = \
 	functional/anyraid/anyraid_tile_size_rounding.ksh \
 	functional/anyraid/anyraid_special_vdev_001_pos.ksh \
 	functional/anyraid/anyraid_special_vdev_002_pos.ksh \
+	functional/anyraid/anyraid_zdb_map.ksh \
 	functional/anyraid/cleanup.ksh \
 	functional/anyraid/setup.ksh \
 	functional/append/file_append.ksh \
