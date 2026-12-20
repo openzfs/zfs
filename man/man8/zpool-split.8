@@ -17,7 +17,7 @@
 .\" Copyright 2017 Nexenta Systems, Inc.
 .\" Copyright (c) 2017 Open-E, Inc. All Rights Reserved.
 .\"
-.Dd September 9, 2026
+.Dd December 20, 2026
 .Dt ZPOOL-SPLIT 8
 .Os
 .
@@ -40,7 +40,8 @@ creating
 .Ar newpool .
 All vdevs in
 .Ar pool
-must be mirrors and the pool must not be in the process of resilvering.
+must be mirrors and the pool must not be in the process of resilvering
+or of removing a device.
 At the time of the split,
 .Ar newpool
 will be a replica of
