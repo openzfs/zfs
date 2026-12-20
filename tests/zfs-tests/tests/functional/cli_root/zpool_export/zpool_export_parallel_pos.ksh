@@ -87,6 +87,17 @@ sequential_time=$SECONDS
 log_note "sequentially exported 4 pools in $sequential_time seconds"
 
 #
+# Not all of an export runs in parallel.  The injected delay counts from
+# the start of spa_export_common(), but before that, the ioctls zpool
+# issues to look up the pool take spa_namespace_lock, which another
+# export holds while it waits for a txg sync.  On a slow system this
+# adds several seconds to the parallel time.  Exports that run one at
+# a time take about as long as the sequential ones, so allow up to 3/4
+# of the sequential time, as zpool_import_parallel_pos does.
+#
+max_parallel_time=$(($sequential_time * 3 / 4))
+
+#
 # Export half of the pools in parallel
 #
 SECONDS=0
@@ -97,7 +108,7 @@ wait
 parallel_time=$SECONDS
 log_note "asyncronously exported 4 pools in $parallel_time seconds"
 
-log_must test $parallel_time -lt $(($sequential_time / 3))
+log_must test $parallel_time -lt $max_parallel_time
 
 #
 # import 4 pools with export delay injectors
@@ -115,6 +126,6 @@ log_must zpool export -a
 parallel_time=$SECONDS
 log_note "asyncronously exported 4 pools, using '-a', in $parallel_time seconds"
 
-log_must test $parallel_time -lt $(($sequential_time / 3))
+log_must test $parallel_time -lt $max_parallel_time
 
 log_pass "Pool exports occur in parallel"
