@@ -19,7 +19,7 @@
 .\" Copyright (c) 2021, Colm Buckley <colm@tuatha.org>
 .\" Copyright (c) 2026 by Klara, Inc.
 .\"
-.Dd July 11, 2022
+.Dd December 20, 2026
 .Dt ZPOOL-CREATE 8
 .Os
 .
@@ -271,6 +271,20 @@ The commands are equivalent:
 The following command creates a ZFS storage pool with an AnyRAID vdev
 with two mirror-parity, using 4 devices:
 .Dl # Nm zpool Cm create Ar pool Sy anymirror2 Pa sda sdb sdc sdd sde sdf
+.
+.Ss Example 10 : No Creating a ZFS Pool for Disks with 4KiB Sectors
+Some disks use 4KiB sectors internally but report 512B sectors to the OS.
+The following command creates a mirrored pool with a sector size of
+.Sy 1<<12 No = Sy 4096
+bytes, so that I/O is aligned to the physical sectors:
+.Dl # Nm zpool Cm create Fl o Sy ashift Ns = Ns Sy 12 Ar tank Sy mirror Pa sda sdb
+.Pp
+The sector size of a vdev is fixed when the vdev is created.
+See
+.Xr zpoolprops 7
+for details of the
+.Sy ashift
+property.
 .
 .Sh SEE ALSO
 .Xr zpool-destroy 8 ,
