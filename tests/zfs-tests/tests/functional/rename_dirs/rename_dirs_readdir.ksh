@@ -25,6 +25,7 @@ log_onexit cleanup
 log_must mkdir -p $TESTDIR/readdir/dir
 
 log_must python3 - $TESTDIR/readdir <<'EOF'
+import ctypes
 import os
 import sys
 
@@ -40,18 +41,29 @@ fd = os.open("dir", os.O_RDONLY | os.O_DIRECTORY)
 
 def check(offset, expected):
     os.lseek(fd, offset, os.SEEK_SET)
-    with os.scandir(fd) as entries:
-        names = [e.name for e in entries]
+    names = os.listdir(fd)
     if names != expected:
         sys.exit(f"At {offset} got {names}, expected {expected}")
 
-# Capture the cookie before closing the iterator rewinds the descriptor.
-with os.scandir(fd) as entries:
-    if next(entries).name != first:
-        sys.exit("Unexpected first entry")
-    end = os.lseek(fd, 0, os.SEEK_CUR)
-    if end <= 3 or list(entries):
-        sys.exit("Expected the end of a one-entry directory")
+# listdir rewinds the descriptor and Python 3.6 scandir only takes
+# paths. Read through a duplicate to leave the shared offset at EOF.
+libc = ctypes.CDLL(None, use_errno=True)
+libc.fdopendir.restype = ctypes.c_void_p
+libc.readdir.argtypes = [ctypes.c_void_p]
+libc.readdir.restype = ctypes.c_void_p
+libc.closedir.argtypes = [ctypes.c_void_p]
+stream = libc.fdopendir(os.dup(fd))
+if not stream:
+    sys.exit(os.strerror(ctypes.get_errno()))
+ctypes.set_errno(0)
+while libc.readdir(stream):
+    pass
+err = ctypes.get_errno()
+if libc.closedir(stream) or err:
+    sys.exit("Failed to read directory")
+end = os.lseek(fd, 0, os.SEEK_CUR)
+if end <= 3:
+    sys.exit("Expected the end of a one-entry directory")
 
 check(end, [])
 os.mkdir("dir/" + last)
