@@ -35,12 +35,26 @@ log_must dd if=/dev/urandom of=$TESTDIR/page bs=4k count=1
 log_must dd if=/dev/zero of=/$ds/sync bs=1 count=1 conv=fsync
 log_must zpool freeze $TESTPOOL
 
-# Linux logs ftruncate as TX_TRUNCATE. Keep the final write the same
-# size as the first so that both would otherwise log the same bytes.
+# Keep one journal open until fsync. Any intervening metadata operation
+# or commit between the writes and ftruncate would end the run of writes
+# that the truncate can supersede.
 typeset before=$(kstat_dataset $ds zil_itx_needcopy_bytes)
-log_must dd if=/dev/urandom of=$file bs=4k count=8
-log_must truncate -s 0 $file
-log_must dd if=$TESTDIR/page of=$file bs=4k conv=notrunc,fsync
+log_must python3 - $file $TESTDIR/page <<'EOF'
+import os
+import sys
+
+with open(sys.argv[2], "rb") as src:
+    page = src.read()
+data = os.urandom(4096)
+with open(sys.argv[1], "xb", buffering=0) as journal:
+    fd = journal.fileno()
+    for i in range(8):
+        if os.pwrite(fd, data, i * 4096) != len(data):
+            sys.exit("short journal write")
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, page, 0)
+    os.fsync(fd)
+EOF
 typeset after=$(kstat_dataset $ds zil_itx_needcopy_bytes)
 
 log_must zfs unmount $ds
