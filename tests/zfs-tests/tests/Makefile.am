@@ -1579,6 +1579,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_status/zpool_status_009_pos.ksh \
 	functional/cli_root/zpool_status/zpool_status_010_pos.ksh \
 	functional/cli_root/zpool_status/zpool_status_011_pos.ksh \
+	functional/cli_root/zpool_status/zpool_status_012_pos.ksh \
 	functional/cli_root/zpool_status/zpool_status_features_001_pos.ksh \
 	functional/cli_root/zpool_status/zpool_status_-v.ksh \
 	functional/cli_root/zpool_status/zpool_status_errlog_read_error.ksh \
