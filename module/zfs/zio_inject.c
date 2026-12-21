@@ -287,6 +287,17 @@ zio_inject_pause_expired(int id)
 }
 
 /*
+ * Return B_TRUE if name is pool, or the name of a dataset in pool.
+ */
+static boolean_t
+zinject_pool_match(const char *name, const char *pool)
+{
+	size_t len = strcspn(name, "/@#");
+
+	return (strncmp(name, pool, len) == 0 && pool[len] == '\0');
+}
+
+/*
  * The injection point zp has been reached in pool spa.  If a
  * ZINJECT_FUNC_FAULT ("zinject -n") handler for the point matches, perform
  * its action:
@@ -303,13 +314,27 @@ zio_inject_pause_expired(int id)
  *			A pause that ends by its bound is counted as a
  *			further injection, and the handler stays.
  *
- * Otherwise return 0.  Callers test zio_injection_enabled first.
+ * Otherwise return 0.  Callers test zio_injection_enabled first; most
+ * points do so through ZINJECT_POINT() and its variants (sys/zinject.h).
  *
  * Each action taken is an injection event, so "zinject -w" returns once a
  * thread has reached the point; for a pause, the thread is then blocked.
  */
 int
 zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
+{
+	return (zio_handle_point_injection_name(spa_name(spa), zp, error));
+}
+
+/*
+ * As zio_handle_point_injection(), for a point reached without a pool
+ * held, where there may be no spa_t: name is the name of the pool, or of
+ * a dataset in it.  Handlers are matched by pool name and hold no
+ * reference on the pool, so the name is all this needs.
+ */
+int
+zio_handle_point_injection_name(const char *name, zio_inject_point_t *zp,
+    int *error)
 {
 	const char *tag = zp->zp_name;
 	inject_handler_t *handler;
@@ -324,7 +349,7 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 	    handler = list_next(&inject_handlers, handler)) {
 		if (handler->zi_record.zi_cmd != ZINJECT_FUNC_FAULT ||
 		    handler->zi_spa_name == NULL ||
-		    strcmp(spa_name(spa), handler->zi_spa_name) != 0 ||
+		    !zinject_pool_match(name, handler->zi_spa_name) ||
 		    strcmp(tag, handler->zi_record.zi_func) != 0)
 			continue;
 
@@ -384,12 +409,13 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 }
 
 /*
- * Whether a handler exists for the injection point name in pool spa.  This
- * takes inject_lock as reader only, so that a point nobody armed costs
- * neither the writer lock nor formatting its message.
+ * Whether a handler exists for the injection point point in the pool that
+ * name (a pool or dataset name) is in.  This takes inject_lock as reader
+ * only, so that a point nobody armed costs neither the writer lock nor
+ * formatting its message.
  */
 static boolean_t
-zinject_point_armed(spa_t *spa, const char *name)
+zinject_point_armed(const char *name, const char *point)
 {
 	inject_handler_t *handler;
 
@@ -398,8 +424,8 @@ zinject_point_armed(spa_t *spa, const char *name)
 	    handler = list_next(&inject_handlers, handler)) {
 		if (handler->zi_record.zi_cmd == ZINJECT_FUNC_FAULT &&
 		    handler->zi_spa_name != NULL &&
-		    strcmp(spa_name(spa), handler->zi_spa_name) == 0 &&
-		    strcmp(name, handler->zi_record.zi_func) == 0)
+		    zinject_pool_match(name, handler->zi_spa_name) &&
+		    strcmp(point, handler->zi_record.zi_func) == 0)
 			break;
 	}
 	rw_exit(&inject_lock);
@@ -408,27 +434,31 @@ zinject_point_armed(spa_t *spa, const char *name)
 }
 
 /*
- * If a handler for the point zp exists, log what the point was reached on
- * ("zinject: POINT in POOL: ..."), then handle it as
- * zio_handle_point_injection() does.  Returns the injected error, or 0.
+ * If a handler for the point zp exists in the pool that name is in, log
+ * that the point was reached ("zinject: POINT in NAME", followed by ": "
+ * and fmt formatted, if fmt isn't NULL), then handle it as
+ * zio_handle_point_injection_name() does.  Returns the injected error, or
+ * 0.
  */
 static int
-zinject_point_va(spa_t *spa, zio_inject_point_t *zp, const char *fmt,
+zinject_point_va(const char *name, zio_inject_point_t *zp, const char *fmt,
     va_list adx)
 {
 	int error = 0;
 
-	if (!zinject_point_armed(spa, zp->zp_name))
+	if (name == NULL || zp->zp_name == NULL ||
+	    !zinject_point_armed(name, zp->zp_name))
 		return (0);
 
 	if (fmt != NULL) {
 		char buf[256];
 
 		(void) vsnprintf(buf, sizeof (buf), fmt, adx);
-		zfs_dbgmsg("zinject: %s in %s: %s", zp->zp_name,
-		    spa_name(spa), buf);
+		zfs_dbgmsg("zinject: %s in %s: %s", zp->zp_name, name, buf);
+	} else {
+		zfs_dbgmsg("zinject: %s in %s", zp->zp_name, name);
 	}
-	(void) zio_handle_point_injection(spa, zp, &error);
+	(void) zio_handle_point_injection_name(name, zp, &error);
 
 	return (error);
 }
@@ -442,7 +472,23 @@ zinject_point(spa_t *spa, const char *name, const char *fmt, ...)
 	int error;
 
 	va_start(adx, fmt);
-	error = zinject_point_va(spa, &zp, fmt, adx);
+	error = zinject_point_va(spa_name(spa), &zp, fmt, adx);
+	va_end(adx);
+
+	return (error);
+}
+
+/* See ZINJECT_POINT_NAME(). */
+int
+zinject_point_name(const char *name, const char *point, const char *fmt,
+    ...)
+{
+	zio_inject_point_t zp = { .zp_name = point };
+	va_list adx;
+	int error;
+
+	va_start(adx, fmt);
+	error = zinject_point_va(name, &zp, fmt, adx);
 	va_end(adx);
 
 	return (error);
@@ -461,7 +507,7 @@ zinject_point_stop(spa_t *spa, const char *name,
 	va_list adx;
 
 	va_start(adx, fmt);
-	(void) zinject_point_va(spa, &zp, fmt, adx);
+	(void) zinject_point_va(spa_name(spa), &zp, fmt, adx);
 	va_end(adx);
 
 	return (zp.zp_stopped);

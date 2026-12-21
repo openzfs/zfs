@@ -68,9 +68,16 @@ typedef struct zio_inject_point {
  * thread is cancelled.  It returns B_TRUE if a pause there was ended that
  * way.  An error injected there has no effect.
  *
- * fmt and what follows say what the point was reached on, such as a vdev,
- * and are formatted and logged only when a handler for this point and pool
- * exists.  fmt may be NULL.  While no handler exists at all, none of the
+ * ZINJECT_POINT_NAME(dsname, name, fmt, ...) is ZINJECT_POINT() for code
+ * that holds no pool: dsname is the name of the pool or of a dataset in
+ * it, and handlers for that pool match.  It may be NULL (no match).  name,
+ * the point's name, may be built at the call site: it is evaluated only
+ * while a handler exists, and may be NULL for no point.
+ *
+ * When a handler for the point and pool exists, the point logs
+ * "zinject: NAME in POOL", or the dataset name, followed by ": " and fmt
+ * formatted if fmt isn't NULL; fmt and what follows say what the point was
+ * reached on, such as a vdev.  While no handler exists at all, none of the
  * arguments are evaluated.  Without ZFS_INJECT_POINTS (see sys/zfs_debug.h)
  * no handler can exist, and the points compile away.
  */
@@ -79,9 +86,13 @@ extern int zinject_point(spa_t *spa, const char *name, const char *fmt,
 extern boolean_t zinject_point_stop(spa_t *spa, const char *name,
     boolean_t (*stop)(void *), void *arg, const char *fmt, ...)
     __attribute__((format(__printf__, 5, 6)));
+extern int zinject_point_name(const char *dsname, const char *name,
+    const char *fmt, ...) __attribute__((format(__printf__, 3, 4)));
 #ifdef ZFS_INJECT_POINTS
 extern int zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp,
     int *error);
+extern int zio_handle_point_injection_name(const char *dsname,
+    zio_inject_point_t *zp, int *error);
 
 #define	ZINJECT_POINT(spa, name, ...)					\
 	(unlikely(zio_injection_enabled) ?				\
@@ -90,11 +101,22 @@ extern int zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp,
 	(unlikely(zio_injection_enabled) ?				\
 	    zinject_point_stop((spa), (name), (stop), (arg),		\
 	    __VA_ARGS__) : B_FALSE)
+#define	ZINJECT_POINT_NAME(dsname, name, ...)				\
+	(unlikely(zio_injection_enabled) ?				\
+	    zinject_point_name((dsname), (name), __VA_ARGS__) : 0)
 #else
 static inline int
 zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 {
 	(void) spa, (void) zp, (void) error;
+	return (0);
+}
+
+static inline int
+zio_handle_point_injection_name(const char *dsname, zio_inject_point_t *zp,
+    int *error)
+{
+	(void) dsname, (void) zp, (void) error;
 	return (0);
 }
 
@@ -108,6 +130,9 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 #define	ZINJECT_POINT_STOP(spa, name, stop, arg, ...)			\
 	((void) (stop), (void) sizeof (zinject_point_stop((spa),	\
 	    (name), (stop), (arg), __VA_ARGS__)), B_FALSE)
+#define	ZINJECT_POINT_NAME(dsname, name, ...)				\
+	((void) sizeof (zinject_point_name((dsname), (name),		\
+	    __VA_ARGS__)), 0)
 #endif
 
 #ifdef	__cplusplus
