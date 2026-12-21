@@ -29,7 +29,7 @@
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\" Copyright (c) 2022 Hewlett Packard Enterprise Development LP.
 .\"
-.Dd October 30, 2026
+.Dd December 22, 2026
 .Dt ZFSPROPS 7
 .Os
 .
@@ -678,6 +678,24 @@ files are created with a mode determined by the inheritable ACEs.
 If no inheritable ACEs exist that affect the mode, then the mode is set in
 accordance to the requested mode from the application.
 .Pp
+Inherited
+.Sy owner@ , group@ , No and Sy everyone@
+.Sy ALLOW
+entries are not reduced to the mode requested at creation,
+except that
+.Sy passthrough-x
+removes the execute permission as described above, and
+.Sy aclmode Ns = Ns Sy groupmask
+limits them to the requested group bits unless
+.Sy aclinherit
+is
+.Sy passthrough
+or
+.Sy passthrough-x .
+A new file or directory can therefore have a wider mode than requested.
+This departs from RFC 8881 section 6.4.3,
+under which the mode given at creation MUST be applied to the inherited ACL.
+.Pp
 The
 .Sy aclinherit
 property does not apply to POSIX ACLs.
@@ -704,6 +722,11 @@ such that they are no greater than the group permissions specified by
 .It Sy passthrough
 indicates that no changes are made to the ACL other than creating or updating
 the necessary ACL entries to represent the new mode of the file or directory.
+.Sy ALLOW
+entries for named users and groups keep their permissions when the new mode
+clears the corresponding group bits.
+RFC 8881 section 6.4.1.1 says that such entries SHOULD NOT be granted
+read, write or execute permission the group bits of the new mode do not have.
 .It Sy restricted
 will cause the
 .Xr chmod 2
@@ -719,6 +742,11 @@ on a file or directory with a non-trivial ACL when
 is set to
 .Sy restricted ,
 you must first remove all ACL entries which do not represent the current mode.
+When a file or directory is created with inherited ACEs,
+the requested mode is not applied to them,
+and the mode is computed from the inherited ACL.
+This departs from RFC 8881 section 6.4.3,
+under which the mode given at creation MUST be applied to the inherited ACL.
 .El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
