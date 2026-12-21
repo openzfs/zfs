@@ -62,6 +62,7 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/dsl_crypt.h>
+#include <sys/zfs_acl.h>
 
 #include <libzfs.h>
 #include <libzutil.h>
@@ -545,6 +546,11 @@ zfs_mount_at(zfs_handle_t *zhp, const char *options, int flags,
 		} else if (rc == EPERM) {
 			zfs_error_aux(hdl,
 			    "Insufficient privileges");
+		} else if (rc == ENOTSUP &&
+		    zfs_prop_get_int(zhp, ZFS_PROP_ACLSCOPE) ==
+		    ZFS_ACLSCOPE_DIRECTORY) {
+			zfs_error_aux(hdl, "aclscope=directory is not "
+			    "supported on this platform");
 		} else if (rc == ENOTSUP) {
 			int spa_version;
 

@@ -571,6 +571,14 @@ zfs_setprop_error(libzfs_handle_t *hdl, zfs_prop_t prop, int err,
 		break;
 
 	case ENOTSUP:
+#ifndef __FreeBSD__
+		if (prop == ZFS_PROP_ACLSCOPE) {
+			zfs_error_aux(hdl, "aclscope=directory is not "
+			    "supported on this platform");
+			(void) zfs_error(hdl, EZFS_NOTSUP, errbuf);
+			break;
+		}
+#endif
 		zfs_error_aux(hdl,
 		    "pool and or dataset must be upgraded to set this "
 		    "property or value");

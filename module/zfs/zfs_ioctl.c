@@ -2902,6 +2902,35 @@ zfs_prop_set_userquota(const char *dsname, nvpair_t *pair)
  * XXX: It would be better for callers of the property interface if we handled
  * these special cases in dsl_prop.c (in the dsl layer).
  */
+/*
+ * aclscope=directory changes who may read and write what, so a pool that
+ * has used it must not be imported by an implementation that would judge
+ * every file by its own ACL again; not read-only either, since that would
+ * still hand out files their directory's ACL withholds.  Activate the
+ * feature the first time the property is set to directory, on any
+ * dataset; it stays active, as a dataset inheriting the value keeps it.
+ */
+static int
+zfs_aclscope_activate_check(void *arg, dmu_tx_t *tx)
+{
+	(void) arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+
+	if (!spa_feature_is_enabled(spa, SPA_FEATURE_ACLSCOPE))
+		return (SET_ERROR(ENOTSUP));
+	return (0);
+}
+
+static void
+zfs_aclscope_activate_sync(void *arg, dmu_tx_t *tx)
+{
+	(void) arg;
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+
+	if (!spa_feature_is_active(spa, SPA_FEATURE_ACLSCOPE))
+		spa_feature_incr(spa, SPA_FEATURE_ACLSCOPE, tx);
+}
+
 static int
 zfs_prop_set_special(const char *dsname, zprop_source_t source,
     nvpair_t *pair)
@@ -3025,6 +3054,16 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 		}
 		break;
 	}
+	case ZFS_PROP_ACLSCOPE:
+		if (intval != ZFS_ACLSCOPE_DIRECTORY)
+			break;
+		err = dsl_sync_task(dsname, zfs_aclscope_activate_check,
+		    zfs_aclscope_activate_sync, NULL, 0,
+		    ZFS_SPACE_CHECK_RESERVED);
+		/* Go on to set the value itself. */
+		if (err == 0)
+			err = -1;
+		break;
 	case ZFS_PROP_LONGNAME:
 	{
 		zfsvfs_t *zfsvfs;
@@ -5487,6 +5526,15 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 				return (SET_ERROR(ENOTSUP));
 		}
 		break;
+	case ZFS_PROP_ACLSCOPE:
+#ifndef __FreeBSD__
+		/* Only FreeBSD implements aclscope=directory so far. */
+		if (nvpair_type(pair) == DATA_TYPE_UINT64 &&
+		    nvpair_value_uint64(pair, &intval) == 0 &&
+		    intval == ZFS_ACLSCOPE_DIRECTORY)
+			return (SET_ERROR(ENOTSUP));
+#endif
+		break;
 	case ZFS_PROP_CHECKSUM:
 	case ZFS_PROP_DEDUP:
 	{
@@ -5865,6 +5913,13 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 		local_delayprops = extract_delay_props(oprops);
 		(void) zfs_set_prop_nvlist(tofs, ZPROP_SRC_LOCAL,
 		    oprops, *errors);
+		/*
+		 * The value the stream sets by itself comes after this, and
+		 * -x only goes before it if this is set.
+		 */
+		if ((drc.drc_featureflags & DMU_BACKUP_FEATURE_ACLSCOPE) &&
+		    !nvlist_empty(xprops))
+			(void) dsl_prop_set_hasrecvd(tofs);
 		inherited_delayprops = extract_delay_props(xprops);
 		(void) zfs_set_prop_nvlist(tofs, ZPROP_SRC_INHERITED,
 		    xprops, *errors);

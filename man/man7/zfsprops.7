@@ -720,6 +720,124 @@ is set to
 .Sy restricted ,
 you must first remove all ACL entries which do not represent the current mode.
 .El
+.It Sy aclscope Ns = Ns Sy file Ns | Ns Sy directory
+Controls which NFSv4 ACL decides access to a file.
+.Bl -tag -compact -offset 4n -width "directory"
+.It Sy file
+default, each file and directory is judged by its own ACL.
+.It Sy directory
+only directories carry ACLs, as in AFS.
+Anything that is not a directory is judged by the ACL it would inherit
+from its directory now, following
+.Sy aclinherit ,
+so a change to a directory's inheritable entries applies at once to the
+files already in it, and a file renamed into another directory follows
+that directory.
+Setting an ACL on a file fails with
+.Er EOPNOTSUPP ,
+and a hard link to a file in another directory fails with
+.Er EXDEV .
+.Xr chmod 2
+changes the mode bits and leaves every ACL alone.
+This departs from RFC 8881 section 6.4.1.1, under which setting the mode
+also changes the ACL to match it.
+The owner bits of a file's mode restrict what the ACL grants, for everyone
+the owner included, as in AFS:
+reading needs 0400, writing 0200, and executing 0100 and the read right.
+Anything done to a file also needs
+.Sy read_attributes ,
+which is part of AFS's read right, so an entry that lets a user read or
+write files has to include it.
+The group and other bits, and the mode of a directory, are not looked at.
+Changing the mode or the user file flags of a file needs
+.Sy write_attributes
+from its directory rather than
+.Sy write_acl ,
+and of a directory
+.Sy delete_child ,
+.Sy add_file
+or
+.Sy add_subdirectory
+on its own ACL, as AFS lets the holder of write, or of delete or insert,
+store a status.
+.Xr getfacl 1
+shows the ACL that decides: a file's ACL is headed by a deny entry for
+.Sy everyone@
+naming the rights its mode takes away, and a directory does not show its
+.Sy owner@
+and
+.Sy group@
+entries.
+Extended attributes in the user namespace are data: writing one needs the
+right to write the file and its 0200 bit.
+The times, and the DOS attributes an SMB server keeps for Windows, are a
+status, stored with the write right whatever the mode says.
+The owner of a file holds no rights beyond what the ACL grants,
+.Sy owner@
+and
+.Sy group@
+entries grant and deny nothing, and only a privileged user may change
+the owner or the group.
+The set user ID and set group ID bits may be set by a privileged user,
+and, as in AFS, by the owner when the directory grants it insert.
+Whoever the directory lets write the file may then change what runs
+under the owner's ID; a write through
+.Xr mmap 2
+does not clear the bits.
+A lock that the rights do not allow fails with
+.Er EACCES ,
+which
+.Xr fcntl 2
+also returns for a lock held by another process.
+Named attributes, which are files in a hidden directory, take no rights
+from it, so only a privileged user may open them.
+The owner of the file system's root directory may look up and change the
+ACL of every directory in it, as the owner of an AFS volume may.
+.Fx Ns 's
+.Xr nfsd 8
+does not recall the delegations of the files in a directory when the
+directory's ACL changes, so leave
+.Va vfs.nfsd.issue_delegations
+at 0 when exporting such a file system over NFSv4.
+It also lets the owner of a file read and write it whatever the ACL
+says, and takes the locks of its clients with its own credential, so
+over NFS the owner gets its usual rights and locks are not judged as
+above.
+Since
+.Xr getfacl 1
+leaves out a directory's
+.Sy owner@
+and
+.Sy group@
+entries, writing back what it shows with
+.Xr setfacl 1
+drops them.
+Setting
+.Sy aclscope
+back to
+.Sy file
+judges each file by its own ACL again, which
+.Xr chmod 2
+has not kept in step with the mode in the meantime.
+A snapshot is judged by the value the property had when it was
+mounted.
+.Pp
+Only
+.Fx
+implements
+.Sy directory .
+On other platforms setting it fails, a file system that has it is not
+mounted when its pool is imported, and a send stream of it cannot be
+received.
+.Pp
+Unlike other properties, this value is part of every send stream, and
+.Nm zfs Cm receive
+sets it unless
+.Fl o
+or
+.Fl x
+says otherwise.
+.El
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
 When this property is set to a type of ACL not supported by the current

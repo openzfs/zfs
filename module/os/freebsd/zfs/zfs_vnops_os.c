@@ -1975,10 +1975,12 @@ zfs_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr)
 	/*
 	 * If ACL is trivial don't bother looking for ACE_READ_ATTRIBUTES.
 	 * Also, if we are the owner don't bother, since owner should
-	 * always be allowed to read basic attributes of file.
+	 * always be allowed to read basic attributes of file.  Neither
+	 * holds under aclscope=directory, where the directory decides.
 	 */
-	if (!(zp->z_pflags & ZFS_ACL_TRIVIAL) &&
-	    (vap->va_uid != crgetuid(cr))) {
+	if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY ||
+	    (!(zp->z_pflags & ZFS_ACL_TRIVIAL) &&
+	    (vap->va_uid != crgetuid(cr)))) {
 		if ((error = zfs_zaccess(zp, ACE_READ_ATTRIBUTES, 0,
 		    skipaclchk, cr))) {
 			zfs_exit(zfsvfs, FTAG);
@@ -2007,6 +2009,25 @@ zfs_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr)
 	vap->va_gen = zp->z_gen;
 	vap->va_flags = 0;	/* FreeBSD: Reset chflags(2) flags. */
 	vap->va_filerev = atomic_load_64(&zp->z_seq);
+	/*
+	 * Under aclscope=directory a change to the directory's ACL changes
+	 * access to the file, so it must move the file's change attribute,
+	 * which NFSv4 clients key their cached access answers on.  Both
+	 * terms only grow, so the sum moves whenever either does.  The
+	 * zfs_zaccess() above has just looked the directory up and left
+	 * its generation on zp; look it up again only when it was skipped.
+	 */
+	if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&
+	    vp->v_type != VDIR) {
+		uint64_t pgen;
+
+		if (!skipaclchk) {
+			vap->va_filerev +=
+			    atomic_load_64(&zp->z_dirscope_pgen);
+		} else if (zfs_acl_dirscope_gen(zp, &pgen) == 0) {
+			vap->va_filerev += pgen;
+		}
+	}
 
 	/*
 	 * Add in any requested optional attributes and the create time.
@@ -2450,7 +2471,33 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		}
 	}
 
-	if (mask & (AT_ATIME|AT_MTIME) ||
+	/*
+	 * Under aclscope=directory the times are a status, stored as any
+	 * other (zfs_zaccess_dirscope_status()), the owner's included.
+	 * Setting them to now also takes writing the file from anyone but
+	 * the owner, as utimes(2) asks the AFS client for write access,
+	 * which the mode then limits.
+	 */
+	if ((mask & (AT_ATIME|AT_MTIME)) &&
+	    zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+		uid_t	ouid;
+		gid_t	ogid;
+
+		if ((err = zfs_zaccess_dirscope_status(zp, skipaclchk,
+		    cr)) == 0 && (vap->va_vaflags & VA_UTIMES_NULL)) {
+			zfs_fuid_map_ids(zp, cr, &ouid, &ogid);
+			if (ouid != crgetuid(cr))
+				err = zfs_zaccess(zp, ACE_WRITE_DATA, 0,
+				    skipaclchk, cr);
+		}
+		if (err != 0) {
+			zfs_exit(zfsvfs, FTAG);
+			return (err);
+		}
+		trim_mask |= mask & (AT_ATIME|AT_MTIME);
+	}
+	if (((mask & (AT_ATIME|AT_MTIME)) &&
+	    zfsvfs->z_acl_scope != ZFS_ACLSCOPE_DIRECTORY) ||
 	    ((mask & AT_XVATTR) && (XVA_ISSET_REQ(xvap, XAT_HIDDEN) ||
 	    XVA_ISSET_REQ(xvap, XAT_READONLY) ||
 	    XVA_ISSET_REQ(xvap, XAT_ARCHIVE) ||
@@ -2466,6 +2513,32 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		int	idmask = (mask & (AT_UID|AT_GID));
 		int	take_owner;
 		int	take_group;
+
+		/*
+		 * Under aclscope=directory only the privileged change the
+		 * owner or the group, the owner too, as
+		 * Check_PermissionRights() answers EPERM to CHOWN and CHGRP
+		 * from a VanillaUser (src/viced/afsfileprocs.c).  Setting
+		 * the owner or the group a file already has is no change.
+		 */
+		if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+			uid_t	ouid;
+			gid_t	ogid;
+
+			if ((err = zfs_zaccess(zp, ACE_READ_ATTRIBUTES, 0,
+			    skipaclchk, cr)) != 0) {
+				zfs_exit(zfsvfs, FTAG);
+				return (err);
+			}
+			zfs_fuid_map_ids(zp, cr, &ouid, &ogid);
+			if ((((mask & AT_UID) && vap->va_uid != ouid) ||
+			    ((mask & AT_GID) && vap->va_gid != ogid)) &&
+			    (err = secpolicy_vnode_chown(vp, cr,
+			    (uid_t)-1)) != 0) {
+				zfs_exit(zfsvfs, FTAG);
+				return (err);
+			}
+		}
 
 		/*
 		 * NOTE: even if a new mode is being set,
@@ -2604,7 +2677,38 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		}
 	}
 
-	if (mask & AT_MODE) {
+	/*
+	 * Under aclscope=directory the mode does not change the ACL, and
+	 * changing it needs what storing a status needs in AFS; see
+	 * zfs_zaccess_dirscope_status().  The set-id bits stay with the
+	 * privileged and the owner with insert; see
+	 * zfs_zaccess_dirscope_setid().  The status comes first, as AFS
+	 * fetches it before it stores one.
+	 */
+	if ((mask & AT_MODE) &&
+	    zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+		if ((err = zfs_zaccess_dirscope_status(zp, skipaclchk,
+		    cr)) != 0) {
+			zfs_exit(zfsvfs, FTAG);
+			return (err);
+		}
+		if ((vap->va_mode & (S_ISUID | S_ISGID)) &&
+		    (err = zfs_zaccess_dirscope_setid(zp, cr)) != 0) {
+			zfs_exit(zfsvfs, FTAG);
+			return (err);
+		}
+		/*
+		 * Who may set the bits does not change what they may be
+		 * set to: setgid to a group the caller is not in, and the
+		 * sticky bit on a file, still take the privilege.
+		 */
+		if ((err = secpolicy_setid_setsticky_clear(vp, vap, &oldva,
+		    cr)) != 0) {
+			zfs_exit(zfsvfs, FTAG);
+			return (err);
+		}
+		trim_mask |= AT_MODE;
+	} else if (mask & AT_MODE) {
 		if (zfs_zaccess(zp, ACE_WRITE_ACL, 0, skipaclchk, cr) == 0) {
 			err = secpolicy_setid_setsticky_clear(vp, vap,
 			    &oldva, cr);
@@ -2714,7 +2818,12 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 	}
 	tx = dmu_tx_create(os);
 
-	if (mask & AT_MODE) {
+	if ((mask & AT_MODE) &&
+	    zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+		/* Change the mode and leave the ACL alone. */
+		new_mode = (zp->z_mode & S_IFMT) | (vap->va_mode & ~S_IFMT);
+		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_TRUE);
+	} else if (mask & AT_MODE) {
 		uint64_t pmode = zp->z_mode;
 		uint64_t acl_obj;
 		new_mode = (pmode & S_IFMT) | (vap->va_mode & ~S_IFMT);
@@ -2868,13 +2977,16 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MODE(zfsvfs), NULL,
 		    &new_mode, sizeof (new_mode));
 		zp->z_mode = new_mode;
-		ASSERT3P(aclp, !=, NULL);
-		err = zfs_aclset_common(zp, aclp, cr, tx);
-		ASSERT0(err);
-		if (zp->z_acl_cached)
-			zfs_acl_free(zp->z_acl_cached);
-		zp->z_acl_cached = aclp;
-		aclp = NULL;
+		/* No ACL was made when only the mode changes; see above. */
+		if (aclp != NULL) {
+			err = zfs_aclset_common(zp, aclp, cr, tx);
+			ASSERT0(err);
+			if (zp->z_acl_cached)
+				zfs_acl_free(zp->z_acl_cached);
+			zp->z_acl_cached = aclp;
+			atomic_store_64(&zp->z_acl_gen, zfs_acl_gen_new());
+			aclp = NULL;
+		}
 	}
 
 
@@ -3489,6 +3601,21 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	    (error = zfs_zaccess_rename(tdzp, tzp, sdzp, szp, cr)))
 		goto out;
 
+	/*
+	 * Under aclscope=directory a file is judged by the one directory
+	 * SA_ZPL_PARENT names, and a rename sets it to the target.  A file
+	 * with other names would take its other directories' names along,
+	 * so, as AFS (SAFSS_Rename(), src/viced/afsfileprocs.c), it cannot
+	 * move to another directory while it has more than one name.
+	 */
+	if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&
+	    !zfsvfs->z_replay && sdzp != tdzp &&
+	    ((ZTOV(szp)->v_type != VDIR && szp->z_links > 1) ||
+	    (exchange && ZTOV(tzp)->v_type != VDIR && tzp->z_links > 1))) {
+		error = SET_ERROR(EXDEV);
+		goto out;
+	}
+
 	if ((*svpp)->v_type == VDIR) {
 		/*
 		 * Avoid ".", "..", and aliases of "." for obvious reasons.
@@ -3994,6 +4121,28 @@ zfs_link(znode_t *tdzp, znode_t *szp, const char *name, cred_t *cr,
 	if (parent == zfsvfs->z_shares_dir) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EPERM));
+	}
+
+	/*
+	 * Under aclscope=directory a file is judged by the ACL of the one
+	 * directory SA_ZPL_PARENT names, so all its names must be there.
+	 * AFS checks the rights first, the file's status and insert on
+	 * the directory, and answers EXDEV after (SAFSS_Link(),
+	 * src/viced/afsfileprocs.c).
+	 */
+	if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&
+	    !zfsvfs->z_replay) {
+		if ((error = zfs_zaccess(szp, ACE_READ_ATTRIBUTES, 0, B_FALSE,
+		    cr)) != 0 ||
+		    (error = zfs_zaccess(tdzp, ACE_ADD_FILE, 0, B_FALSE,
+		    cr)) != 0) {
+			zfs_exit(zfsvfs, FTAG);
+			return (error);
+		}
+		if (parent != tdzp->z_id) {
+			zfs_exit(zfsvfs, FTAG);
+			return (SET_ERROR(EXDEV));
+		}
 	}
 
 	if (zfsvfs->z_utf8 && u8_validate(name,
@@ -4781,6 +4930,59 @@ zfs_freebsd_close(struct vop_close_args *ap)
 	return (zfs_close(ap->a_vp, ap->a_fflag, 1, 0, ap->a_cred));
 }
 
+/*
+ * Under aclscope=directory a lock is judged by the rights AFS asks for
+ * one; see zfs_zaccess_dirscope_lock().  The lock itself is the
+ * default's.  VOP_ADVLOCK() carries no credential: the caller is the
+ * thread taking the lock, as kern_fcntl() and kern_flock() call it.
+ */
+static int
+zfs_advlock_dirscope(vnode_t *vp, int op, struct flock *fl)
+{
+	znode_t		*zp;
+	zfsvfs_t	*zfsvfs;
+	int		error = 0;
+
+	if (op != F_SETLK || fl->l_type == F_UNLCK)
+		return (0);
+	/* As the other vnode operations: the vnode first, then zfs_enter. */
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	if (VN_IS_DOOMED(vp)) {
+		VOP_UNLOCK(vp);
+		return (SET_ERROR(EBADF));
+	}
+	zp = VTOZ(vp);
+	zfsvfs = zp->z_zfsvfs;
+	if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&
+	    (error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) == 0) {
+		error = zfs_zaccess_dirscope_lock(zp, fl->l_type == F_WRLCK,
+		    curthread->td_ucred);
+		zfs_exit(zfsvfs, FTAG);
+	}
+	VOP_UNLOCK(vp);
+	return (error);
+}
+
+static int
+zfs_freebsd_advlock(struct vop_advlock_args *ap)
+{
+	int error;
+
+	if ((error = zfs_advlock_dirscope(ap->a_vp, ap->a_op, ap->a_fl)) != 0)
+		return (error);
+	return (vop_stdadvlock(ap));
+}
+
+static int
+zfs_freebsd_advlockasync(struct vop_advlockasync_args *ap)
+{
+	int error;
+
+	if ((error = zfs_advlock_dirscope(ap->a_vp, ap->a_op, ap->a_fl)) != 0)
+		return (error);
+	return (vop_stdadvlockasync(ap));
+}
+
 #ifndef _SYS_SYSPROTO_H_
 struct vop_ioctl_args {
 	struct vnode *a_vp;
@@ -4875,6 +5077,25 @@ static int
 zfs_freebsd_write(struct vop_write_args *ap)
 {
 	zfs_uio_t uio;
+	vnode_t *vp = ap->a_vp;
+	znode_t *zp = VTOZ(vp);
+
+	/*
+	 * Under aclscope=directory, writing a file that is not one's own
+	 * takes the read or execute bit of its owner as well: the AFS
+	 * cache manager reads the chunk it writes into, and the
+	 * fileserver lets only the owner fetch the data of a file whose
+	 * mode has neither (FetchData's check in Check_PermissionRights(),
+	 * src/viced/afsfileprocs.c).
+	 */
+	if (zp->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY &&
+	    vp->v_type == VREG && !(zp->z_mode & (S_IRUSR | S_IXUSR)) &&
+	    zfs_fuid_map_id(zp->z_zfsvfs, zp->z_uid, ap->a_cred,
+	    ZFS_OWNER) != crgetuid(ap->a_cred) &&
+	    secpolicy_vnode_access2(ap->a_cred, vp, (uid_t)-1, 0,
+	    VREAD) != 0)
+		return (SET_ERROR(EACCES));
+
 	zfs_uio_init(&uio, ap->a_uio);
 	return (zfs_write(VTOZ(ap->a_vp), &uio, ioflags(ap->a_ioflag),
 	    ap->a_cred));
@@ -5572,10 +5793,24 @@ zfs_freebsd_setattr(struct vop_setattr_args *ap)
 		} else {
 			/*
 			 * Callers may only modify the file flags on
-			 * objects they have VADMIN rights for.
+			 * objects they have VADMIN rights for.  Under
+			 * aclscope=directory the owner has no rights of its
+			 * own: AFS has no file flags, so the flags need what
+			 * chmod needs there; see zfs_zaccess_dirscope_status().
 			 */
-			if ((error = VOP_ACCESS(vp, VADMIN, cred,
-			    curthread)) != 0)
+			if (zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+				/* A rollback or receive may suspend it. */
+				error = zfs_enter_verify_zp(zfsvfs, VTOZ(vp),
+				    FTAG);
+				if (error != 0)
+					return (error);
+				error = zfs_zaccess_dirscope_status(VTOZ(vp),
+				    B_FALSE, cred);
+				zfs_exit(zfsvfs, FTAG);
+			} else
+				error = VOP_ACCESS(vp, VADMIN, cred,
+				    curthread);
+			if (error != 0)
 				return (error);
 			if (zflags &
 			    (ZFS_IMMUTABLE | ZFS_APPENDONLY |
@@ -6809,8 +7044,24 @@ zfs_freebsd_getacl(struct vop_getacl_args *ap)
 	    &vsecattr, 0, ap->a_cred)))
 		return (error);
 
-	error = acl_from_aces(ap->a_aclp, vsecattr.vsa_aclentp,
-	    vsecattr.vsa_aclcnt);
+	/*
+	 * Under aclscope=directory a file in a directory that gives its
+	 * files nothing has an empty ACL, which struct acl cannot carry.
+	 * Show it as an entry that gives nothing.
+	 */
+	if (vsecattr.vsa_aclcnt == 0 &&
+	    VTOZ(ap->a_vp)->z_zfsvfs->z_acl_scope == ZFS_ACLSCOPE_DIRECTORY) {
+		ace_t none = {
+			.a_who = (uid_t)-1,
+			.a_access_mask = 0,
+			.a_flags = ACE_EVERYONE,
+			.a_type = ACE_ACCESS_ALLOWED_ACE_TYPE,
+		};
+
+		error = acl_from_aces(ap->a_aclp, &none, 1);
+	} else
+		error = acl_from_aces(ap->a_aclp, vsecattr.vsa_aclentp,
+		    vsecattr.vsa_aclcnt);
 	if (vsecattr.vsa_aclentp != NULL)
 		kmem_free(vsecattr.vsa_aclentp, vsecattr.vsa_aclentsz);
 
@@ -7206,6 +7457,8 @@ struct vop_vector zfs_vnodeops = {
 	.vop_fsync =		zfs_freebsd_fsync,
 	.vop_open =		zfs_freebsd_open,
 	.vop_close =		zfs_freebsd_close,
+	.vop_advlock =		zfs_freebsd_advlock,
+	.vop_advlockasync =	zfs_freebsd_advlockasync,
 	.vop_rmdir =		zfs_freebsd_rmdir,
 	.vop_ioctl =		zfs_freebsd_ioctl,
 	.vop_link =		zfs_freebsd_link,

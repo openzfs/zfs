@@ -848,6 +848,17 @@ Valid values are
 and
 .Sy cursor .
 .
+.It Sy zfs_aclscope_cache Ns = Ns Sy 1 Pq int
+Keep, for each file under
+.Sy aclscope Ns = Ns Sy directory ,
+the ACL made from its directory, until the directory's ACL, the directory
+or
+.Sy aclinherit
+changes.
+When 0 the ACL is made again for every access check.
+This parameter only applies on
+.Fx .
+.
 .It Sy zfs_arc_dnode_limit Ns = Ns Sy 0 Ns B Pq u64
 When the number of bytes consumed by dnodes in the ARC exceeds this number of
 bytes, try to unpin some of it in response to demand for non-metadata.

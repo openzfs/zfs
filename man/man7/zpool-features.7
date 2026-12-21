@@ -333,6 +333,30 @@ are destroyed.
 .Sh FEATURES
 The following features are supported on this system:
 .Bl -tag -width Ds
+.feature org.openzfs aclscope no
+This feature allows the
+.Sy aclscope
+property to be set to
+.Sy directory ,
+under which a directory's ACL decides access to the files in it.
+An implementation without this feature would judge each file by its own
+ACL instead, so it cannot import the pool, not even read-only.
+.Pp
+This feature becomes
+.Sy active
+the first time
+.Sy aclscope
+is set to
+.Sy directory
+on any dataset, and will never return to being
+.Sy enabled .
+A user who was given the
+.Sy aclscope
+property, or may receive a file system, with
+.Xr zfs-allow 8
+can make it active too, after which the pool can no longer be imported
+where the feature is missing.
+.
 .feature org.zfsonlinux allocation_classes yes
 This feature enables support for separate allocation classes.
 .Pp

@@ -5338,6 +5338,13 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 				zfs_error_aux(hdl,
 				    "stream is not compatible with the "
 				    "data in the pool.");
+#ifndef __FreeBSD__
+			else if (DMU_GET_FEATUREFLAGS(drrb->drr_versioninfo) &
+			    DMU_BACKUP_FEATURE_ACLSCOPE)
+				zfs_error_aux(hdl,
+				    "aclscope=directory is not supported on "
+				    "this platform.");
+#endif
 			else
 				zfs_error_aux(hdl,
 				    "pool must be upgraded to receive this "
