@@ -136,7 +136,7 @@ jobs:
     name: qemu-x86
     needs: [ test-config ]
     if: >-
-      (github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
       github.repository != 'openzfs/zfs') &&
       needs.test-config.outputs.ci_type != 'docs'
     strategy:
@@ -234,7 +234,7 @@ jobs:
 
   cleanup:
     if: >-
-      (github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
       github.repository != 'openzfs/zfs') &&
       always()
     name: Cleanup
