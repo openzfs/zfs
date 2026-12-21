@@ -127,6 +127,7 @@ endif
 ZTS_DATA_FILES = \
 	functional/acl/acl.cfg \
 	functional/acl/acl_common.kshlib \
+	functional/acl/aclscope/aclscope.kshlib \
 	functional/alloc_class/alloc_class.cfg \
 	functional/alloc_class/alloc_class.kshlib \
 	functional/anyraid/anyraid_common.kshlib \
@@ -519,6 +520,27 @@ ZTS_DATA_FILES = \
 	functional/idmap_mount/idmap_mount_common.kshlib
 
 ZTS_SCRIPT_FILES = \
+	functional/acl/aclscope/aclscope_001_pos.ksh \
+	functional/acl/aclscope/aclscope_002_pos.ksh \
+	functional/acl/aclscope/aclscope_003_pos.ksh \
+	functional/acl/aclscope/aclscope_004_pos.ksh \
+	functional/acl/aclscope/aclscope_005_pos.ksh \
+	functional/acl/aclscope/aclscope_006_pos.ksh \
+	functional/acl/aclscope/aclscope_007_pos.ksh \
+	functional/acl/aclscope/aclscope_008_pos.ksh \
+	functional/acl/aclscope/aclscope_009_pos.ksh \
+	functional/acl/aclscope/aclscope_010_pos.ksh \
+	functional/acl/aclscope/aclscope_011_pos.ksh \
+	functional/acl/aclscope/aclscope_013_pos.ksh \
+	functional/acl/aclscope/aclscope_014_pos.ksh \
+	functional/acl/aclscope/aclscope_015_pos.ksh \
+	functional/acl/aclscope/aclscope_016_pos.ksh \
+	functional/acl/aclscope/aclscope_017_neg.ksh \
+	functional/acl/aclscope/aclscope_018_pos.ksh \
+	functional/acl/aclscope/aclscope_019_pos.ksh \
+	functional/acl/aclscope/aclscope_020_pos.ksh \
+	functional/acl/aclscope/cleanup.ksh \
+	functional/acl/aclscope/setup.ksh \
 	functional/acl/off/cleanup.ksh \
 	functional/acl/off/dosmode.ksh \
 	functional/acl/off/posixmode.ksh \
