@@ -515,7 +515,9 @@ ZTS_DATA_FILES = \
 	functional/zstream/lelp-new.dump.bz2 \
 	functional/zstream/lelp-old.dump.bz2 \
 	functional/idmap_mount/idmap_mount.cfg \
-	functional/idmap_mount/idmap_mount_common.kshlib
+	functional/idmap_mount/idmap_mount_common.kshlib \
+	functional/zia/zia.cfg \
+	functional/zia/zia.kshlib
 
 ZTS_SCRIPT_FILES = \
 	functional/acl/off/cleanup.ksh \
@@ -2869,4 +2871,9 @@ ZTS_SCRIPT_FILES = \
 	functional/idmap_mount/idmap_mount_002.ksh \
 	functional/idmap_mount/idmap_mount_003.ksh \
 	functional/idmap_mount/idmap_mount_004.ksh \
-	functional/idmap_mount/idmap_mount_005.ksh
+	functional/idmap_mount/idmap_mount_005.ksh \
+	functional/zia/cleanup.ksh \
+	functional/zia/setup.ksh \
+	functional/zia/zia_props.ksh \
+	functional/zia/zia_raidz_resilver.ksh \
+	functional/zia/zia_write_pipeline.ksh
