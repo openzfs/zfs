@@ -91,6 +91,7 @@ my $tagged_patterns = q(
 	# Unsuffixed programs (or generated of same)
 	cmd/zarcstat.in
 	cmd/zarcsummary
+	cmd/zfs_aclscope_links
 	cmd/dbufstat.in
 	cmd/zilstat.in
 	cmd/zpool/zpool.d/*
