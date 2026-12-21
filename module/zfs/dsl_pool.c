@@ -900,8 +900,8 @@ dsl_pool_sync_done(dsl_pool_t *dp, uint64_t txg)
 		dmu_buf_rele(ds->ds_dbuf, zilog);
 	}
 
-	/* Release whatever is left of this txg's sync dirty reservations. */
-	dsl_pool_sync_unreserve(dp, UINT64_MAX, txg);
+	/* The sync reservations are released by now. */
+	ASSERT0(dp->dp_sync_reserve_pertxg[txg & TXG_MASK]);
 
 	dsl_pool_wrlog_clear(dp, txg);
 
@@ -1084,7 +1084,7 @@ dsl_pool_undirty_space(dsl_pool_t *dp, int64_t space, uint64_t txg)
  * performed by the sync thread itself earlier in this txg's sync.  While
  * active, the reservation creates the same write throttle pressure as
  * regular dirty data.  It is drained as the sync thread actually dirties
- * MOS buffers, and any remainder is released when the txg sync completes.
+ * MOS buffers, and any remainder is released by dsl_pool_sync_unreserve().
  */
 void
 dsl_pool_sync_reserve(dsl_pool_t *dp, uint64_t space, dmu_tx_t *tx)

@@ -3763,11 +3763,19 @@ dsl_scan_async_block_should_pause(dsl_scan_t *scn)
 	 * write throttle.  Pause if this txg has already accumulated too
 	 * much dirty data, including the reservations for DDT/BRT updates
 	 * that have not been applied yet at this point of the sync.
+	 * Once this txg's frees have reserved something, also pause if the
+	 * pool-wide dirty data, including the open txg, gets 3/4 of the way
+	 * between the write throttle start and its maximum, so that the
+	 * frees would not push it beyond.  Other frees reserve nothing, so
+	 * they should not be stopped by the writers.
 	 */
 	dsl_pool_t *dp = scn->scn_dp;
 	uint64_t txg = spa_syncing_txg(dp->dp_spa) & TXG_MASK;
 	if (dp->dp_dirty_pertxg[txg] + dp->dp_sync_reserve_pertxg[txg] >
-	    zfs_dirty_data_max / 2) {
+	    zfs_dirty_data_max / 2 ||
+	    (dp->dp_sync_reserve_pertxg[txg] != 0 &&
+	    dp->dp_dirty_total + dp->dp_sync_reserve_total >
+	    zfs_dirty_data_max * (300 + zfs_delay_min_dirty_percent) / 400)) {
 		return (B_TRUE);
 	}
 
@@ -4087,6 +4095,13 @@ dsl_process_async_destroys(dsl_pool_t *dp, dmu_tx_t *tx)
 		 */
 		ddt_sync(spa, tx->tx_txg);
 		brt_sync(spa, tx->tx_txg);
+
+		/*
+		 * Whatever is left of the reservations made for the frees
+		 * is a misprediction.  Release it now instead of throttling
+		 * the writers for the rest of the sync.
+		 */
+		dsl_pool_sync_unreserve(dp, UINT64_MAX, tx->tx_txg);
 	}
 	if (err != 0)
 		return (err);

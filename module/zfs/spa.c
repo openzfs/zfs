@@ -11302,6 +11302,16 @@ spa_sync_iterate_to_convergence(spa_t *spa, dmu_tx_t *tx)
 
 		brt_sync(spa, txg);
 		ddt_sync(spa, txg);
+
+		/*
+		 * The DDT/BRT updates for this txg's operations are applied
+		 * by now, so whatever is left of their sync reservations is
+		 * a misprediction.  Release it now instead of throttling the
+		 * writers until the end of the sync.  The async frees below
+		 * release their own reservations once they are applied.
+		 */
+		dsl_pool_sync_unreserve(dp, UINT64_MAX, txg);
+
 		dsl_scan_sync(dp, tx);
 		dsl_errorscrub_sync(dp, tx);
 		svr_sync(spa, tx);
