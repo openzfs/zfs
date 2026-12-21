@@ -43,6 +43,7 @@
 /mmap_seek
 /mmap_sync
 /mmap_sync_errno
+/mmap_sync_truncate
 /mmapwrite
 /mmap_write_sync
 /mount_null_source

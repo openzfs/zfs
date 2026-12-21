@@ -4025,6 +4025,22 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	 * was in fact not skipped and should not be counted as if it were.
 	 */
 	wbc->pages_skipped--;
+
+	/*
+	 * A truncate may have shrunk the file while the page was unlocked.
+	 * It sets z_size under the range lock, but drops the page from the
+	 * page cache only after releasing the lock.
+	 */
+	offset = zp->z_size;
+	if (pgoff >= offset) {
+		unlock_page(pp);
+		zfs_rangelock_exit(lr);
+		zfs_exit(zfsvfs, FTAG);
+		return (0);
+	}
+	if (pgoff + pglen > offset)
+		pglen = offset - pgoff;
+
 	set_page_writeback(pp);
 	unlock_page(pp);
 
