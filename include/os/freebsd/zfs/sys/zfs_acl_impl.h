@@ -50,5 +50,21 @@ int zfs_acl_dirscope_gen(struct znode *, uint64_t *);
 int zfs_zaccess_dirscope_status(struct znode *, boolean_t, cred_t *);
 int zfs_zaccess_dirscope_lock(struct znode *, boolean_t, cred_t *);
 int zfs_zaccess_dirscope_setid(struct znode *, cred_t *);
+int zfs_afslock_get(struct znode *, char **, size_t *, cred_t *);
+int zfs_afslock_set(struct znode *, const char *, size_t, cred_t *);
+int zfs_afslock_remove(struct znode *, cred_t *);
+
+/*
+ * AFS's lock right k under aclscope=directory, in a directory's
+ * ZPL_AFS_LOCK system attribute; see zfs_afslock_read().
+ */
+#define	ZFS_AFSLOCK_XATTR	"zfs.afs_lock"
+#define	ZFS_AFSLOCK_MAX		MAX_ACL_ENTRIES
+#define	ZFS_AFSLOCK_USER	1
+#define	ZFS_AFSLOCK_GROUP	2
+#define	ZFS_AFSLOCK_EVERYONE	3
+#define	ZFS_AFSLOCK_ENTRY(t, id)	(((uint64_t)(t) << 32) | (uint32_t)(id))
+#define	ZFS_AFSLOCK_TYPE(e)	((uint32_t)((e) >> 32))
+#define	ZFS_AFSLOCK_ID(e)	((uint32_t)(e))
 
 #endif

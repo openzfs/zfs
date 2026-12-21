@@ -772,6 +772,17 @@ Extended attributes in the user namespace are data: writing one needs the
 right to write the file and its 0200 bit.
 The times, and the DOS attributes an SMB server keeps for Windows, are a
 status, stored with the write right whatever the mode says.
+AFS's lock right k is kept apart from the ACL, as a list of
+.Sy user : Ns Ar uid ,
+.Sy group : Ns Ar gid
+and
+.Sy everyone@
+in the
+.Sy zfs.afs_lock
+extended attribute of a directory's system namespace.
+Whoever may change the directory's ACL may set it, a new directory takes
+its parent's, and it lets the files in the directory be read-locked
+without the write right.
 The owner of a file holds no rights beyond what the ACL grants,
 .Sy owner@
 and

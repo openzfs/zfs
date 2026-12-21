@@ -1495,7 +1495,8 @@ zfs_mkdir(znode_t *dzp, const char *dirname, vattr_t *vap, znode_t **zpp,
 	}
 
 	dmu_tx_hold_sa_create(tx, acl_ids.z_aclp->z_acl_bytes +
-	    ZFS_SA_BASE_ATTR_SIZE);
+	    ZFS_SA_BASE_ATTR_SIZE +
+	    acl_ids.z_afslock_cnt * sizeof (uint64_t));
 
 	error = dmu_tx_assign(tx, DMU_TX_WAIT);
 	if (error) {
@@ -6429,6 +6430,60 @@ zfs_getextattr_impl(struct vop_getextattr_args *ap, boolean_t compat)
 }
 
 /*
+ * The lock right k of a directory under aclscope=directory, as text in
+ * the zfs.afs_lock attribute of the system namespace; see
+ * zfs_afslock_read().  The rights that set the directory's ACL set it,
+ * not the privilege the system namespace asks for otherwise.
+ */
+static boolean_t
+zfs_is_afslock_attr(int attrnamespace, const char *name)
+{
+	return (attrnamespace == EXTATTR_NAMESPACE_SYSTEM &&
+	    strcmp(name, ZFS_AFSLOCK_XATTR) == 0);
+}
+
+static int
+zfs_getextattr_afslock(struct vop_getextattr_args *ap)
+{
+	char	*buf;
+	size_t	len;
+	int	error;
+
+	if ((error = zfs_afslock_get(VTOZ(ap->a_vp), &buf, &len,
+	    ap->a_cred)) != 0)
+		return (error);
+	if (len == 0)
+		return (SET_ERROR(ENOATTR));
+	if (ap->a_size != NULL)
+		*ap->a_size = len;
+	if (ap->a_uio != NULL)
+		error = uiomove(buf, len, ap->a_uio);
+	kmem_free(buf, len);
+	return (error);
+}
+
+static int
+zfs_setextattr_afslock(struct vop_setextattr_args *ap)
+{
+	ssize_t	len;
+	char	*buf;
+	int	error;
+
+	/* extattr_delete_vp()'s fallback for VOP_DELETEEXTATTR() */
+	if (ap->a_uio == NULL)
+		return (zfs_afslock_remove(VTOZ(ap->a_vp), ap->a_cred));
+	len = ap->a_uio->uio_resid;
+	if (len < 0 || len > ZFS_AFSLOCK_MAX * 18)
+		return (SET_ERROR(E2BIG));
+	buf = kmem_alloc(len + 1, KM_SLEEP);
+	error = uiomove(buf, len, ap->a_uio);
+	if (error == 0)
+		error = zfs_afslock_set(VTOZ(ap->a_vp), buf, len, ap->a_cred);
+	kmem_free(buf, len + 1);
+	return (error);
+}
+
+/*
  * Vnode operation to retrieve a named extended attribute.
  */
 static int
@@ -6437,6 +6492,9 @@ zfs_getextattr(struct vop_getextattr_args *ap)
 	znode_t *zp = VTOZ(ap->a_vp);
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 	int error;
+
+	if (zfs_is_afslock_attr(ap->a_attrnamespace, ap->a_name))
+		return (zfs_getextattr_afslock(ap));
 
 	/*
 	 * If the xattr property is off, refuse the request.
@@ -6578,6 +6636,9 @@ zfs_deleteextattr(struct vop_deleteextattr_args *ap)
 	znode_t *zp = VTOZ(ap->a_vp);
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 	int error;
+
+	if (zfs_is_afslock_attr(ap->a_attrnamespace, ap->a_name))
+		return (zfs_afslock_remove(VTOZ(ap->a_vp), ap->a_cred));
 
 	/*
 	 * If the xattr property is off, refuse the request.
@@ -6785,6 +6846,9 @@ zfs_setextattr(struct vop_setextattr_args *ap)
 	znode_t *zp = VTOZ(ap->a_vp);
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 	int error;
+
+	if (zfs_is_afslock_attr(ap->a_attrnamespace, ap->a_name))
+		return (zfs_setextattr_afslock(ap));
 
 	/*
 	 * If the xattr property is off, refuse the request.

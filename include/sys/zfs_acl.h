@@ -177,6 +177,8 @@ typedef struct zfs_acl_ids {
 	uint64_t		z_mode;		/* mode to set on create */
 	zfs_acl_t		*z_aclp;	/* ACL to create with file */
 	struct zfs_fuid_info 	*z_fuidp;	/* for tracking fuids for log */
+	uint64_t		*z_afslock;	/* k list for a new directory */
+	int			z_afslock_cnt;	/* entries in z_afslock */
 } zfs_acl_ids_t;
 
 /*
