@@ -22,6 +22,10 @@ failsafe_user = root
 failsafe = callbacks/zfs_failsafe
 tags = ['functional']
 
+[tests/functional/acl/nfsv4:FreeBSD]
+tests = ['nfsv4_mode_write']
+tags = ['functional', 'acl', 'nfsv4']
+
 [tests/functional/block_cloning:FreeBSD]
 tests = ['block_cloning_copyfilerange_appendonly',
     'block_cloning_copyfilerange_clone',
