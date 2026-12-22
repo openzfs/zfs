@@ -659,6 +659,8 @@ extern int zfs_vdev_standard_sm_blksz;
  */
 extern void vdev_indirect_sync_obsolete(vdev_t *vd, dmu_tx_t *tx);
 extern boolean_t vdev_indirect_should_condense(vdev_t *vd);
+extern int vdev_indirect_remap_impl(vdev_t *vd, uint64_t offset,
+    uint64_t asize, vdev_remap_cb_t func, void *arg);
 extern void spa_condense_indirect_start_sync(vdev_t *vd, dmu_tx_t *tx);
 extern int vdev_obsolete_sm_object(vdev_t *vd, uint64_t *sm_obj);
 extern int vdev_obsolete_counts_are_precise(vdev_t *vd, boolean_t *are_precise);
