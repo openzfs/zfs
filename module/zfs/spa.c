@@ -12242,6 +12242,18 @@ spa_activity_in_progress(spa_t *spa, zpool_wait_activity_t activity,
 
 		*in_progress = ((scanning || finishing) && !paused &&
 		    is_scrub == (activity == ZPOOL_WAIT_SCRUB));
+
+		/*
+		 * An error scrub ('zpool scrub -e') is a scrub too, kept in
+		 * errorscrub_phys rather than scn_phys.  Its end rotates the
+		 * error log in the same txg, so wait for that txg as well.
+		 */
+		if (activity == ZPOOL_WAIT_SCRUB &&
+		    ((dsl_errorscrubbing(spa->spa_dsl_pool) &&
+		    !dsl_errorscrub_is_paused(scn)) ||
+		    (scn->errorscrub_finished_txg != 0 &&
+		    spa_last_synced_txg(spa) < scn->errorscrub_finished_txg)))
+			*in_progress = B_TRUE;
 		break;
 	}
 	case ZPOOL_WAIT_RAIDZ_EXPAND:
