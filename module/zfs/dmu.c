@@ -2754,6 +2754,21 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
 		}
 	}
 
+	if (level == 0 && dn != NULL && dn->dn_storage_copies != 0 &&
+	    (wp & WP_SPILL) == 0)
+		copies = dn->dn_storage_copies;
+
+	/*
+	 * The MOS counts its space as metadata, compressed size equal
+	 * to uncompressed, see dsl_pool_mos_diduse_space().  A data
+	 * object in the MOS, as the clonedup table keeps, is written
+	 * as it is.
+	 */
+	if (!ismd && os == dmu_objset_pool(os)->dp_meta_objset) {
+		compress = ZIO_COMPRESS_OFF;
+		nopwrite = B_FALSE;
+	}
+
 	zp->zp_compress = compress;
 	zp->zp_complevel = complevel;
 	zp->zp_checksum = checksum;

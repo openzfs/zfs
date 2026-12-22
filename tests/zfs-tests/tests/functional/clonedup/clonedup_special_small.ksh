@@ -82,7 +82,8 @@ function special_vdev
 function special_pool
 {
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
-	log_must zpool create -f -o feature@clonedup=enabled \
+	log_must zpool create -f -o clonedup_table=$CD_TABLE \
+	    -o feature@clonedup=enabled \
 	    -O recordsize=128k -O compression=off $TESTPOOL \
 	    ${disks[0]} special ${disks[1]}
 	log_must zfs create -o special_small_blocks=0 $TESTPOOL/plain

@@ -24,6 +24,7 @@
 #include <sys/zthr.h>
 #include <sys/wmsum.h>
 #include <sys/txg.h>
+#include <sys/btree.h>
 
 #ifdef	__cplusplus
 extern "C" {
@@ -73,9 +74,25 @@ typedef struct dsl_clonedup_phys {
 	uint64_t dclp_planned_entries;	/* 2*A + B of the pre-pass */
 	uint64_t dclp_filter_seen;	/* blocks the pre-pass saw */
 	uint64_t dclp_keep_pct;		/* percent the filter kept */
+	/* A at the run's setup, see dsl_clonedup_run_setup() */
+	uint64_t dclp_alloc;
+	uint64_t dclp_new_bytes;	/* n, the window's dsize */
+	uint64_t dclp_freed_dsize;	/* f, the applies' frees */
+	uint64_t dclp_tflags;		/* DCLP_TF_* */
 } dsl_clonedup_phys_t;
 
+/* dclp_tflags: the table's state of a run, kept for a restart */
+#define	DCLP_TF_NFINAL		0x01	/* dclp_new_bytes is final */
+#define	DCLP_TF_DUE		0x02	/* the prune is due */
+#define	DCLP_TF_RIDING		0x04	/* it rides the match walk */
+#define	DCLP_TF_COUNTED		0x08	/* the run counted its keys */
+#define	DCLP_TF_MERGED		0x10	/* the prune's MERGE ended */
+#define	DCLP_TF_HELD		0x20	/* a TABLE held its range */
+
 #define	DSL_CLONEDUP_PHYS_VERSION	1
+
+/* most partitions a run splits its key space into, as a shift */
+#define	DCL_MAX_PARTITION_SHIFT	32
 #define	DSL_CLONEDUP_PHYS_NUMINTS \
 	(sizeof (dsl_clonedup_phys_t) / sizeof (uint64_t))
 
@@ -93,6 +110,14 @@ typedef struct dsl_clonedup_phys {
 	DCE_PROP_FIELD(32, SPA_COMPRESSBITS) | \
 	DCE_PROP_FIELD(40, 8) | DCE_PROP_FIELD(63, 1))
 #define	DCE_PROP_SET_NDVAS(p, x)	BF64_SET((p), 48, 2, x)
+
+/*
+ * dce_lboff and dcs_lboff hold BP_GET_BIRTH() less the physical
+ * birth.  zfs rewrite -P makes it negative.  A difference that does
+ * not fit above INT32_MIN is stored as DCE_LBOFF_NONE, and such a
+ * block gets no entry in the clonedup table.
+ */
+#define	DCE_LBOFF_NONE		INT32_MIN
 
 /* dce_flags and dcs_flags */
 #define	DCE_F_SNAPHELD		0x01	/* held by a snapshot */
@@ -116,10 +141,10 @@ typedef struct dsl_clonedup_src {
 	uint64_t	dcs_objset;
 	uint64_t	dcs_object;
 	uint64_t	dcs_blkid;
-	uint32_t	dcs_blkszsec;
+	uint16_t	dcs_blkszsec;
 	uint8_t		dcs_dntype;
 	uint8_t		dcs_flags;
-	uint16_t	dcs_pad;
+	int32_t		dcs_lboff;	/* see DCE_LBOFF_NONE */
 } dsl_clonedup_src_t;
 
 /*
@@ -136,10 +161,10 @@ typedef struct dsl_clonedup_entry {
 	uint64_t	dce_objset;
 	uint64_t	dce_object;
 	uint64_t	dce_blkid;
-	uint32_t	dce_blkszsec;
+	uint16_t	dce_blkszsec;
 	uint8_t		dce_dntype;
 	uint8_t		dce_flags;
-	uint16_t	dce_pad;
+	int32_t		dce_lboff;	/* see DCE_LBOFF_NONE */
 	/*
 	 * Group source.  In the index only a group's first entry
 	 * holds it; in the apply tree every entry holds its own copy.
@@ -151,6 +176,8 @@ struct zfs_clonedup_dst;
 struct zfs_clonedup_spin;
 struct dsl_dataset;
 struct dsl_dir;
+struct dsl_clonedup_tbl;
+struct dsl_clonedup_rctx;
 
 /* counters exported as the kstat zfs/<pool>/clonedup */
 typedef enum dsl_clonedup_kstat_id {
@@ -182,8 +209,61 @@ typedef enum dsl_clonedup_kstat_id {
 	DCK_FILTER_DROPPED,	/* blocks the filter kept out */
 	DCK_FILTER_BYTES,	/* bytes of the filters runs took */
 	DCK_RECV_RUNS,		/* passes run by zfs receive -k */
+	DCK_TABLE_WALKS,	/* walks the table hook ran in */
+	DCK_TABLE_LOADED,	/* table entries read into a run */
+	DCK_TABLE_ADDED,	/* entries a run added */
+	DCK_TABLE_DROPPED,	/* entries a run dropped */
+	DCK_TABLE_REHOME_SET,	/* entries given the re-home bit */
+	DCK_TABLE_REHOME_MOVED,	/* entries moved by the bit */
+	DCK_TABLE_SPILLED,	/* places kept for entries to add */
+	DCK_TABLE_NO_ENTRY,	/* blocks no entry can hold */
+	DCK_TABLE_BYTES,	/* table bytes written */
+	DCK_TABLE_SYNC_MAX_US,	/* longest table write sync task */
+	DCK_TABLE_DAMAGED,	/* table blocks a reader skipped */
+	DCK_TABLE_ABANDONED,	/* sub-tables a reader gave up */
+	DCK_TABLE_FREED,	/* retired table objects freed */
+	DCK_TABLE_STUCK,	/* objects a free could not read */
+	DCK_TABLE_LOOKUPS,	/* point lookups by sends, receives */
+	DCK_TABLE_COPIES,	/* in-core copies sends loaded */
+	DCK_TABLE_SEND_BYTES,	/* table bytes sends read */
+	DCK_TABLE_RECV_BYTES,	/* table bytes receive -K read */
+	DCK_TABLE_APPENDS,	/* receive writes installed */
+	DCK_TABLE_APPEND_LOST,	/* receive writes dropped */
+	DCK_TABLE_APPEND_RUN_LOST, /* of those, behind a run */
+	DCK_TABLE_MERGES,	/* adjacent log batches joined */
+	DCK_TABLE_FOLDS,	/* ranges the log folded into */
+	DCK_TABLE_REWRITES,	/* bases the zthr rewrote */
+	DCK_TABLE_BG_MERGES,	/* log batches the zthr joined */
+	DCK_TABLE_BEHIND,	/* runs that left it behind */
+	DCK_FULL_WALKS,		/* walks a run began at txg 0 */
+	DCK_TABLE_MATCHES,	/* groups LOOKUP gave a source */
+	DCK_TABLE_MATCH_STALE,	/* entries a resolve found stale */
+	DCK_TABLE_PRUNES_DEFERRED, /* prunes that waited */
+	DCK_SPILL_BYTES,	/* bytes walks wrote to spills */
+	DCK_SPILL_PASSES,	/* merge passes over a spill */
+	DCK_SPILL_STALE,	/* spill sources a check refused */
+	DCK_TABLE_TAKEOVERS,	/* records put on the takeover list */
+	DCK_TABLE_TAKEOVERS_DROPPED, /* records dropped, not cloned */
+	DCK_TABLE_CHURN,	/* churn_freed after the last run */
+	DCK_SEND_HINTS,		/* DRR_WRITE records with a hint */
+	DCK_SEND_HINT_SKIPS,	/* entries that gave no hint */
+	DCK_SEND_NO_TABLE,	/* sends the cap left no table */
+	DCK_RECV_WAITS,		/* clone batches that waited */
+	DCK_RECV_HINT_BAD,	/* hints the checks dropped */
+	DCK_RECV_HINT_LOST,	/* hints over the memory cap */
+	DCK_RECV_ENTRY_LOST,	/* table entries over the cap */
+	DCK_RECV_HINT_CLONES,	/* blocks cloned from a hint */
+	DCK_RECV_TABLE_CLONES,	/* blocks cloned from the table */
+	DCK_RECV_MISS_NONE,	/* -K: no entry */
+	DCK_RECV_MISS_HEADONLY,	/* -K: no snapshot holds it */
+	DCK_RECV_MISS_DEAD,	/* the named place is gone */
+	DCK_RECV_MISS_REJECTED,	/* checks or the batch refused */
+	DCK_RECV_MISS_WAIT,	/* the wait for a txg ended */
+	DCK_RECV_MISS_UNRESOLVED, /* a hint's snapshot not found */
 	DCK_NUM
 } dsl_clonedup_kstat_id_t;
+
+#define	DCL_BUMP(dcl, id, n)	wmsum_add(&(dcl)->dcl_wsums[id], (n))
 
 /* where a block lives, for the apply's debug lines */
 typedef struct dsl_clonedup_loc {
@@ -220,6 +300,7 @@ typedef struct dsl_clonedup_pend {
 	boolean_t	dcp_held;	/* covered by a tx hold */
 	uint_t		dcp_waits;	/* verify lock waits */
 	boolean_t	dcp_src_punch;	/* punch the source if zero */
+	uint64_t	dcp_fsize;	/* f's bytes if it applies */
 } dsl_clonedup_pend_t;
 
 /*
@@ -354,9 +435,35 @@ typedef struct dsl_clonedup {
 	uint64_t	dcl_nrepeat;
 	/* groups of two entries or more with a phase two source */
 	uint64_t	dcl_nnext;
+	/* groups, and groups of two entries or more, in the index */
+	uint64_t	dcl_ngroups;
+	uint64_t	dcl_nmulti;
+	/* the largest group measured, see dsl_clonedup_big_group() */
+	uint64_t	dcl_big_key;
+	uint64_t	dcl_big_bytes;
+	/* the walk must end for a count, see dsl_clonedup_cuts() */
+	boolean_t	dcl_cut;
+	/* MATCH is the spill walk, or waits for its runs */
+	boolean_t	dcl_spill_walk;
+	/* the zthr prepares the spill walk, which has not started */
+	boolean_t	dcl_spill_prep;
+	/* a restart counts again and keeps its partitions */
+	boolean_t	dcl_recount;
 	uint64_t	dcl_mem_peak;	/* DCK_MEM_PEAK */
 	uint64_t	dcl_splits;
 	dsl_clonedup_filter_t *dcl_filter;
+	/*
+	 * The walk that sums n: S, the blocks the BRT shares, by
+	 * DVA[0], the bytes its leaves take in the cap, the sum so
+	 * far without S, and the BRT lookups.  The scan's thread
+	 * only.
+	 */
+	zfs_btree_t	dcl_nsum;
+	uint64_t	dcl_nsum_bytes;
+	uint64_t	dcl_nsum_n;
+	uint64_t	dcl_nsum_lookups;
+	/* the BRT lookups of the run's applies for f */
+	uint64_t	dcl_flookups;
 
 	/* a receive-time pass owns the index while these are set */
 	objset_t	*dcl_recv_os;
@@ -430,6 +537,11 @@ typedef struct dsl_clonedup {
 	kstat_named_t	dcl_kstat[DCK_NUM];
 	wmsum_t		dcl_wsums[DCK_NUM];
 	uint32_t	dcl_dbg_left;	/* dbgmsg lines left in run */
+
+	/* the clonedup table, see dsl_clonedup_table.c */
+	struct dsl_clonedup_tbl *dcl_tbl;
+	/* a receive pass's hints and additions, while it runs */
+	struct dsl_clonedup_rctx *dcl_recv_cd;
 } dsl_clonedup_t;
 
 /* outcome of one destination block */
@@ -551,6 +663,12 @@ uint64_t dsl_clonedup_space_towrite(struct dsl_dir *dd,
     uint64_t *growthp);
 uint64_t dsl_clonedup_last_txg(struct dsl_pool *dp);
 void dsl_clonedup_walk_resumed(struct dsl_pool *dp);
+boolean_t dsl_clonedup_walk_hold(dsl_clonedup_t *dcl);
+boolean_t dsl_clonedup_walk_cut(dsl_clonedup_t *dcl);
+void dsl_clonedup_walk_begins(dsl_clonedup_t *dcl, uint64_t min_txg);
+uint64_t dsl_clonedup_walk_stat(dsl_clonedup_t *dcl);
+boolean_t dsl_clonedup_src_better(const dsl_clonedup_src_t *a,
+    const dsl_clonedup_src_t *b);
 void dsl_clonedup_sync_state(dsl_clonedup_t *dcl, dmu_tx_t *tx);
 void dsl_clonedup_note_scrub(dsl_clonedup_t *dcl,
     const struct dsl_scan_phys *sp);
@@ -561,6 +679,8 @@ void dsl_clonedup_run_setup(dsl_clonedup_t *dcl, uint64_t flags,
 dsl_clonedup_filter_t *dsl_clonedup_filter_prepare(
     struct dsl_pool *dp, uint64_t flags);
 void dsl_clonedup_filter_free(dsl_clonedup_filter_t *f);
+dsl_clonedup_filter_t *dsl_clonedup_count_filter(
+    dsl_clonedup_t *dcl);
 void dsl_clonedup_run_done(dsl_clonedup_t *dcl, boolean_t complete,
     boolean_t restart, dmu_tx_t *tx);
 boolean_t dsl_clonedup_bp_eligible(spa_t *spa, const blkptr_t *bp,
@@ -570,6 +690,14 @@ boolean_t dsl_clonedup_bp_removing(spa_t *spa, const blkptr_t *bp);
 boolean_t dsl_clonedup_wanted(dsl_clonedup_t *dcl,
     const blkptr_t *bp);
 boolean_t dsl_clonedup_counting(dsl_clonedup_t *dcl);
+boolean_t dsl_clonedup_sums_n(dsl_clonedup_t *dcl);
+boolean_t dsl_clonedup_attach(dsl_clonedup_t *dcl, uint64_t key,
+    uint64_t prop, const dsl_clonedup_src_t *cand);
+void dsl_clonedup_n_visit(dsl_clonedup_t *dcl, const blkptr_t *bp);
+uint64_t dsl_clonedup_bt_nodes(const zfs_btree_t *bt,
+    const zfs_btree_index_t *where);
+uint_t dsl_clonedup_batch_max(dsl_clonedup_t *dcl);
+uint64_t dsl_clonedup_hold_mem(uint_t epbs, uint64_t lo, uint64_t hi);
 void dsl_clonedup_visit(dsl_clonedup_t *dcl, const blkptr_t *bp,
     const zbookmark_phys_t *zb, const struct dnode_phys *dnp,
     uint8_t flags);
@@ -592,12 +720,18 @@ int dsl_clonedup_lock_wait(dsl_clonedup_t *dcl,
 boolean_t dsl_clonedup_tx_late(dmu_tx_t *tx, const blkptr_t *bp,
     boolean_t *closedp);
 int dsl_clonedup_src_held(struct dsl_pool *dp, uint64_t dsobj);
+boolean_t dsl_clonedup_copies_kept(dsl_clonedup_t *dcl,
+    const blkptr_t *sbp, const blkptr_t *dbp);
+void dsl_clonedup_index_drop(dsl_clonedup_t *dcl,
+    dsl_clonedup_entry_t *e);
 boolean_t dsl_clonedup_walk_unchanged(struct dsl_dataset *ds);
 int dsl_clonedup_src_in_range(objset_t *os, uint64_t object,
     uint64_t blkid, uint64_t blksz);
 int dsl_clonedup_recv(struct dsl_pool *dp, struct dsl_dataset *ds,
-    uint64_t *clonedp, uint64_t *savedp, uint64_t *skipp);
+    struct dsl_clonedup_rctx *rc, uint64_t fromobj, uint64_t *clonedp,
+    uint64_t *savedp, uint64_t *skipp);
 boolean_t dsl_clonedup_recv_active(struct dsl_pool *dp);
+boolean_t dsl_clonedup_loading(dsl_clonedup_t *dcl);
 dsl_clonedup_next_t dsl_clonedup_partition_done(dsl_clonedup_t *dcl,
     uint64_t *min_txgp, dmu_tx_t *tx);
 dsl_clonedup_t *dsl_clonedup_yield_begin(spa_t *spa);

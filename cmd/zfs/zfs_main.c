@@ -300,10 +300,10 @@ get_usage(zfs_help_t idx)
 	case HELP_PROMOTE:
 		return ("\tpromote <clone-filesystem>\n");
 	case HELP_RECEIVE:
-		return ("\treceive [-vMnsFhu] [-k] "
+		return ("\treceive [-vMnsFhu] [-k|-K] "
 		    "[-o <property>=<value>] ... [-x <property>] ...\n"
 		    "\t    <filesystem|volume|snapshot>\n"
-		    "\treceive [-vMnsFhu] [-k] "
+		    "\treceive [-vMnsFhu] [-k|-K] "
 		    "[-o <property>=<value>] ... "
 		    "[-x <property>] ... \n"
 		    "\t    [-d | -e] <filesystem>\n"
@@ -5179,7 +5179,7 @@ zfs_do_receive(int argc, char **argv)
 		nomem();
 
 	/* check options */
-	while ((c = getopt(argc, argv, ":o:x:dehMnuvFsAck")) != -1) {
+	while ((c = getopt(argc, argv, ":o:x:dehMnuvFsAckK")) != -1) {
 		switch (c) {
 		case 'o':
 			if (!parseprop(props, optarg)) {
@@ -5239,7 +5239,23 @@ zfs_do_receive(int argc, char **argv)
 			flags.heal = B_TRUE;
 			break;
 		case 'k':
+			if (flags.clonedup_match) {
+				(void) fprintf(stderr, "invalid "
+				    "option combination: -k and -K "
+				    "are mutually exclusive\n");
+				usage(B_FALSE);
+			}
 			flags.clonedup = B_TRUE;
+			break;
+		case 'K':
+			if (flags.clonedup && !flags.clonedup_match) {
+				(void) fprintf(stderr, "invalid "
+				    "option combination: -k and -K "
+				    "are mutually exclusive\n");
+				usage(B_FALSE);
+			}
+			flags.clonedup = B_TRUE;
+			flags.clonedup_match = B_TRUE;
 			break;
 		case ':':
 			(void) fprintf(stderr, "missing argument for "
@@ -5262,7 +5278,8 @@ zfs_do_receive(int argc, char **argv)
 
 	if (flags.clonedup && flags.heal) {
 		(void) fprintf(stderr, "invalid option combination: "
-		    "-k cannot be used with -c\n");
+		    "-%c cannot be used with -c\n",
+		    flags.clonedup_match ? 'K' : 'k');
 		usage(B_FALSE);
 	}
 

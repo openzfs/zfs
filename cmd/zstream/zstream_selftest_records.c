@@ -239,9 +239,80 @@ clone_byteswap(void)
 		errx(1, "two swaps did not restore the record");
 }
 
+static void
+good_hint(struct drr_write *w)
+{
+	memset(w, 0, sizeof (*w));
+	w->drr_object = 5;
+	w->drr_offset = 4 * 131072;
+	w->drr_logical_size = 131072;
+	w->drr_toguid = 0x1111;
+	w->drr_flags = DRR_WRITE_HINT;
+	w->drr_hint_refguid = 0x2222;
+	w->drr_hint_refobject = 9;
+	w->drr_hint_refoffset = 7 * 131072;
+}
+
+static void
+hint_check(void)
+{
+	char errbuf[RECV_CHECK_ERRBUFLEN];
+	struct drr_write w;
+
+	good_hint(&w);
+	if (recv_check_drr_write_hint(&w, errbuf,
+	    sizeof (errbuf)) != 0)
+		errx(1, "a good hint failed: %s", errbuf);
+	good_hint(&w);
+	w.drr_hint_refguid = 0;
+	if (recv_check_drr_write_hint(&w, NULL, 0) != EINVAL)
+		errx(1, "a hint with no guid passed");
+	good_hint(&w);
+	w.drr_hint_refguid = w.drr_toguid;
+	if (recv_check_drr_write_hint(&w, NULL, 0) != EINVAL)
+		errx(1, "a hint at its own stream passed");
+	good_hint(&w);
+	w.drr_hint_refoffset += 512;
+	if (recv_check_drr_write_hint(&w, NULL, 0) != EINVAL)
+		errx(1, "a misaligned hint passed");
+	good_hint(&w);
+	w.drr_hint_refobject = 0;
+	if (recv_check_drr_write_hint(&w, NULL, 0) == 0)
+		errx(1, "a hint at object 0 passed");
+}
+
+static void
+hint_byteswap(void)
+{
+	dmu_replay_record_t drr, orig;
+	struct drr_write *w = &drr.drr_u.drr_write;
+	const struct drr_write *o = &orig.drr_u.drr_write;
+
+	memset(&drr, 0, sizeof (drr));
+	drr.drr_type = DRR_WRITE;
+	good_hint(w);
+	w->drr_hint_refguid = 0x4142434445464748ULL;
+	w->drr_hint_refobject = 0x5152535455565758ULL;
+	w->drr_hint_refoffset = 0x6162636465666768ULL;
+	orig = drr;
+
+	byteswap_record(&drr, DRR_WRITE);
+	if (w->drr_hint_refguid != BSWAP_64(o->drr_hint_refguid) ||
+	    w->drr_hint_refobject !=
+	    BSWAP_64(o->drr_hint_refobject) ||
+	    w->drr_hint_refoffset != BSWAP_64(o->drr_hint_refoffset))
+		errx(1, "one swap did not reverse the hint");
+	byteswap_record(&drr, DRR_WRITE);
+	if (memcmp(&drr.drr_u.drr_write, &orig.drr_u.drr_write,
+	    sizeof (struct drr_write)) != 0)
+		errx(1, "two swaps did not restore the hint");
+}
+
 const test_case_t selftest_records_cases[] = {
 	{ "clone_check_accepts",	clone_check_accepts },
 	{ "clone_check_rejects",	clone_check_rejects },
 	{ "clone_byteswap",		clone_byteswap },
+	{ "hint_check",			hint_check },
+	{ "hint_byteswap",		hint_byteswap },
 	{ NULL,				NULL },
 };

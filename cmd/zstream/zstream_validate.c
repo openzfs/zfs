@@ -147,6 +147,14 @@ chain_validate_records(void *item_in, void *context_in)
 		err = recv_check_drr_write(drrw, NULL, is_raw,
 		    context->featureflags, errbuf, sizeof (errbuf));
 		validate_fail(err, errbuf);
+		/* a receive drops a bad hint, so this only warns */
+		if ((drrw->drr_flags & DRR_WRITE_HINT) &&
+		    recv_check_drr_write_hint(drrw, errbuf,
+		    sizeof (errbuf)) != 0) {
+			warnx("warning - offset %llu: %s",
+			    (u_longlong_t)item->dp_stream_offset,
+			    errbuf);
+		}
 		break;
 
 	case DRR_WRITE_EMBEDDED:

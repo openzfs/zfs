@@ -28,6 +28,11 @@ typeset CD_VDEV=${CD_VDEV:-""}
 # its own minimum, so take a subset here rather than starving it.
 typeset -i CD_NDISKS=${CD_NDISKS:-0}
 
+# Set CD_TABLE to a clonedup_table value to build the group's pools
+# with it.  The tests of the clonedup table set their own value, and
+# every other test runs with the table off.
+typeset CD_TABLE=${CD_TABLE:-off}
+
 # The pid of a command clonedup_bounded gave up on, see there.
 typeset CD_WEDGED_PID=""
 
@@ -71,6 +76,8 @@ function clonedup_pool_create
 	    defaults="-O recordsize=128k"
 	[[ " $* " == *" compression="* ]] ||
 	    defaults="$defaults -O compression=off"
+	[[ " $* " == *" clonedup_table="* ]] ||
+	    defaults="$defaults -o clonedup_table=$CD_TABLE"
 	log_must zpool create -f -o feature@clonedup=enabled \
 	    $defaults "$@" $TESTPOOL $CD_VDEV $pooldisks
 
@@ -538,6 +545,54 @@ function clonedup_kstat_gt # name value
 	log_must [ "$got" -gt "$2" ]
 }
 
+# The walk counters index_walks, full_walks, match_walks, count_walks
+# and table_walks, in that order, on one line.
+function clonedup_walks
+{
+	typeset n out=""
+
+	for n in index full match count table; do
+		out="$out${out:+ }$(clonedup_kstat ${n}_walks)"
+	done
+	print -r -- "$out"
+}
+
+#
+# Assert how far each walk counter moved since before, a line
+# clonedup_walks printed.  One want for each counter, in its order:
+# a count it moved by, a count with a + after it that it moved by at
+# least, or - for any.
+#
+function clonedup_walks_moved # before index full match count table
+{
+	typeset -a b=($1) now=($(clonedup_walks))
+	typeset -a want=($2 $3 $4 $5 $6)
+	typeset -a name=(index full match count table)
+	typeset -i i d
+
+	(( ${#b[@]} == 5 && ${#now[@]} == 5 && ${#want[@]} == 5 )) ||
+	    log_fail "walk counters: '$1' '${now[*]}' '${want[*]}'"
+	clonedup_assert_counts "${b[@]}" "${now[@]}"
+	for ((i = 0; i < 5; i++)); do
+		d=$((now[i] - b[i]))
+		log_note "${name[i]}_walks moved by $d," \
+		    "want ${want[i]}"
+		case ${want[i]} in
+		-)
+			;;
+		+([0-9])+)
+			log_must [ $d -ge ${want[i]%+} ]
+			;;
+		+([0-9]))
+			log_must [ $d -eq ${want[i]} ]
+			;;
+		*)
+			log_fail "bad want '${want[i]}'"
+			;;
+		esac
+	done
+}
+
 # CD_BLOCKS distinct blocks that compress well, on stdout.
 function clonedup_compressible
 {
@@ -716,4 +771,132 @@ function clonedup_wait_dbgmsg # pattern mark [secs]
 		    "in $secs seconds"
 		sleep 0.1
 	done
+}
+
+#
+# A field of the clonedup table's root, by the name zdb prints it
+# under the pool directory's org.openzfs:clonedup_table entry.
+# Prints nothing when the pool has no table.
+#
+function clonedup_table_field # field
+{
+	typeset out i
+
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	for ((i = 0; i < 5; i++)); do
+		out=$(zdb -dddd $TESTPOOL 1 2>/dev/null) && break
+		sleep 1
+	done
+	print -r -- "$out" | awk -v f="$1" '
+	    /org.openzfs:clonedup_table = / { rec = 1; next }
+	    rec && /^\t\t\tlineage / { next }
+	    rec && /^\t\t\t[a-z_]+ = / {
+		if ($1 == f) { print $3; exit }
+		next
+	    }
+	    rec { exit }'
+}
+
+# Assert a field of the clonedup table's root has a value.
+function clonedup_table_is # field value
+{
+	typeset got=$(clonedup_table_field $1)
+
+	log_note "clonedup table $1 = '$got' (want '$2')"
+	[[ -n $got ]] || log_fail "zdb shows no clonedup table $1"
+	log_must [ "$got" = "$2" ]
+}
+
+# Whether the pool directory names a clonedup table.
+function clonedup_table_exists
+{
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	zdb -dddd $TESTPOOL 1 2>/dev/null |
+	    grep -q 'org.openzfs:clonedup_table = '
+}
+
+#
+# The index_from and the flags of a dataset's lineage, as
+# "from flags", from the last dictionary record that names it.
+# Prints nothing when the dictionary has none.
+#
+function clonedup_table_lineage # dataset
+{
+	typeset obj=$(zfs get -Hpo value objsetid $1)
+
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	zdb -dddd $TESTPOOL 1 2>/dev/null | awk -v h="$obj" '
+	    /^\t\t\tlineage [0-9]+ = head / && $5 == h {
+		r = $9 " " $11
+	    }
+	    END { if (r != "") print r }'
+}
+
+#
+# The segment object of a sub-table's base level in the first range,
+# from zdb's range lines.  sub is shared or unshared.
+#
+function clonedup_table_segment # sub
+{
+	zpool sync $TESTPOOL >/dev/null 2>&1
+	zdb -ddddd $TESTPOOL 1 2>/dev/null | awk -v s="$1" '
+	    $1 == s && $3 == "base" {
+		split($4, o, "/"); print o[1]; exit
+	    }'
+}
+
+# Wait up to secs seconds for a field of the table's root to read
+# value, syncing between looks.
+function clonedup_table_wait # field value [secs]
+{
+	typeset -i i secs=${3:-60}
+
+	for ((i = 0; i < secs; i++)); do
+		[[ $(clonedup_table_field $1) == "$2" ]] && return 0
+		sleep 1
+	done
+	log_fail "clonedup table $1 never reached $2"
+}
+
+# Wait up to secs seconds for the running clonedup to reach a phase,
+# by the name zpool status -j gives it.
+function clonedup_wait_phase # phase [secs]
+{
+	typeset -i i secs=${2:-60}
+
+	for ((i = 0; i < secs * 10; i++)); do
+		[[ $(clonedup_jstat clonedup_phase) == "$1" ]] &&
+		    return 0
+		sleep 0.1
+	done
+	log_fail "clonedup never reached phase $1"
+}
+
+#
+# Give the pool a clonedup table that names the blocks of a file in a
+# snapshot.  $TESTPOOL/src holds the file and a byte copy, src@s holds
+# both, and a run records the pair.  A third copy goes into a dataset
+# whose stream ends up in the file stream, and the dataset goes, so
+# the snapshot holds the only other copy on the pool.
+#
+function clonedup_table_seed # stream [count] [bs]
+{
+	typeset stream=$1
+	typeset -i count=${2:-$CD_BLOCKS} bs=${3:-$CD_BS}
+
+	log_must zfs create -o recordsize=$bs $TESTPOOL/src
+	clonedup_write /$TESTPOOL/src/a $count $bs
+	log_must dd if=/$TESTPOOL/src/a of=/$TESTPOOL/src/b bs=$bs \
+	    status=none
+	clonedup_sync
+	log_must zfs snapshot $TESTPOOL/src@s
+	clonedup_run
+	clonedup_table_is shared_entries $count
+	log_must zfs create -o recordsize=$bs $TESTPOOL/out
+	log_must dd if=/$TESTPOOL/src/a of=/$TESTPOOL/out/c bs=$bs \
+	    status=none
+	clonedup_sync
+	log_must zfs snapshot $TESTPOOL/out@1
+	log_must eval "zfs send $TESTPOOL/out@1 > $stream"
+	log_must zfs destroy -r $TESTPOOL/out
 }

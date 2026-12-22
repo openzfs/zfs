@@ -3269,6 +3269,8 @@ spa_scan_get_stats(spa_t *spa, pool_scan_stat_t *ps)
 		ps->pss_clonedup_apply_total = dcl->dcl_apply_total;
 		ps->pss_clonedup_apply_done =
 		    dcl->dcl_apply_total - left;
+		ps->pss_clonedup_walk = dcl->dcl_recv_saved != NULL ?
+		    0 : dsl_clonedup_walk_stat(dcl);
 		mutex_exit(&dcl->dcl_lock);
 	}
 
