@@ -47,7 +47,7 @@ log_must file_write -b 1048576 -c 100 -o create -d 0 \
     -f "$(get_prop mountpoint "$TESTPOOL")/bigfile"
 
 log_must zpool export "$TESTPOOL"
-log_must zhack -d "$VDEV_DIR" scrub -v "$TESTPOOL"
+log_must zhack -d "$VDEV_DIR" scrub "$TESTPOOL"
 log_must zpool import -d "$VDEV_DIR" "$TESTPOOL"
 
 log_pass "Verify zhack scrub works"
