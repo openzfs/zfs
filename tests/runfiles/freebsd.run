@@ -43,6 +43,12 @@ post =
 tests = ['zpool_labelclear_cache_4k']
 tags = ['functional', 'cli_root', 'zpool_labelclear']
 
+[tests/functional/clonedup:FreeBSD]
+tests = ['clonedup_zvol_excl']
+pre =
+post =
+tags = ['functional', 'clonedup']
+
 [tests/functional/pam:FreeBSD]
 tests = ['pam_basic', 'pam_change_unmounted', 'pam_mount_recursively',
     'pam_nounmount', 'pam_recursive', 'pam_short_password']

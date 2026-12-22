@@ -1802,6 +1802,11 @@ ZTS_SCRIPT_FILES = \
 	functional/clonedup/clonedup_verify_self_heal.ksh \
 	functional/clonedup/clonedup_yield_send.ksh \
 	functional/clonedup/clonedup_yield_timeout.ksh \
+	functional/clonedup/clonedup_zvol_dst.ksh \
+	functional/clonedup/clonedup_zvol_excl.ksh \
+	functional/clonedup/clonedup_zvol_open_yield.ksh \
+	functional/clonedup/clonedup_zvol_skips.ksh \
+	functional/clonedup/clonedup_zvol_verify_stale.ksh \
 	functional/dedup/cleanup.ksh \
 	functional/dedup/setup.ksh \
 	functional/dedup/dedup_bclone.ksh \
