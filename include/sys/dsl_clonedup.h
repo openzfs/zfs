@@ -160,6 +160,7 @@ typedef enum dsl_clonedup_kstat_id {
 	DCK_VERIFY_LOCK_WAITS,	/* waits for a lock holder */
 	DCK_SIBLING_WAITS,	/* waits for another worker */
 	DCK_CLONES,		/* blocks redirected to a survivor */
+	DCK_PUNCHED,		/* all-zero blocks turned to holes */
 	DCK_YIELDS,		/* yield requests that found a hold */
 	DCK_YIELD_WAITS,	/* holds delayed by a yield */
 	DCK_INDEX_WALKS,
@@ -201,13 +202,16 @@ typedef struct dsl_clonedup_pend {
 	struct abd	*dcp_dabd;
 	int		dcp_serr;
 	int		dcp_derr;
+	int		dcp_cerr;	/* a clone's refusal */
 	boolean_t	dcp_sowner;	/* issued the source read */
 	boolean_t	dcp_locked;	/* read by this pass */
+	boolean_t	dcp_punch;
 	boolean_t	dcp_trusted;	/* checksums prove equality */
 	boolean_t	dcp_drop;	/* done, or failed */
 	boolean_t	dcp_retry;	/* clone lock was taken */
 	boolean_t	dcp_held;	/* covered by a tx hold */
 	uint_t		dcp_waits;	/* verify lock waits */
+	boolean_t	dcp_src_punch;	/* punch the source if zero */
 } dsl_clonedup_pend_t;
 
 /*
@@ -246,6 +250,19 @@ typedef struct dsl_clonedup_want {
 	int64_t		dcy_lease;	/* wanted until */
 } dsl_clonedup_want_t;
 
+/*
+ * The checksum of dcz_size zero bytes under one checksum function
+ * and byte order.  A dcz_size of 0 marks an unused slot.
+ */
+typedef struct dsl_clonedup_zcksum {
+	zio_cksum_t	dcz_cksum;
+	uint64_t	dcz_size;
+	uint8_t		dcz_func;
+	uint8_t		dcz_bswap;
+} dsl_clonedup_zcksum_t;
+
+#define	DCL_ZCKSUM_SLOTS	8
+
 typedef struct dsl_clonedup_worker {
 	dsl_clonedup_batch_t dcw_batch;
 	struct zfs_clonedup_dst *dcw_dst; /* cached destination */
@@ -280,6 +297,9 @@ typedef struct dsl_clonedup_worker {
 	uint64_t	dcw_dscache_txg;
 	boolean_t	dcw_dscache_ready;
 	uint64_t	dcw_gen;	/* dcl_gen it serves */
+	/* zero checksums, the oldest replaced first */
+	dsl_clonedup_zcksum_t dcw_zcksum[DCL_ZCKSUM_SLOTS];
+	uint_t		dcw_zcksum_next;
 } dsl_clonedup_worker_t;
 
 typedef struct dsl_clonedup {
@@ -335,6 +355,7 @@ typedef struct dsl_clonedup {
 	uint64_t	dcl_towrite_txg[TXG_SIZE];
 	uint64_t	dcl_pass_rate;	/* verify bytes per ms */
 	avl_tree_t	dcl_apply;	/* entries in apply order */
+	avl_tree_t	dcl_punch;	/* zero sources to punch */
 	avl_tree_t	dcl_dry;	/* what a dry run took */
 	boolean_t	dcl_apply_ready; /* order pass has run */
 	/* per group, see dsl_clonedup_gsrc_t */
@@ -438,14 +459,15 @@ int zfs_clonedup_dst_clone_check(zfs_clonedup_dst_t *dst,
     objset_t *sos);
 uint_t zfs_clonedup_dst_epbs(zfs_clonedup_dst_t *dst);
 void zfs_clonedup_dst_tx_hold(dmu_tx_t *tx, zfs_clonedup_dst_t *dst,
-    uint64_t blkid, uint64_t nb, uint64_t nclone, uint64_t blksz);
+    uint64_t blkid, uint64_t nb, uint64_t nclone, uint64_t blksz,
+    boolean_t punch);
 int zfs_clonedup_src_validate(objset_t *sos, uint64_t sobj,
     uint64_t sblkid, const blkptr_t *sexp, blkptr_t *bp,
     zfs_clonedup_result_t *resp);
 int zfs_clonedup_dst_finish(zfs_clonedup_dst_t *dst, uint64_t blkid,
     const blkptr_t *dexp, objset_t *sos, uint64_t sobj,
     uint64_t sblkid, const blkptr_t *sexp, const blkptr_t *sval,
-    dmu_tx_t *tx, zfs_clonedup_result_t *resp);
+    boolean_t punch, dmu_tx_t *tx, zfs_clonedup_result_t *resp);
 void zfs_clonedup_dst_unlock(void *lock);
 int zfs_clonedup_src_pin(objset_t *sos, zfs_clonedup_dst_t *dst,
     struct zfs_clonedup_spin **pinp);
@@ -463,6 +485,11 @@ void zfs_clonedup_src_rele(void *ref);
 boolean_t zfs_clonedup_src_unowned(objset_t *sos);
 boolean_t zfs_clonedup_held_wanted(zfs_clonedup_dst_t *dst,
     struct zfs_clonedup_spin *pin);
+int zfs_clonedup_dst_apply(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, zfs_clonedup_dst_t *dst, uint64_t blkid,
+    const blkptr_t *dexp, objset_t *sos, uint64_t sobj,
+    uint64_t sblkid, const blkptr_t *sexp, boolean_t punch,
+    boolean_t dryrun, zfs_clonedup_result_t *resp);
 
 /* what dsl_scan_sync() should do after a phase completes */
 typedef enum dsl_clonedup_next {
@@ -502,6 +529,13 @@ void dsl_clonedup_visit(dsl_clonedup_t *dcl, const blkptr_t *bp,
 dsl_clonedup_next_t dsl_clonedup_walk_done(dsl_clonedup_t *dcl,
     uint64_t *min_txgp, dmu_tx_t *tx);
 boolean_t dsl_clonedup_apply_done(dsl_clonedup_t *dcl, uint64_t txg);
+int dsl_clonedup_apply_paced(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dmu_tx_t *tx, uint_t n);
+int dsl_clonedup_apply_wait_prev(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, dmu_tx_t *tx);
+int dsl_clonedup_punch_held(dsl_clonedup_t *dcl,
+    dsl_clonedup_worker_t *w, objset_t *os, const blkptr_t *bp,
+    dmu_tx_t *tx, boolean_t *heldp);
 boolean_t dsl_clonedup_apply_check(void *arg, struct zthr *zthr);
 void dsl_clonedup_apply_thread(void *arg, struct zthr *zthr);
 void dsl_clonedup_apply_wakeup(spa_t *spa);
