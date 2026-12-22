@@ -1328,6 +1328,9 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t create, boolean_t split,
 	void 		*zacep;
 	boolean_t	isdir;
 	trivial_acl_t	masks;
+	int		idx = 0, last_deny = 0;
+	uint32_t	keep;
+	boolean_t	effective;
 
 	new_count = new_bytes = 0;
 
@@ -1358,29 +1361,56 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t create, boolean_t split,
 		new_bytes += abstract_size;
 	}
 
+	/*
+	 * At creation, find the last DENY entry that applies to the new
+	 * object.  See below.
+	 */
+	while (create && split && (acep = zfs_acl_next_ace(aclp, acep, &who,
+	    &access_mask, &iflags, &type))) {
+		idx++;
+		if (type == DENY && !(iflags & ACE_INHERIT_ONLY_ACE))
+			last_deny = idx;
+	}
+	idx = 0;
+
 	while ((acep = zfs_acl_next_ace(aclp, acep, &who, &access_mask,
 	    &iflags, &type))) {
 		entry_type = (iflags & ACE_TYPE_FLAGS);
+		effective = !(iflags & ACE_INHERIT_ONLY_ACE);
+		idx++;
 		/*
 		 * ACEs used to represent the file mode may be divided
 		 * into an equivalent pair of inherit-only and regular
 		 * ACEs, if they are inheritable.
 		 * Skip regular ACEs, which are replaced by the new mode.
+		 *
+		 * At creation the requested mode only takes away from
+		 * what the inherited ACL allows.  The ALLOW entries are
+		 * replaced, and the DENY entries stay as they are.
 		 */
 		if (split && (entry_type == ACE_OWNER ||
 		    entry_type == OWNING_GROUP ||
 		    entry_type == ACE_EVERYONE) &&
-		    (!create || type == ALLOW || type == DENY)) {
+		    (!create || type == ALLOW)) {
 			/*
-			 * The mode requested at creation says nothing about
-			 * the other permissions an inherited DENY entry
-			 * names, such as delete.  Go on denying those.
+			 * Where a DENY entry follows, the place of the
+			 * ALLOW entry matters.  Leave there what both it
+			 * and the requested mode grant.
 			 */
-			if (create && type == DENY &&
-			    !(iflags & ACE_INHERIT_ONLY_ACE) &&
-			    (access_mask & ~OGE_CLEAR) != 0) {
-				zfs_set_ace(aclp, zacep,
-				    access_mask & ~OGE_CLEAR, type, who,
+			keep = 0;
+			if (create && effective && idx < last_deny) {
+				keep = access_mask & OGE_CLEAR;
+				if (entry_type == ACE_OWNER)
+					keep &= masks.owner;
+				else if (entry_type == OWNING_GROUP)
+					keep &= masks.group;
+				else
+					keep &= masks.everyone;
+				if (trim)
+					keep &= masks.group;
+			}
+			if (keep != 0) {
+				zfs_set_ace(aclp, zacep, keep, type, who,
 				    iflags & ~(ACE_FILE_INHERIT_ACE |
 				    ACE_DIRECTORY_INHERIT_ACE));
 				zacep = (void *)((uintptr_t)zacep +
@@ -1399,6 +1429,12 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t create, boolean_t split,
 			 * altered along with the file mode.
 			 */
 			iflags |= ACE_INHERIT_ONLY_ACE;
+			/*
+			 * With aclmode=groupmask a new directory passes on
+			 * no more than the requested group mode.
+			 */
+			if (create && effective && trim)
+				access_mask &= masks.group;
 		}
 
 		/*

@@ -686,24 +686,35 @@ a new file or directory can therefore have a wider mode than requested.
 This departs from RFC 8881 section 6.4.3,
 under which the mode given at creation MUST be applied to the inherited ACL.
 .Pp
-With the other values, the requested mode is applied to the inherited ACL,
-unless
+With the other values, the requested mode limits what the inherited ACL
+allows, unless
 .Sy aclmode
 is set to
 .Sy restricted .
 Inherited
 .Sy owner@ , group@ , No and Sy everyone@
+.Qq allow
 ACEs are replaced on the new file or directory
-by entries representing the requested mode,
-except that a
+by entries representing the requested mode.
+Where a
 .Qq deny
-ACE stays in effect for permissions other than read, write, and execute.
+ACE follows one of them, the read, write, and execute permissions
+which the requested mode grants as well are left in its place.
 A new directory also keeps those which are inheritable as inherit-only ACEs,
 so that they are passed on to what is created in it.
+Inherited
+.Qq deny
+ACEs stay in effect,
+so the mode of the new file or directory is narrower than requested
+where one of them denies read, write, or execute to
+.Sy owner@ , group@ , No or Sy everyone@ .
 With
 .Sy aclmode Ns = Ns Sy groupmask ,
-the permissions granted by the other inherited ACEs are limited to
-the group permissions of the requested mode.
+the permissions granted by the inherited
+.Qq allow
+ACEs which apply to the new file or directory,
+and by the ones a new directory keeps of them to pass on,
+are limited to the group permissions of the requested mode.
 .Pp
 The
 .Sy aclinherit

@@ -20,8 +20,8 @@
 
 #
 # DESCRIPTION:
-#	The mode requested at creation is applied to the inherited ACL,
-#	except where aclinherit=passthrough, aclinherit=passthrough-x or
+#	The mode requested at creation limits what the inherited ACL
+#	allows, except where aclinherit=passthrough, aclinherit=passthrough-x or
 #	aclmode=restricted say that the inherited entries set the mode.
 #
 # STRATEGY:
@@ -32,11 +32,13 @@
 #	3. Check that the named entry is inherited, and reduced to the
 #	   group bits with aclmode=groupmask only.
 #	4. Create a file and a directory in the new directory, and check
-#	   that the entries were passed on whole: they set the mode again
-#	   once aclinherit is passthrough.
+#	   that the entries were passed on: they set the mode again once
+#	   aclinherit is passthrough.  With aclmode=groupmask they are
+#	   passed on reduced to the group bits.
 #	5. With aclinherit=restricted and noallow, check that an inherited
-#	   deny entry gives way to the mode for read, write and execute,
-#	   but goes on denying delete and delete_child.
+#	   deny entry stays in effect and is passed on, so that the mode
+#	   comes out narrower than requested, and that an allow entry
+#	   placed before a deny entry still comes first.
 #	6. With aclinherit=passthrough, check that the entries inherited
 #	   by a FIFO set its mode.
 #
@@ -117,15 +119,21 @@ for inherit in discard noallow restricted passthrough passthrough-x; do
 
 		dir=$top/dir.077
 		log_must eval "(umask 022; touch $dir/file; mkdir $dir/dir)"
+		down=775
 		if [[ $inherit == restricted && $aclmode != restricted ]]; then
-			check_entry $dir "group@:rwxp--a-R-c--s:fdi---I:allow" \
+			perm=rwxp--a-R-c--s
+			if [[ $aclmode == groupmask ]]; then
+				perm=------a-R-c--s
+				down=0
+			fi
+			check_entry $dir "group@:$perm:fdi---I:allow" \
 			    "$what, directory"
 			check_mode $dir/file 644 "$what, file one level down"
 			check_mode $dir/dir 755 "$what, directory one level down"
 		fi
 		log_must zfs set aclinherit=passthrough $fs
 		log_must eval "(umask 077; touch $dir/dir/file)"
-		check_mode $dir/dir/file 775 \
+		check_mode $dir/dir/file $down \
 		    "$what, then passthrough, file two levels down"
 	done
 done
@@ -137,20 +145,36 @@ for inherit in restricted noallow; do
 	log_must mkdir $top
 	log_must setfacl -a 0 everyone@:wpDd:fd:deny $top
 	log_must eval "(umask 022; touch $top/file; mkdir $top/dir)"
-	check_mode $top/file 644 "aclinherit=$inherit, write denied, file"
-	check_mode $top/dir 755 "aclinherit=$inherit, write denied, directory"
-	check_entry $top/file "everyone@:----Dd--------:------I:deny" \
+	check_mode $top/file 444 "aclinherit=$inherit, write denied, file"
+	check_mode $top/dir 555 "aclinherit=$inherit, write denied, directory"
+	check_entry $top/file "everyone@:-w-pDd--------:------I:deny" \
 	    "aclinherit=$inherit, file"
-	check_entry $top/dir "everyone@:----Dd--------:------I:deny" \
-	    "aclinherit=$inherit, directory"
-	check_entry $top/dir "everyone@:-w-pDd--------:fdi---I:deny" \
+	check_entry $top/dir "everyone@:-w-pDd--------:fd----I:deny" \
 	    "aclinherit=$inherit, directory"
 	log_must eval "(umask 022; touch $top/dir/file)"
-	check_mode $top/dir/file 644 \
+	check_mode $top/dir/file 444 \
 	    "aclinherit=$inherit, write denied, file one level down"
-	check_entry $top/dir/file "everyone@:----Dd--------:------I:deny" \
+	check_entry $top/dir/file "everyone@:-w-pDd--------:------I:deny" \
 	    "aclinherit=$inherit, file one level down"
+
+	rm -rf $top
+	log_must mkdir $top
+	log_must setfacl -a 0 group@:rwxpaRcs:fd:allow $top
+	log_must setfacl -a 0 group@:wp:fd:deny $top
+	log_must eval "(umask 002; touch $top/file)"
+	check_mode $top/file 644 "aclinherit=$inherit, group write denied"
 done
+
+log_must zfs set aclinherit=restricted $fs
+rm -rf $top
+log_must mkdir $top
+log_must setfacl -a 0 owner@:rwxp:fd:allow $top
+log_must setfacl -a 1 everyone@:r:fd:deny $top
+log_must eval "(umask 022; touch $top/file; mkdir $top/dir)"
+check_mode $top/file 600 "allow owner@ then deny everyone@, file"
+check_mode $top/dir 711 "allow owner@ then deny everyone@, directory"
+check_entry $top/file "owner@:rw-p----------:------I:allow" \
+    "allow owner@ then deny everyone@, file"
 
 log_must zfs set aclinherit=passthrough $fs
 rm -rf $top
@@ -159,4 +183,4 @@ log_must setfacl -a 0 group@:rwpaRcs:fd:allow $top
 log_must eval "(umask 077; mkfifo $top/fifo)"
 check_mode $top/fifo 660 "aclinherit=passthrough, FIFO"
 
-log_pass "The mode requested at creation is applied to the inherited ACL"
+log_pass "The mode requested at creation limits the inherited ACL"
