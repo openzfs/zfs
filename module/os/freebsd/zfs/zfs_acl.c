@@ -1313,8 +1313,8 @@ zfs_aclset_common(znode_t *zp, zfs_acl_t *aclp, cred_t *cr, dmu_tx_t *tx)
 }
 
 static void
-zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
-    zfs_acl_t *aclp)
+zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t create, boolean_t split,
+    boolean_t trim, zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1335,7 +1335,8 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 
 	acl_trivial_access_masks((mode_t)mode, isdir, &masks);
 
-	newnode = zfs_acl_node_alloc((abstract_size * 6) + aclp->z_acl_bytes);
+	newnode = zfs_acl_node_alloc((abstract_size * 6) +
+	    aclp->z_acl_bytes * (create ? 2 : 1));
 
 	zacep = newnode->z_acldata;
 	if (masks.allow0) {
@@ -1368,7 +1369,25 @@ zfs_acl_chmod(vtype_t vtype, uint64_t mode, boolean_t split, boolean_t trim,
 		 */
 		if (split && (entry_type == ACE_OWNER ||
 		    entry_type == OWNING_GROUP ||
-		    entry_type == ACE_EVERYONE)) {
+		    entry_type == ACE_EVERYONE) &&
+		    (!create || type == ALLOW || type == DENY)) {
+			/*
+			 * The mode requested at creation says nothing about
+			 * the other permissions an inherited DENY entry
+			 * names, such as delete.  Go on denying those.
+			 */
+			if (create && type == DENY &&
+			    !(iflags & ACE_INHERIT_ONLY_ACE) &&
+			    (access_mask & ~OGE_CLEAR) != 0) {
+				zfs_set_ace(aclp, zacep,
+				    access_mask & ~OGE_CLEAR, type, who,
+				    iflags & ~(ACE_FILE_INHERIT_ACE |
+				    ACE_DIRECTORY_INHERIT_ACE));
+				zacep = (void *)((uintptr_t)zacep +
+				    abstract_size);
+				new_count++;
+				new_bytes += abstract_size;
+			}
 			if (!isdir || !(iflags &
 			    (ACE_FILE_INHERIT_ACE|ACE_DIRECTORY_INHERIT_ACE)))
 				continue;
@@ -1448,7 +1467,7 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 
 	if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
-		zfs_acl_chmod(ZTOV(zp)->v_type, mode, B_TRUE,
+		zfs_acl_chmod(ZTOV(zp)->v_type, mode, B_FALSE, B_TRUE,
 		    (zp->z_zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK), *aclp);
 	}
 	mutex_exit(&zp->z_acl_lock);
@@ -1619,6 +1638,7 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 	zfs_acl_t	*paclp;
 	gid_t		gid;
 	boolean_t	need_chmod = B_TRUE;
+	boolean_t	split = B_FALSE;
 	boolean_t	trim = B_FALSE;
 	boolean_t	inherited = B_FALSE;
 
@@ -1721,12 +1741,14 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 				acl_ids->z_aclp->z_hints |=
 				    ZFS_ACL_AUTO_INHERIT;
 
-			if (zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK &&
-			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH &&
-			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X)
-				trim = B_TRUE;
-			zfs_acl_chmod(vap->va_type, acl_ids->z_mode, B_FALSE,
-			    trim, acl_ids->z_aclp);
+			if (zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH &&
+			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X) {
+				split = B_TRUE;
+				if (zfsvfs->z_acl_mode == ZFS_ACL_GROUPMASK)
+					trim = B_TRUE;
+			}
+			zfs_acl_chmod(vap->va_type, acl_ids->z_mode, B_TRUE,
+			    split, trim, acl_ids->z_aclp);
 		}
 	}
 

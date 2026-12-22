@@ -678,23 +678,32 @@ files are created with a mode determined by the inheritable ACEs.
 If no inheritable ACEs exist that affect the mode, then the mode is set in
 accordance to the requested mode from the application.
 .Pp
-Inherited
-.Sy owner@ , group@ , No and Sy everyone@
-.Sy ALLOW
-entries are not reduced to the mode requested at creation,
-except that
-.Sy passthrough-x
-removes the execute permission as described above, and
-.Sy aclmode Ns = Ns Sy groupmask
-limits them to the requested group bits unless
-.Sy aclinherit
-is
+With
 .Sy passthrough
-or
-.Sy passthrough-x .
-A new file or directory can therefore have a wider mode than requested.
+and
+.Sy passthrough-x ,
+a new file or directory can therefore have a wider mode than requested.
 This departs from RFC 8881 section 6.4.3,
 under which the mode given at creation MUST be applied to the inherited ACL.
+.Pp
+With the other values, the requested mode is applied to the inherited ACL,
+unless
+.Sy aclmode
+is set to
+.Sy restricted .
+Inherited
+.Sy owner@ , group@ , No and Sy everyone@
+ACEs are replaced on the new file or directory
+by entries representing the requested mode,
+except that a
+.Qq deny
+ACE stays in effect for permissions other than read, write, and execute.
+A new directory also keeps those which are inheritable as inherit-only ACEs,
+so that they are passed on to what is created in it.
+With
+.Sy aclmode Ns = Ns Sy groupmask ,
+the permissions granted by the other inherited ACEs are limited to
+the group permissions of the requested mode.
 .Pp
 The
 .Sy aclinherit
