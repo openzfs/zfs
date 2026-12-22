@@ -218,6 +218,12 @@ zhack_import(char *target, boolean_t readonly)
 	nvlist_t *props;
 	int error;
 
+	/*
+	 * The cachefile belongs to the kernel module.  Without this, the
+	 * import would rewrite it with only the pools open in this process.
+	 */
+	spa_config_path = (char *)"";
+
 	kernel_init(readonly ? SPA_MODE_READ :
 	    (SPA_MODE_READ | SPA_MODE_WRITE));
 
@@ -236,17 +242,19 @@ zhack_import(char *target, boolean_t readonly)
 	if (error)
 		fatal(NULL, FTAG, "cannot import '%s'", target);
 
-	props = NULL;
+	/* A pool with an altroot is not written to any cachefile. */
+	props = fnvlist_alloc();
+	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_ALTROOT), "/");
 	if (readonly) {
-		VERIFY0(nvlist_alloc(&props, NV_UNIQUE_NAME, 0));
-		VERIFY0(nvlist_add_uint64(props,
-		    zpool_prop_to_name(ZPOOL_PROP_READONLY), 1));
+		fnvlist_add_uint64(props,
+		    zpool_prop_to_name(ZPOOL_PROP_READONLY), 1);
 	}
 
 	zfeature_checks_disable = B_TRUE;
 	error = spa_import(target, config, props,
 	    (readonly ? ZFS_IMPORT_SKIP_MMP : ZFS_IMPORT_NORMAL));
 	fnvlist_free(config);
+	fnvlist_free(props);
 	zfeature_checks_disable = B_FALSE;
 	if (error == EEXIST)
 		error = 0;
