@@ -4005,8 +4005,12 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 					i = strcspn(drrb->drr_toname, "/@");
 				}
 				/* zfs_receive_one() will create_parents() */
-				(void) strlcat(tofs, &drrb->drr_toname[i],
-				    sizeof (tofs));
+				if (strlcat(tofs, &drrb->drr_toname[i],
+				    sizeof (tofs)) >= sizeof (tofs)) {
+					error = zfs_error(hdl, EZFS_NAMETOOLONG,
+					    errbuf);
+					goto out;
+				}
 				*strchr(tofs, '@') = '\0';
 			}
 
