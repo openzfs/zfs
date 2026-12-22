@@ -4585,6 +4585,33 @@ zil_close(zilog_t *zilog)
 static const char *suspend_tag = "zil suspending";
 
 /*
+ * Wait for every lwb to be written and flushed.  zl_suspend must be set, so
+ * that zil_get_commit_list() adds no more itxs to zl_itx_commit_list.  It
+ * would leave our commit itx on the per-txg list too, where it only waits for
+ * that txg to sync, and not for the lwbs that other threads have closed but
+ * not issued yet.  So add it to zl_itx_commit_list directly.  If no lwb is in
+ * flight, zil_prune_commit_list() completes it at once.
+ */
+static void
+zil_commit_drain(zilog_t *zilog)
+{
+	ASSERT3U(zilog->zl_suspend, >, 0);
+
+	zil_commit_waiter_t *zcw = zil_alloc_commit_waiter();
+	itx_t *itx = zil_itx_create(TX_COMMIT, sizeof (lr_t));
+	itx->itx_lr.lrc_txg = spa_last_synced_txg(zilog->zl_spa) + 1;
+	itx->itx_private = zcw;
+
+	mutex_enter(&zilog->zl_issuer_lock);
+	list_insert_tail(&zilog->zl_itx_commit_list, itx);
+	mutex_exit(&zilog->zl_issuer_lock);
+
+	(void) zil_commit_writer(zilog, zcw);
+	zil_commit_waiter(zilog, zcw);
+	zil_free_commit_waiter(zcw);
+}
+
+/*
  * Suspend an intent log.  While in suspended mode, we still honor
  * synchronous semantics, but we rely on txg_wait_synced() to do it.
  * On old version pools, we suspend the log briefly when taking a
@@ -4713,30 +4740,14 @@ zil_suspend(const char *osname, void **cookiep)
 	error = dmu_objset_authenticate(os);
 
 	/*
-	 * We need to use zil_commit_impl to ensure we wait for all
-	 * LWB_STATE_OPENED, _CLOSED and _READY lwbs to be committed
-	 * to disk before proceeding. If we used zil_commit instead, it
-	 * would just call txg_wait_synced(), because zl_suspend is set.
-	 * txg_wait_synced() doesn't wait for these lwb's to be
-	 * LWB_STATE_FLUSH_DONE before returning.
-	 *
-	 * However, zil_commit_impl() itself can return an error if any of the
-	 * lwbs fail, or the pool suspends in the fallback
-	 * txg_wait_sync_flushed(), which affects what we do next, so we
-	 * capture that error.
-	 */
-	if (error == 0)
-		error = zil_commit_impl(zilog, 0);
-	if (error == ESHUTDOWN)
-		/* zil_commit_impl() has called zil_crash() already */
-		error = SET_ERROR(EBUSY);
-
-	/*
-	 * Now that we've ensured all lwb's are LWB_STATE_FLUSH_DONE, we
-	 * use txg_wait_synced() to ensure the data from the zilog has
-	 * migrated to the main pool before calling zil_destroy().
+	 * Wait for all LWB_STATE_OPENED, _CLOSED and _READY lwbs to become
+	 * LWB_STATE_FLUSH_DONE, which txg_wait_synced() alone doesn't do.
+	 * Then use it to ensure the data from the zilog has migrated to the
+	 * main pool before calling zil_destroy().  That also covers an lwb
+	 * that failed; if the pool suspends instead, crash the ZIL.
 	 */
 	if (error == 0) {
+		zil_commit_drain(zilog);
 		error = txg_wait_synced_flags(zilog->zl_dmu_pool, 0,
 		    TXG_WAIT_SUSPEND);
 		if (error != 0) {
