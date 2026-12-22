@@ -262,6 +262,20 @@ refresh_config(void *unused, nvlist_t *tryconfig)
 	return (spa_tryimport(tryconfig));
 }
 
+/*
+ * Open the kernel's control device to ask whether a pool is active.  Without
+ * the kernel module there is no device, and no pool can be active in it.
+ */
+static int
+pool_active_open(boolean_t *no_module)
+{
+	int fd = open(ZFS_DEV, O_RDWR | O_CLOEXEC);
+
+	*no_module = (fd < 0 && (errno == ENOENT || errno == ENXIO ||
+	    errno == ENODEV));
+	return (fd);
+}
+
 #if defined(__FreeBSD__)
 
 #include <sys/param.h>
@@ -277,9 +291,12 @@ pool_active(void *unused, const char *name, uint64_t guid, boolean_t *isactive)
 	unsigned long request;
 	int ret;
 
-	int fd = open(ZFS_DEV, O_RDWR | O_CLOEXEC);
-	if (fd < 0)
-		return (-1);
+	boolean_t no_module;
+	int fd = pool_active_open(&no_module);
+	if (fd < 0) {
+		*isactive = B_FALSE;
+		return (no_module ? 0 : -1);
+	}
 
 	/*
 	 * Use ZFS_IOC_POOL_STATS to check if the pool is active.  We want to
@@ -295,14 +312,15 @@ pool_active(void *unused, const char *name, uint64_t guid, boolean_t *isactive)
 	zp.zfs_ioctl_version = ZFS_IOCVER_OZFS;
 
 	request = _IOWR('Z', ZFS_IOC_POOL_STATS, zfs_iocparm_t);
-	ret = ioctl(fd, request, &zp);
+	ret = ioctl(fd, request, &zp) == 0 ? 0 : errno;
 
 	free((void *)(uintptr_t)zc->zc_nvlist_dst);
 	kmem_free(zc, sizeof (zfs_cmd_t));
 
-	(void) close(fd);
+	/* An active pool's config does not fit in the missing buffer. */
+	*isactive = (ret == 0 || ret == ENOMEM);
 
-	*isactive = (ret == 0);
+	(void) close(fd);
 
 	return (0);
 }
@@ -312,9 +330,12 @@ pool_active(void *unused, const char *name, uint64_t guid,
     boolean_t *isactive)
 {
 	(void) unused, (void) guid;
-	int fd = open(ZFS_DEV, O_RDWR | O_CLOEXEC);
-	if (fd < 0)
-		return (-1);
+	boolean_t no_module;
+	int fd = pool_active_open(&no_module);
+	if (fd < 0) {
+		*isactive = B_FALSE;
+		return (no_module ? 0 : -1);
+	}
 
 	/*
 	 * Use ZFS_IOC_POOL_STATS to check if a pool is active.
@@ -322,14 +343,15 @@ pool_active(void *unused, const char *name, uint64_t guid,
 	zfs_cmd_t *zcp = kmem_zalloc(sizeof (zfs_cmd_t), KM_SLEEP);
 	(void) strlcpy(zcp->zc_name, name, sizeof (zcp->zc_name));
 
-	int ret = ioctl(fd, ZFS_IOC_POOL_STATS, zcp);
+	int ret = ioctl(fd, ZFS_IOC_POOL_STATS, zcp) == 0 ? 0 : errno;
 
 	free((void *)(uintptr_t)zcp->zc_nvlist_dst);
 	kmem_free(zcp, sizeof (zfs_cmd_t));
 
-	(void) close(fd);
+	/* An active pool's config does not fit in the missing buffer. */
+	*isactive = (ret == 0 || ret == ENOMEM);
 
-	*isactive = (ret == 0);
+	(void) close(fd);
 
 	return (0);
 }
