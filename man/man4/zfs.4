@@ -2670,6 +2670,29 @@ will be initialized, progressively degrading the usefulness of this option.
 This setting is stored when starting a manual TRIM and will
 persist for the duration of the requested TRIM.
 .
+.It Sy zfs_trim_on_add Ns = Ns Sy 1 Ns | Ns 0 Pq uint
+TRIM all free space of leaf vdevs added by pool creation,
+.Nm zpool Cm add ,
+.Nm zpool Cm attach
+or
+.Nm zpool Cm replace ,
+as if by
+.Nm zpool Cm trim ,
+in the background.
+This releases data the devices may still hold from before,
+regardless of the
+.Sy autotrim
+pool property.
+A later
+.Nm zpool Cm trim
+on these vdevs restarts this TRIM with its own options instead of failing,
+and
+.Nm zpool Cm initialize
+cancels it.
+When a disk is attached to expand a RAIDZ vdev, all its disks are trimmed
+once the expansion completes, since the reflow leaves stale data
+in the free space of the old disks.
+.
 .It Sy zfs_trim_queue_limit Ns = Ns Sy 10 Pq uint
 Maximum number of queued TRIMs outstanding per leaf vdev.
 The number of concurrent TRIM commands issued to the device is controlled by

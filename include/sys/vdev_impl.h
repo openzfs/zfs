@@ -316,6 +316,8 @@ struct vdev {
 	uint64_t	vdev_trim_partial;	/* requested partial TRIM */
 	uint64_t	vdev_trim_secure;	/* requested secure TRIM */
 	uint64_t	vdev_trim_action_time;	/* start and end time */
+	boolean_t	vdev_trim_implicit;	/* started by vdev_trim_new() */
+	boolean_t	vdev_trim_deferred;	/* to start after expansion */
 
 	/* Rebuild related */
 	boolean_t	vdev_rebuilding;

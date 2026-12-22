@@ -104,6 +104,9 @@ for type in "" "mirror" "anymirror0" "anymirror1" "anymirror2" "anymirror3" "rai
 
 	log_must truncate -s $((4 * MINVDEVSIZE)) $VDEVS
 	log_must zpool create -f $TESTPOOL $type $VDEVS
+	# Autotrim yields to the TRIM of the new vdevs (zfs_trim_on_add) and
+	# would miss frees, so let what pool creation has started complete.
+	log_must zpool wait $TESTPOOL
 	log_must zpool set autotrim=on $TESTPOOL
 
 	typeset availspace=$(get_prop available $TESTPOOL)
