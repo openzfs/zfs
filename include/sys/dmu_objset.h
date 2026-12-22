@@ -193,6 +193,8 @@ struct objset {
 
 	/* stuff we store for the user */
 	kmutex_t os_user_ptr_lock;
+	kcondvar_t os_sa_cv;
+	boolean_t os_sa_initializing;
 	void *os_user_ptr;
 	sa_os_t *os_sa;
 
