@@ -2849,13 +2849,17 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 				attrzp->z_gid = new_gid;
 			}
 		}
+		err = zfs_acl_chown_setattr(zp);
+		ASSERT0(err);
+		/*
+		 * zfs_acl_chown_setattr() recomputes z_mode for the new
+		 * owner, so take the mode to write after it.
+		 */
 		if (!(mask & AT_MODE)) {
 			SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MODE(zfsvfs),
 			    NULL, &new_mode, sizeof (new_mode));
 			new_mode = zp->z_mode;
 		}
-		err = zfs_acl_chown_setattr(zp);
-		ASSERT0(err);
 		if (attrzp) {
 			vn_seqc_write_begin(ZTOV(attrzp));
 			err = zfs_acl_chown_setattr(attrzp);

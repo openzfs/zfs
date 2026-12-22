@@ -23,7 +23,7 @@ failsafe = callbacks/zfs_failsafe
 tags = ['functional']
 
 [tests/functional/acl/nfsv4:FreeBSD]
-tests = ['nfsv4_mode_write', 'nfsv4_trivial_write']
+tests = ['nfsv4_chown_mode', 'nfsv4_mode_write', 'nfsv4_trivial_write']
 tags = ['functional', 'acl', 'nfsv4']
 
 [tests/functional/block_cloning:FreeBSD]
