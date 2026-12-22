@@ -171,6 +171,8 @@ typedef struct dsl_scan {
 
 	/* zap cursor for tracing error scrub progress */
 	zap_cursor_t errorscrub_cursor;
+	/* the txg dsl_errorscrub_done() ended the error scrub in */
+	uint64_t errorscrub_finished_txg;
 	/* members needed for syncing scan status to disk */
 	dsl_scan_phys_t scn_phys;	/* on disk representation of scan */
 	dsl_scan_phys_t scn_phys_cached;
