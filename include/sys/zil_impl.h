@@ -55,7 +55,9 @@ extern "C" {
  *
  * If the ZIL crashes (zil_crash()) before an lwb in the "closed" or "ready"
  * state is issued, the thread that would have issued it moves it to the
- * "flush done" state instead, under "zl_lock" (zil_lwb_retire()).
+ * "flush done" state instead, under "zl_lock" (zil_lwb_retire()), and frees
+ * the itxs of a "closed" lwb, which zil_crash() leaves to it.  zil_crash()
+ * holds both "zl_issuer_lock" and "zl_lock".
  *
  * The zilog's "zl_issuer_lock" can become heavily contended in certain
  * workloads, so we specifically avoid acquiring that lock when

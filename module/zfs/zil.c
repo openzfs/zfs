@@ -972,7 +972,11 @@ zil_commit_activate_saxattr_feature(zilog_t *zilog)
 	    dmu_objset_type(zilog->zl_os) != DMU_OST_ZVOL &&
 	    !dsl_dataset_feature_is_active(ds, SPA_FEATURE_ZILSAXATTR)) {
 		tx = dmu_tx_create(zilog->zl_os);
-		VERIFY0(dmu_tx_assign(tx, DMU_TX_WAIT | DMU_TX_SUSPEND));
+		if (dmu_tx_assign(tx, DMU_TX_WAIT) != 0) {
+			dmu_tx_abort(tx);
+			zil_crash(zilog);
+			return (SET_ERROR(ESHUTDOWN));
+		}
 		dsl_dataset_dirty(ds, tx);
 		txg = dmu_tx_get_txg(tx);
 
@@ -1032,7 +1036,11 @@ zil_create(zilog_t *zilog)
 	 */
 	if (BP_IS_HOLE(&blk) || BP_SHOULD_BYTESWAP(&blk)) {
 		tx = dmu_tx_create(zilog->zl_os);
-		VERIFY0(dmu_tx_assign(tx, DMU_TX_WAIT | DMU_TX_SUSPEND));
+		if (dmu_tx_assign(tx, DMU_TX_WAIT) != 0) {
+			dmu_tx_abort(tx);
+			zil_crash(zilog);
+			return (NULL);
+		}
 		dsl_dataset_dirty(dmu_objset_ds(zilog->zl_os), tx);
 		txg = dmu_tx_get_txg(tx);
 
@@ -1790,8 +1798,14 @@ zil_lwb_retire(zilog_t *zilog, lwb_t *lwb)
 		    &cookie)) != NULL)
 			kmem_free(zv, sizeof (*zv));
 
+		/* zil_crash() leaves the itxs of a closed lwb to us. */
+		itx_t *itx;
+		while ((itx = list_remove_head(&lwb->lwb_itxs)) != NULL)
+			zil_itx_destroy(itx, EIO);
+
 		mutex_enter(&zilog->zl_lock);
 		ASSERT(lwb->lwb_flags & LWB_FLAG_CRASHED);
+		ASSERT(list_is_empty(&lwb->lwb_waiters));
 		lwb->lwb_state = LWB_STATE_FLUSH_DONE;
 		lwb = list_next(zil_lwb_list(zilog, lwb), lwb);
 		if (lwb != NULL && lwb->lwb_state != LWB_STATE_READY)
@@ -2061,6 +2075,7 @@ zil_lwb_write_issue(zilog_t *zilog, lwb_t *lwb)
 	zbookmark_phys_t zb;
 	zio_priority_t prio;
 	lwb_t *nlwb, *nnlwb, *rlwb;
+	dmu_tx_t *tx;
 	int error;
 
 	ASSERT3S(lwb->lwb_state, ==, LWB_STATE_CLOSED);
@@ -2101,6 +2116,23 @@ zil_lwb_write_issue(zilog_t *zilog, lwb_t *lwb)
 	mutex_exit(&zilog->zl_lock);
 
 next_lwb:
+	/*
+	 * Open transaction to allocate the next block pointer.  If the pool
+	 * is suspended and failmode=continue, crash the ZIL rather than wait
+	 * for the pool: we may hold zl_issuer_lock, which zil_crash() needs
+	 * to fail the other waiters.  Nothing is issued yet, so just retire
+	 * the lwb.
+	 */
+	tx = dmu_tx_create(zilog->zl_os);
+	if (dmu_tx_assign(tx, DMU_TX_WAIT | DMU_TX_NOTHROTTLE) != 0) {
+		dmu_tx_abort(tx);
+		zil_crash(zilog);
+		zil_lwb_retire(zilog, lwb);
+		return (SET_ERROR(ESHUTDOWN));
+	}
+	dsl_dataset_dirty(dmu_objset_ds(zilog->zl_os), tx);
+	uint64_t txg = dmu_tx_get_txg(tx);
+
 	lwb->lwb_root_zio = zio_root(spa, zil_lwb_flush_vdevs_done, lwb,
 	    ZIO_FLAG_CANFAIL);
 	if (lwb->lwb_flags & LWB_FLAG_SLIM)
@@ -2148,15 +2180,6 @@ next_lwb:
 	}
 	if (lwb->lwb_child_zio)
 		zio_add_child(lwb->lwb_write_zio, lwb->lwb_child_zio);
-
-	/*
-	 * Open transaction to allocate the next block pointer.
-	 */
-	dmu_tx_t *tx = dmu_tx_create(zilog->zl_os);
-	VERIFY0(dmu_tx_assign(tx,
-	    DMU_TX_WAIT | DMU_TX_NOTHROTTLE | DMU_TX_SUSPEND));
-	dsl_dataset_dirty(dmu_objset_ds(zilog->zl_os), tx);
-	uint64_t txg = dmu_tx_get_txg(tx);
 
 	/*
 	 * Allocate next the block pointer unless we are already in error.
@@ -2677,11 +2700,9 @@ zil_lwb_commit(zilog_t *zilog, lwb_t *lwb, itx_t *itx)
 					 * top of zil_lwb_write_issue(), which
 					 * itself is called from a loop over a
 					 * list of lwbs in various places.
-					 * zil_crash() will free those itxs,
-					 * so they are invalid when zil_crash()
-					 * returns.  Callers must abort
-					 * immediately, and retire the lwbs
-					 * they were to issue.
+					 * Callers must stop there, and retire
+					 * the lwbs they were to issue, which
+					 * frees their itxs.
 					 */
 					zil_crash(zilog);
 					return (error);
@@ -3236,7 +3257,15 @@ zil_prune_commit_list(zilog_t *zilog)
 		mutex_enter(&zilog->zl_lock);
 
 		lwb_t *last_lwb = zilog->zl_last_lwb_opened;
-		if (last_lwb == NULL ||
+		if (zilog->zl_restart_txg > 0) {
+			/*
+			 * The ZIL crashed after our caller checked.  Its lwbs
+			 * take no more waiters, and what this one waits on
+			 * may not be on disk, so it must wait for txg sync.
+			 */
+			zil_commit_waiter_done(itx->itx_private,
+			    SET_ERROR(EIO));
+		} else if (last_lwb == NULL ||
 		    last_lwb->lwb_state == LWB_STATE_FLUSH_DONE) {
 			/*
 			 * All of the itxs this waiter was waiting on
@@ -3338,11 +3367,22 @@ zil_process_commit_list(zilog_t *zilog, zil_commit_waiter_t *zcw, list_t *ilwbs)
 	list_t nolwb_waiters;
 	lwb_t *lwb, *plwb;
 	itx_t *itx;
+	boolean_t crashed = B_FALSE;
 
 	ASSERT(MUTEX_HELD(&zilog->zl_issuer_lock));
 
 	lwb = list_tail(&zilog->zl_lwb_list);
-	if (lwb == NULL) {
+	if (zilog->zl_restart_txg > 0) {
+		/*
+		 * The ZIL crashed after our caller checked.  It must not
+		 * start a new chain before it restarts, so fail the itxs
+		 * and waiters through the nolwb path below.
+		 */
+		ASSERT0P(lwb);
+		if (list_is_empty(&zilog->zl_itx_commit_list))
+			return;
+		crashed = B_TRUE;
+	} else if (lwb == NULL) {
 		/*
 		 * Return if there's nothing to commit before we dirty the fs.
 		 */
@@ -3486,7 +3526,7 @@ zil_process_commit_list(zilog_t *zilog, zil_commit_waiter_t *zcw, list_t *ilwbs)
 		 * need to stop trying and just get an error back to the
 		 * callers.
 		 */
-		int err = 0;
+		int err = crashed ? SET_ERROR(ESHUTDOWN) : 0;
 		while ((lwb = list_remove_head(ilwbs)) != NULL) {
 			if (err == 0)
 				err = zil_lwb_write_issue(zilog, lwb);
@@ -3955,11 +3995,26 @@ zil_commit_itx_assign(zilog_t *zilog, zil_commit_waiter_t *zcw)
  * close the on-disk chain or do any other on-disk work, as the pool may
  * have suspended. zil_sync() will handle cleanup as normal and restart the
  * ZIL once enough txgs have passed.
+ *
+ * Hold zl_issuer_lock, so that no thread closes or adds lwbs, or links
+ * waiters to them, while the lwbs are taken.  Callers that issue lwbs may
+ * hold it already, the others hold nothing that orders before it.  If the
+ * ZIL already crashed, don't wait for it, as its holder may be retiring an
+ * lwb, which can take until the pool resumes.
  */
 static void
 zil_crash(zilog_t *zilog)
 {
+	boolean_t enter = !MUTEX_HELD(&zilog->zl_issuer_lock);
+
 	mutex_enter(&zilog->zl_lock);
+	if (enter && zilog->zl_restart_txg == 0) {
+		mutex_exit(&zilog->zl_lock);
+		mutex_enter(&zilog->zl_issuer_lock);
+		mutex_enter(&zilog->zl_lock);
+	} else {
+		enter = B_FALSE;
+	}
 
 	uint64_t txg = spa_syncing_txg(zilog->zl_spa);
 	uint64_t restart_txg =
@@ -3967,28 +4022,15 @@ zil_crash(zilog_t *zilog)
 
 	if (zilog->zl_restart_txg > 0) {
 		/*
-		 * If the ZIL is already crashed, it's almost certainly because
-		 * we lost a race involving multiple callers from
-		 * zil_commit_impl().
-		 */
-
-		/*
-		 * This sanity check is to support my understanding that in the
-		 * event of multiple callers to zil_crash(), only one of them
-		 * can possibly be in the codepath to issue lwbs; the rest
-		 * should be calling from zil_commit_impl() after their waiters
-		 * have completed. As I understand it, a second thread trying
-		 * to issue will eventually wait on zl_issuer_lock, and then
-		 * have no work to do and leave.
-		 *
-		 * If more lwbs had been created an issued between zil_crash()
-		 * calls, then we probably just need to take those too, add
-		 * them to the crash list and clean them up, but it complicates
-		 * this function and I don't think it can happend.
+		 * Already crashed, by another committer or by an issuer.
+		 * zil_process_commit_list() starts no chain until the ZIL
+		 * restarts, so there are no new lwbs to take.
 		 */
 		ASSERT(list_is_empty(&zilog->zl_lwb_list));
 
 		mutex_exit(&zilog->zl_lock);
+		if (enter)
+			mutex_exit(&zilog->zl_issuer_lock);
 		return;
 	}
 
@@ -4011,8 +4053,13 @@ zil_crash(zilog_t *zilog)
 		ASSERT(!(lwb->lwb_flags & LWB_FLAG_CRASHED));
 		lwb->lwb_flags |= LWB_FLAG_CRASHED;
 
+		/*
+		 * The thread issuing a closed lwb walks its itxs without
+		 * either lock; it frees them when it retires the lwb.
+		 */
 		itx_t *itx;
-		while ((itx = list_remove_head(&lwb->lwb_itxs)) != NULL)
+		while (lwb->lwb_state != LWB_STATE_CLOSED &&
+		    (itx = list_remove_head(&lwb->lwb_itxs)) != NULL)
 			zil_itx_destroy(itx, EIO);
 
 		zil_commit_waiter_t *zcw;
@@ -4044,6 +4091,8 @@ zil_crash(zilog_t *zilog)
 	zilog_dirty(zilog, txg+1);
 
 	mutex_exit(&zilog->zl_lock);
+	if (enter)
+		mutex_exit(&zilog->zl_issuer_lock);
 }
 
 /*
