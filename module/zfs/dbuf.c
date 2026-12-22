@@ -1326,7 +1326,9 @@ dbuf_whichblock(const dnode_t *dn, const int64_t level, const uint64_t offset)
 
 /*
  * This function is used to lock the parent of the provided dbuf. This should be
- * used when modifying or reading db_blkptr.
+ * used when modifying or reading db_blkptr. The caller must prevent
+ * dnode_increase_indirection() from reassigning db->db_parent (by holding
+ * dn_struct_rwlock, db->db_mtx, or running in syncing context).
  */
 db_lock_type_t
 dmu_buf_lock_parent(dmu_buf_impl_t *db, krw_t rw, const void *tag)
