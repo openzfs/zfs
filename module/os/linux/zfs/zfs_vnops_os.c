@@ -2448,7 +2448,11 @@ top:
 			goto out;
 		}
 
-		if ((err = zfs_acl_chmod_setattr(zp, &aclp, new_mode)))
+		if ((err = zfs_acl_chmod_setattr(zp, &aclp, new_mode,
+		    (mask & ATTR_UID) ? new_kuid :
+		    KUID_TO_SUID(ZTOI(zp)->i_uid),
+		    (mask & ATTR_GID) ? new_kgid :
+		    KGID_TO_SGID(ZTOI(zp)->i_gid))))
 			goto out;
 
 		mutex_enter(&zp->z_lock);

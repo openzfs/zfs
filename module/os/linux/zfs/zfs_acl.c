@@ -1497,9 +1497,20 @@ zfs_aclset_common(znode_t *zp, zfs_acl_t *aclp, cred_t *cr, dmu_tx_t *tx)
 	return (sa_bulk_update(zp->z_sa_hdl, bulk, count, tx));
 }
 
+/*
+ * Does an ACE count towards the owner or the group bits of the mode, though
+ * it names a user or a group?  See zfs_mode_compute().
+ */
+static boolean_t
+zfs_ace_names_owner(int entry_type, uint64_t who, uint64_t fuid, uint64_t fgid)
+{
+	return ((entry_type == 0 && who == fuid) ||
+	    (entry_type == ACE_IDENTIFIER_GROUP && who == fgid));
+}
+
 static void
 zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
-    zfs_acl_t *aclp)
+    uint64_t fuid, uint64_t fgid, zfs_acl_t *aclp)
 {
 	void		*acep = NULL;
 	uint64_t	who;
@@ -1517,7 +1528,9 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
 
 	acl_trivial_access_masks((mode_t)mode, isdir, &masks);
 
-	newnode = zfs_acl_node_alloc((abstract_size * 6) + aclp->z_acl_bytes);
+	/* ACEs that name the owner or the owning group may become two. */
+	newnode = zfs_acl_node_alloc((abstract_size * 6) +
+	    aclp->z_acl_bytes * (split ? 2 : 1));
 
 	zacep = newnode->z_acldata;
 	if (masks.allow0) {
@@ -1562,6 +1575,40 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
 			 * altered along with the file mode.
 			 */
 			iflags |= ACE_INHERIT_ONLY_ACE;
+		}
+
+		/*
+		 * ACEs that name the owner or the owning group count towards
+		 * the mode as well.  Take what goes against the new one out
+		 * of them, that is what it does not give of those that allow
+		 * and what it gives of those that deny, and keep what they
+		 * pass on in an inherit-only ACE.  Those that allow are
+		 * already limited if trim is set.
+		 */
+		if (split && !(iflags & ACE_INHERIT_ONLY_ACE) &&
+		    (type == DENY || (type == ALLOW && !trim)) &&
+		    zfs_ace_names_owner(entry_type, who, fuid, fgid)) {
+			uint32_t given = OGE_CLEAR &
+			    (entry_type == 0 ? masks.owner : masks.group);
+			uint32_t against = access_mask &
+			    (type == DENY ? given : OGE_CLEAR & ~given);
+
+			if (against != 0 && isdir && (iflags &
+			    (ACE_FILE_INHERIT_ACE|ACE_DIRECTORY_INHERIT_ACE))) {
+				zfs_set_ace(aclp, zacep, access_mask, type,
+				    who, iflags | ACE_INHERIT_ONLY_ACE);
+				ace_size = aclp->z_ops->ace_size(acep);
+				zacep = (void *)((uintptr_t)zacep + ace_size);
+				new_count++;
+				new_bytes += ace_size;
+				aclp->z_hints |= ZFS_INHERIT_ACE;
+				iflags &= ~(ACE_FILE_INHERIT_ACE |
+				    ACE_DIRECTORY_INHERIT_ACE |
+				    ACE_NO_PROPAGATE_INHERIT_ACE);
+			}
+			access_mask &= ~against;
+			if (against != 0 && access_mask == 0)
+				continue;
 		}
 
 		/*
@@ -1616,8 +1663,13 @@ zfs_acl_chmod(boolean_t isdir, uint64_t mode, boolean_t split, boolean_t trim,
 	list_insert_tail(&aclp->z_acl, newnode);
 }
 
+/*
+ * The ACL for a new mode.  fuid and fgid are the owner and the group the
+ * file has afterwards, as one setattr may change them along with the mode.
+ */
 int
-zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
+zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode,
+    uint64_t fuid, uint64_t fgid)
 {
 	int error = 0;
 
@@ -1631,7 +1683,8 @@ zfs_acl_chmod_setattr(znode_t *zp, zfs_acl_t **aclp, uint64_t mode)
 	if (error == 0) {
 		(*aclp)->z_hints = zp->z_pflags & V4_ACL_WIDE_FLAGS;
 		zfs_acl_chmod(S_ISDIR(ZTOI(zp)->i_mode), mode, B_TRUE,
-		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_GROUPMASK), *aclp);
+		    (ZTOZSB(zp)->z_acl_mode == ZFS_ACL_GROUPMASK), fuid, fgid,
+		    *aclp);
 	}
 	mutex_exit(&zp->z_lock);
 	mutex_exit(&zp->z_acl_lock);
@@ -1917,7 +1970,8 @@ zfs_acl_ids_create(znode_t *dzp, int flag, vattr_t *vap, cred_t *cr,
 			    zfsvfs->z_acl_inherit != ZFS_ACL_PASSTHROUGH_X)
 				trim = B_TRUE;
 			zfs_acl_chmod(S_ISDIR(vap->va_mode), acl_ids->z_mode,
-			    B_FALSE, trim, acl_ids->z_aclp);
+			    B_FALSE, trim, acl_ids->z_fuid, acl_ids->z_fgid,
+			    acl_ids->z_aclp);
 		}
 	}
 
