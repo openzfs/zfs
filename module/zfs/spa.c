@@ -7677,6 +7677,8 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 
 	spa_import_os(spa);
 
+	vdev_trim_new(rvd);
+
 	spa_namespace_exit(FTAG);
 
 	return (0);
@@ -8409,9 +8411,12 @@ spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 	 */
 	uint64_t nadded = vd->vdev_children;
 	sysevent_t **evs = NULL;
+	uint64_t *guids = NULL;
 
-	if (nadded > 0)
+	if (nadded > 0) {
 		evs = kmem_zalloc(nadded * sizeof (sysevent_t *), KM_SLEEP);
+		guids = kmem_zalloc(nadded * sizeof (uint64_t), KM_SLEEP);
+	}
 
 	for (uint64_t c = 0; c < nadded; c++) {
 		tvd = vd->vdev_child[c];
@@ -8422,6 +8427,7 @@ spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 		vdev_add_child(rvd, tvd);
 		vdev_config_dirty(tvd);
 		evs[c] = spa_event_create(spa, tvd, NULL, ESC_ZFS_VDEV_ADD);
+		guids[c] = tvd->vdev_guid;
 	}
 
 	if (nspares != 0) {
@@ -8488,9 +8494,16 @@ spa_vdev_add(spa_t *spa, nvlist_t *nvroot, boolean_t check_ashift)
 		spa_event_notify(spa, NULL, NULL, ESC_ZFS_VDEV_ADD);
 	for (uint64_t c = 0; c < nadded; c++)
 		spa_event_post(evs[c]);
+	for (uint64_t c = 0; c < nadded; c++) {
+		tvd = spa_lookup_by_guid(spa, guids[c], B_FALSE);
+		if (tvd != NULL)
+			vdev_trim_new(tvd);
+	}
 	spa_namespace_exit(FTAG);
-	if (nadded > 0)
+	if (nadded > 0) {
 		kmem_free(evs, nadded * sizeof (sysevent_t *));
+		kmem_free(guids, nadded * sizeof (uint64_t));
+	}
 
 	return (0);
 }
@@ -8996,7 +9009,14 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	/*
 	 * Commit the config
 	 */
+	uint64_t newvd_guid = newvd->vdev_guid;
 	(void) spa_vdev_exit(spa, newrootvd, dtl_max_txg, 0);
+
+	spa_namespace_enter(FTAG);
+	newvd = spa_lookup_by_guid(spa, newvd_guid, B_FALSE);
+	if (newvd != NULL)
+		vdev_trim_new(newvd);
+	spa_namespace_exit(FTAG);
 
 	return (0);
 }
@@ -9321,8 +9341,14 @@ spa_vdev_initialize_impl(spa_t *spa, uint64_t guid, uint64_t cmd_type,
 		return (SET_ERROR(EBUSY));
 	}
 
+	int error;
 	switch (cmd_type) {
 	case POOL_INITIALIZE_START:
+		error = vdev_trim_yield(vd);
+		if (error != 0) {
+			mutex_exit(&vd->vdev_initialize_lock);
+			return (error);
+		}
 		vdev_initialize(vd, value, value_provided);
 		break;
 	case POOL_INITIALIZE_CANCEL:
@@ -9389,6 +9415,21 @@ spa_vdev_initialize(spa_t *spa, nvlist_t *nv, uint64_t cmd_type,
 	return (total_errors);
 }
 
+/*
+ * TRIM discards what initialize has written, so clear the initialize state
+ * to let the next initialize start over instead of skipping the device.
+ */
+static void
+spa_vdev_trim_uninitialize(vdev_t *vd)
+{
+	mutex_enter(&vd->vdev_initialize_lock);
+	if (vd->vdev_initialize_thread == NULL &&
+	    (vd->vdev_initialize_state == VDEV_INITIALIZE_COMPLETE ||
+	    vd->vdev_initialize_state == VDEV_INITIALIZE_CANCELED))
+		vdev_uninitialize(vd);
+	mutex_exit(&vd->vdev_initialize_lock);
+}
+
 static int
 spa_vdev_trim_impl(spa_t *spa, uint64_t guid, uint64_t cmd_type,
     uint64_t rate, boolean_t partial, boolean_t secure, list_t *vd_list)
@@ -9414,9 +9455,22 @@ spa_vdev_trim_impl(spa_t *spa, uint64_t guid, uint64_t cmd_type,
 	} else if (secure && !vd->vdev_has_securetrim) {
 		spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
 		return (SET_ERROR(EOPNOTSUPP));
+	} else if (cmd_type == POOL_TRIM_START &&
+	    (vd->vdev_initialize_state == VDEV_INITIALIZE_ACTIVE ||
+	    vd->vdev_initialize_state == VDEV_INITIALIZE_SUSPENDED)) {
+		spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+		return (SET_ERROR(EBUSY));
 	}
 	mutex_enter(&vd->vdev_trim_lock);
 	spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+
+	/*
+	 * A user request to start TRIM replaces an implicit one.  It can't
+	 * take that over, since what was freed behind it remains untrimmed.
+	 */
+	if (cmd_type == POOL_TRIM_START &&
+	    !vd->vdev_top->vdev_removing && !vd->vdev_top->vdev_rz_expanding)
+		vdev_trim_implicit_stop(vd);
 
 	/*
 	 * When we activate a TRIM action we check to see if the
@@ -9442,6 +9496,7 @@ spa_vdev_trim_impl(spa_t *spa, uint64_t guid, uint64_t cmd_type,
 
 	switch (cmd_type) {
 	case POOL_TRIM_START:
+		vd->vdev_trim_implicit = B_FALSE;
 		vdev_trim(vd, rate, partial, secure);
 		break;
 	case POOL_TRIM_CANCEL:
@@ -9454,6 +9509,9 @@ spa_vdev_trim_impl(spa_t *spa, uint64_t guid, uint64_t cmd_type,
 		panic("invalid cmd_type %llu", (unsigned long long)cmd_type);
 	}
 	mutex_exit(&vd->vdev_trim_lock);
+
+	if (cmd_type == POOL_TRIM_START)
+		spa_vdev_trim_uninitialize(vd);
 
 	return (0);
 }

@@ -1597,6 +1597,8 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_trim/zpool_trim_multiple_pools.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_neg.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_offline_export_import_online.ksh \
+	functional/cli_root/zpool_trim/zpool_trim_on_add.ksh \
+	functional/cli_root/zpool_trim/zpool_trim_on_add_explicit.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_online_detach.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_online_offline.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_partial.ksh \
@@ -2234,6 +2236,7 @@ ZTS_SCRIPT_FILES = \
 	functional/raidz/raidz_expand_012_neg.ksh \
 	functional/raidz/raidz_expand_013_pos.ksh \
 	functional/raidz/raidz_expand_014_pos.ksh \
+	functional/raidz/raidz_expand_015_pos.ksh \
 	functional/raidz/raidz_expand_bad_copy.ksh \
 	functional/raidz/raidz_expand_boundary_repair.ksh \
 	functional/raidz/raidz_expand_rewrite.ksh \
