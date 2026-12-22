@@ -71,7 +71,10 @@ for stem in "${streams[@]}"; do
 	typeset ref="$BACKDIR/${abbrev}-new.dump"
 	typeset out="$BACKDIR/${abbrev}-out.dump"
 
-	bzcat "$send_src" | zstream dump -v > "$out" 2>&1
+	# The reference dumps predate DRR_CLONE, and none of their
+	# streams has a clone record.
+	bzcat "$send_src" | zstream dump -v 2>&1 |
+	    grep -v 'Total DRR_CLONE records = 0 (0 bytes)$' > "$out"
 	bzcat "$ref_src" > "$ref"
 
 	if ! diff -q "$ref" "$out" > /dev/null 2>&1; then
@@ -93,7 +96,8 @@ typeset infile="$BACKDIR/${stem}.zsend"
 typeset file_out="$BACKDIR/${abbrev}-file.dump"
 
 bzcat "$ZSTREAM_DATADIR/${stem}.zsend.bz2" > "$infile"
-log_must eval "zstream dump -v '$infile' > '$file_out' 2>&1"
+log_must eval "zstream dump -v '$infile' 2>&1 |
+    grep -v 'Total DRR_CLONE records = 0 (0 bytes)\$' > '$file_out'"
 log_must diff "$BACKDIR/${abbrev}-new.dump" "$file_out"
 
 log_pass "zstream dump -v output matches reference dump files."
