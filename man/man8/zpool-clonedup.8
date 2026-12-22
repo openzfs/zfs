@@ -130,7 +130,7 @@ derives from
 The counters in the kstat
 .Pa zfs/ Ns Ar pool Ns Pa /clonedup
 start at zero when the pool is imported or created and add up across every
-run and dry run.
+run, dry run and receive pass.
 They include the walks, the blocks read to verify a match, the pairs
 whose verify read failed, by what the apply found when it checked them
 again, the clones and
@@ -154,6 +154,9 @@ suspended it.
 counts the runs and dry runs that ended before they finished.
 .Sy filter_bytes
 adds up the size of every counting filter a run has taken.
+.Sy recv_runs
+counts the passes run by
+.Nm zfs Cm receive Fl k .
 .Pp
 A run never touches:
 .Bl -bullet -compact
@@ -423,6 +426,10 @@ reopens it, such as
 .Nm zpool Cm online ,
 .Nm zpool Cm reopen
 or an import.
+While a
+.Nm zfs Cm receive Fl k
+pass is running, a request to start a run fails with a message that says
+so.
 .Pp
 A run needs the
 .Sy clonedup

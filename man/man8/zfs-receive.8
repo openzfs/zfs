@@ -20,7 +20,7 @@
 .\" Copyright 2018 Nexenta Systems, Inc.
 .\" Copyright 2019 Joyent, Inc.
 .\"
-.Dd March 12, 2023
+.Dd October 17, 2026
 .Dt ZFS-RECEIVE 8
 .Os
 .
@@ -31,6 +31,7 @@
 .Nm zfs
 .Cm receive
 .Op Fl FhMnsuv
+.Op Fl k
 .Op Fl o Sy origin Ns = Ns Ar snapshot
 .Op Fl o Ar property Ns = Ns Ar value
 .Op Fl x Ar property
@@ -38,6 +39,7 @@
 .Nm zfs
 .Cm receive
 .Op Fl FhMnsuv
+.Op Fl k
 .Op Fl d Ns | Ns Fl e
 .Op Fl o Sy origin Ns = Ns Ar snapshot
 .Op Fl o Ar property Ns = Ns Ar value
@@ -59,6 +61,7 @@
 .Nm zfs
 .Cm receive
 .Op Fl FhMnsuv
+.Op Fl k
 .Op Fl o Sy origin Ns = Ns Ar snapshot
 .Op Fl o Ar property Ns = Ns Ar value
 .Op Fl x Ar property
@@ -68,6 +71,7 @@
 .Nm zfs
 .Cm receive
 .Op Fl FhMnsuv
+.Op Fl k
 .Op Fl d Ns | Ns Fl e
 .Op Fl o Sy origin Ns = Ns Ar snapshot
 .Op Fl o Ar property Ns = Ns Ar value
@@ -242,6 +246,46 @@ If receiving an incremental replication stream
 .Nm zfs Cm send Fl R Op Fl i Ns | Ns Fl I
 .Pc ,
 destroy snapshots and file systems that do not exist on the sending side.
+.It Fl k
+Clone the received blocks onto each other before the snapshot is taken.
+Where two or more blocks the stream wrote are identical, all but one become
+clones of it, so data the stream carries several times is stored once.
+The pass looks at nothing outside the stream, and writes nothing to the pool
+but the clones and the holes that replace all-zero blocks.
+Like a
+.Nm zpool Cm clonedup
+run, it leaves immutable files alone, and clones nothing into a file whose
+owner, group or project has reached its block quota.
+The command returns only when the pass is done.
+.Pp
+The pass is skipped for raw streams, for encrypted
+datasets, for datasets with
+.Sy clonedup Ns = Ns Sy off
+or
+.Sy source ,
+when the
+.Sy block_cloning
+feature is not enabled or
+.Sy zfs_bclone_enabled
+is 0, when
+.Sy zfs_clonedup_apply_enabled
+is 0, while a
+.Nm zpool Cm clonedup
+run is scanning or still applying, and while another receive's pass is
+running.
+A skipped pass prints a warning with the reason on standard error.
+A pass that stops early, because of a signal or an error, or because block
+cloning or the apply was switched off, prints a warning with the reason and
+what it had cloned and saved by then.
+In either case the receive itself completes.
+With
+.Fl v ,
+the receive also reports what a finished pass cloned and saved.
+A paused scrub does not stop the pass.
+It cannot be used with
+.Fl A
+or
+.Fl c .
 .It Fl d
 Discard the first element of the sent snapshot's file system name, using the
 remaining elements to determine the name of the target file system for the new
