@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+. "$STF_SUITE"/include/libtest.shlib
+
+# Helpers for the zhack scrub tests: a pool on file vdevs that the tests
+# export, scrub with zhack, and import again.
+
+ZS_DIR="$TEST_BASE_DIR/zhack_scrub"
+ZS_VDEV1="$ZS_DIR/vdev1"
+ZS_VDEV2="$ZS_DIR/vdev2"
+ZS_SIZE_MB=512
+
+function zs_cleanup
+{
+	poolexists "$TESTPOOL" && destroy_pool "$TESTPOOL"
+	log_must restore_tunable SCAN_SUSPEND_PROGRESS
+	rm -rf "$ZS_DIR"
+}
+
+# zs_create <mirror|single>: create $TESTPOOL and write $ZS_FILE to it.
+function zs_create
+{
+	log_must save_tunable SCAN_SUSPEND_PROGRESS
+	log_must mkdir -p "$ZS_DIR"
+	log_must truncate -s ${ZS_SIZE_MB}M "$ZS_VDEV1" "$ZS_VDEV2"
+	if [[ $1 == mirror ]]; then
+		log_must zpool create -f -O compression=off "$TESTPOOL" \
+		    mirror "$ZS_VDEV1" "$ZS_VDEV2"
+	else
+		log_must zpool create -f -O compression=off "$TESTPOOL" \
+		    "$ZS_VDEV1"
+	fi
+	ZS_FILE="$(get_prop mountpoint "$TESTPOOL")/file"
+	log_must file_write -o create -f "$ZS_FILE" -b 1048576 -c 128 -d R
+	log_must sync_pool "$TESTPOOL"
+}
+
+function zs_export
+{
+	log_must zpool export "$TESTPOOL"
+}
+
+function zs_import
+{
+	log_must zpool import -d "$ZS_DIR" "$TESTPOOL"
+}
+
+# zs_zhack_scrub [scrub options]: run zhack scrub on the exported pool and
+# leave its output in $ZS_OUT.
+function zs_zhack_scrub
+{
+	ZS_OUT=$(zhack -d "$ZS_DIR" scrub "$@" "$TESTPOOL" 2>&1)
+	typeset rc=$?
+	log_note "zhack scrub $*: rc=$rc: $ZS_OUT"
+	return $rc
+}
+
+# zs_bytes <field>: a byte count from the summary line in $ZS_OUT, for
+# "examined" or "repaired", converted from zfs_nicebytes() form.
+function zs_bytes
+{
+	typeset n=$(echo "$ZS_OUT" | awk -v f="$1" '
+	    /^scrub finished:/ {
+		for (i = 1; i <= NF; i++) {
+			w = $(i + 1); sub(/,$/, "", w)
+			if (w == f) { print $i; exit }
+		}
+	    }')
+	[[ -n $n ]] || log_fail "no '$1' count in: $ZS_OUT"
+	echo "$n" | awk '
+	    {
+		m = 1; v = $0
+		if (sub(/K$/, "", v)) m = 1024
+		else if (sub(/M$/, "", v)) m = 1024 ^ 2
+		else if (sub(/G$/, "", v)) m = 1024 ^ 3
+		else sub(/B$/, "", v)
+		printf "%d\n", v * m
+	    }'
+}
