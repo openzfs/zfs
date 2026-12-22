@@ -33,6 +33,7 @@
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/prefetch.h>
+#include <linux/rcupdate.h>
 
 /*
  * Linux 3.16 replaced smp_mb__{before,after}_{atomic,clear}_{dec,inc,bit}()
@@ -834,9 +835,20 @@ spl_kmem_cache_destroy(spl_kmem_cache_t *skc)
 {
 	DECLARE_WAIT_QUEUE_HEAD(wq);
 	taskqid_t id;
+	boolean_t busy;
 
 	ASSERT(skc->skc_magic == SKC_MAGIC);
 	ASSERT(skc->skc_flags & (KMC_KVMEM | KMC_SLAB));
+
+	/*
+	 * Let pending RCU frees into this cache finish before it is
+	 * marked for destruction.
+	 */
+	spin_lock(&skc->skc_lock);
+	busy = (skc->skc_obj_alloc != 0 || skc->skc_obj_emergency != 0);
+	spin_unlock(&skc->skc_lock);
+	if (busy || percpu_counter_sum(&skc->skc_linux_alloc) != 0)
+		rcu_barrier();
 
 	down_write(&spl_kmem_cache_sem);
 	list_del_init(&skc->skc_list);
