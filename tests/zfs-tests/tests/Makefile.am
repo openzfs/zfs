@@ -415,6 +415,7 @@ ZTS_DATA_FILES = \
 	functional/redundancy/redundancy.kshlib \
 	functional/refreserv/refreserv.cfg \
 	functional/removal/removal.kshlib \
+	functional/replacement/replace_unreadable.kshlib \
 	functional/replacement/replacement.cfg \
 	functional/reservation/reservation.cfg \
 	functional/reservation/reservation.shlib \
@@ -2375,12 +2376,18 @@ ZTS_SCRIPT_FILES = \
 	functional/replacement/rebuild_online_leaf.ksh \
 	functional/replacement/rebuild_raidz.ksh \
 	functional/replacement/rebuild_reopen.ksh \
+	functional/replacement/replace_dead_unreadable.ksh \
+	functional/replacement/replace_faulted_unreadable.ksh \
 	functional/replacement/replace_import.ksh \
 	functional/replacement/replace_rebuild.ksh \
 	functional/replacement/replace_resilver.ksh \
 	functional/replacement/replace_resilver_sit_out.ksh \
+	functional/replacement/replace_write_errors.ksh \
+	functional/replacement/resilver_read_errors.ksh \
 	functional/replacement/resilver_restart_001.ksh \
 	functional/replacement/resilver_restart_002.ksh \
+	functional/replacement/resilver_unreadable_detach.ksh \
+	functional/replacement/resilver_unreadable_removed.ksh \
 	functional/replacement/scrub_cancel.ksh \
 	functional/replacement/setup.ksh \
 	functional/reservation/cleanup.ksh \
