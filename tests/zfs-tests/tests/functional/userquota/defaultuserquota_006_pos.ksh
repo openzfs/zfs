@@ -45,7 +45,7 @@ log_assert "Check zfs get all will print out default{user|group}quota"
 log_must zfs set defaultuserquota=50m $QFS
 log_must zfs set defaultgroupquota=100m $QFS
 
-log_must zfs get all $QFS | grep defaultuserquota
-log_must zfs get all $QFS | grep defaultgroupquota
+log_must eval "zfs get all $QFS | grep defaultuserquota"
+log_must eval "zfs get all $QFS | grep defaultgroupquota"
 
 log_pass "zfs get all will print out default{user|group}quota"
