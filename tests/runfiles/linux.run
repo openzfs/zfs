@@ -160,8 +160,9 @@ tests = ['fallocate_extend_timestamps', 'fallocate_odirect_append',
 tags = ['functional', 'fallocate']
 
 [tests/functional/fault:Linux]
-tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
-    'auto_replace_001_pos', 'auto_replace_002_pos', 'auto_spare_001_pos',
+tests = ['auto_fault_export_import', 'auto_offline_001_pos',
+    'auto_online_001_pos', 'auto_online_002_pos', 'auto_replace_001_pos',
+    'auto_replace_002_pos', 'auto_spare_001_pos',
     'auto_spare_002_pos', 'auto_spare_double', 'auto_spare_multiple',
     'auto_spare_ashift', 'auto_spare_rotational', 'auto_spare_shared',
     'decrypt_fault',
