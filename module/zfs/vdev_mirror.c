@@ -570,6 +570,62 @@ vdev_mirror_retry_compare(zio_t *zio, mirror_map_t *mm)
 }
 
 /*
+ * Returns B_TRUE if every txg in vd's DTL_MISSING is also in other's.
+ */
+static boolean_t
+vdev_mirror_dtl_subset(vdev_t *vd, vdev_t *other)
+{
+	zfs_range_tree_t *rt = zfs_range_tree_create(NULL, ZFS_RANGE_SEG64,
+	    NULL, 0, 0);
+	zfs_btree_index_t where;
+	boolean_t subset = B_TRUE;
+
+	/* Copy vd's DTL, so that the two DTL locks are never held together. */
+	mutex_enter(&vd->vdev_dtl_lock);
+	zfs_range_tree_walk(vd->vdev_dtl[DTL_MISSING], zfs_range_tree_add, rt);
+	mutex_exit(&vd->vdev_dtl_lock);
+
+	mutex_enter(&other->vdev_dtl_lock);
+	for (zfs_range_seg_t *rs = zfs_btree_first(&rt->rt_root, &where);
+	    rs != NULL && subset; rs = zfs_btree_next(&rt->rt_root, &where,
+	    &where)) {
+		uint64_t start = zfs_rs_get_start(rs, rt);
+		subset = zfs_range_tree_contains(other->vdev_dtl[DTL_MISSING],
+		    start, zfs_rs_get_end(rs, rt) - start);
+	}
+	mutex_exit(&other->vdev_dtl_lock);
+
+	zfs_range_tree_vacate(rt, NULL, NULL);
+	zfs_range_tree_destroy(rt);
+	return (subset);
+}
+
+/*
+ * A rebuild falls back to reading child c, which missed writes (see
+ * vdev_mirror_child_complete()), when no complete child can be read.  What
+ * c returns is written, unverified, to every other child with an error (see
+ * vdev_mirror_io_done()).  That's harmless only if those children missed
+ * every write that c missed.  Otherwise the copy replaces their current
+ * data: e.g. when the old child of a replacing or spare vdev fails writes
+ * while the new child is rebuilt, the blocks written then are only on the
+ * new child, and a copy from the old child destroys them.  The common case
+ * still works: an old child that missed writes only before the new child
+ * was attached.
+ */
+static boolean_t
+vdev_mirror_rebuild_source_ok(mirror_map_t *mm, int c)
+{
+	for (int t = 0; t < mm->mm_children; t++) {
+		mirror_child_t *mc = &mm->mm_child[t];
+
+		if (t != c && mc->mc_error != 0 &&
+		    !vdev_mirror_dtl_subset(mm->mm_child[c].mc_vd, mc->mc_vd))
+			return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
+/*
  * Try to find a vdev whose DTL doesn't contain the block we want to read
  * preferring vdevs based on determined load. If we can't, try the read on
  * any vdev we haven't already tried.
@@ -649,15 +705,37 @@ vdev_mirror_child_select(zio_t *zio)
 		return (vdev_mirror_preferred_child_randomize(zio));
 	}
 
-	if (incomplete != -1)
-		return (incomplete);
+	/*
+	 * If a rebuild can't safely read a child that missed writes, the read
+	 * fails, and these blocks are left to a resilver or scrub, which
+	 * verifies checksums.  (Reading a child that the rebuild repairs
+	 * instead would repair nothing.)
+	 */
+	if (incomplete != -1) {
+		for (c = incomplete; c < mm->mm_children; c++) {
+			mirror_child_t *mc = &mm->mm_child[c];
+
+			if (!mc->mc_tried && !mc->mc_skipped &&
+			    vdev_mirror_rebuild_source_ok(mm, c))
+				return (c);
+		}
+		return (-1);
+	}
 
 	/*
 	 * Every device is either missing or has this txg in its DTL.
 	 * Look for any child we haven't already tried before giving up.
+	 * A rebuild read has no checksum, though: a child whose DTL says
+	 * it is missing the data would return whatever it holds as good
+	 * data, and vdev_mirror_io_done() would then write that over the
+	 * children whose reads failed.  A rebuild read fails instead.
 	 */
 	for (c = 0; c < mm->mm_children; c++) {
-		if (!mm->mm_child[c].mc_tried)
+		mirror_child_t *mc = &mm->mm_child[c];
+
+		if (rebuild && mc->mc_skipped)
+			continue;
+		if (!mc->mc_tried)
 			return (c);
 	}
 
