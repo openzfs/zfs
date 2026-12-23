@@ -49,7 +49,7 @@ for vdevtype in "" "mirror" "raidz" "raidz2" "draid"; do
 	leaves=$(read_gang_header $TESTPOOL $first_block 1000 | \
 		grep -v HOLE | grep -v "^Found")
 	first_child=$(echo "$leaves" | head -n 1)
-	check_gang_bp $first_child
+	check_is_gang_bp "$first_child"
 
 	num_leaves=$(echo "$leaves" | wc -l)
 	[[ "$num_leaves" -gt 3 ]] && \
@@ -65,7 +65,7 @@ for vdevtype in "" "mirror" "raidz" "raidz2" "draid"; do
 	leaves=$(read_gang_header $TESTPOOL $first_block 1000 | \
 		grep -v HOLE | grep -v "^Found")
 	first_child=$(echo "$leaves" | head -n 1)
-	check_not_gang_bp $first_child
+	check_not_gang_bp "$first_child"
 
 	num_leaves=$(echo "$leaves" | wc -l)
 	[[ "$num_leaves" -gt 3 ]] || \
