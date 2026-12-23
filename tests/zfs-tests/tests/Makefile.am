@@ -563,6 +563,7 @@ ZTS_SCRIPT_FILES = \
 	functional/alloc_class/alloc_class_020_pos.ksh \
 	functional/alloc_class/cleanup.ksh \
 	functional/alloc_class/setup.ksh \
+	functional/anyraid/anyraid_attach_rebuild_neg.ksh \
 	functional/anyraid/anyraid_checkpoint.ksh \
 	functional/anyraid/anyraid_clean_mirror_001_pos.ksh \
 	functional/anyraid/anyraid_clean_mirror_002_pos.ksh \
