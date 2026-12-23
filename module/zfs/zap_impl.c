@@ -78,6 +78,19 @@ zap_normalize(zap_t *zap, const char *name, char *namenorm, int normflags,
 	return (err);
 }
 
+/* With empty input, u8_textprep_str() only validates the flags. */
+boolean_t
+zap_normflags_valid(int normflags)
+{
+	size_t len = 0;
+	int err = 0;
+
+	(void) u8_textprep_str(NULL, &len, NULL, &len, normflags,
+	    U8_UNICODE_LATEST, &err);
+
+	return (err == 0);
+}
+
 zap_name_t *
 zap_name_alloc(zap_t *zap, boolean_t longname)
 {

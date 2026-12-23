@@ -1721,6 +1721,93 @@ test_norm_conflict(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/*
+ * Copy a ZAP's blocks to a new dnode with different normalization flags and
+ * destroy the old one. The new blocks have no dbuf user attached, as if they
+ * had just been read from disk.
+ */
+static dnode_t *
+mock_zap_reload_norm(dnode_t *dn, uint64_t normflags)
+{
+	size_t nblocks = mock_dnode_block_count((mock_dnode_t *)dn);
+	dmu_buf_t *db, *ndb;
+
+	unit_ok(dmu_buf_hold_by_dnode(dn, 0, FTAG, &db, 0));
+	size_t blksize = db->db_size;
+	dmu_buf_rele(db, FTAG);
+
+	dnode_t *ndn = (dnode_t *)mock_dnode_create(blksize, DMU_OTN_ZAP_DATA);
+	for (size_t i = 0; i < nblocks; i++) {
+		unit_ok(dmu_buf_hold_by_dnode(dn, i * blksize, FTAG, &db, 0));
+		unit_ok(dmu_buf_hold_by_dnode(ndn, i * blksize, FTAG, &ndb, 0));
+		memcpy(ndb->db_data, db->db_data, blksize);
+		if (i == 0 && mock_zap_is_fatzap(dn))
+			((zap_phys_t *)ndb->db_data)->zap_normflags = normflags;
+		else if (i == 0)
+			((mzap_phys_t *)ndb->db_data)->mz_normflags = normflags;
+		dmu_buf_rele(ndb, FTAG);
+		dmu_buf_rele(db, FTAG);
+	}
+
+	mock_zap_destroy(dn);
+	return (ndn);
+}
+
+/*
+ * A ZAP with invalid on-disk normalization flags must be rejected, and one with
+ * any valid combination must be accepted.
+ */
+static MunitResult
+test_norm_flags(const MunitParameter params[], void *data)
+{
+	(void) data;
+
+	static const uint64_t valid[] = {
+		0,
+		U8_TEXTPREP_NFD, U8_TEXTPREP_NFC,
+		U8_TEXTPREP_NFKD, U8_TEXTPREP_NFKC,
+	};
+	static const uint64_t invalid[] = {
+		U8_CANON_COMP,
+		U8_TEXTPREP_NFD | U8_TEXTPREP_NFKD,
+		U8_TEXTPREP_NFC | U8_TEXTPREP_NFKC,
+		0xff,
+	};
+
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	uint64_t v = 1;
+
+	for (size_t i = 0; i < 2 * ARRAY_SIZE(valid); i++) {
+		uint64_t flags = valid[i / 2] |
+		    (i % 2 ? U8_TEXTPREP_TOUPPER : 0);
+		dnode_t *dn = mock_zap_create_norm_params(params, "type",
+		    flags);
+		unit_ok(zap_add_by_dnode(dn, "hello", sizeof (uint64_t), 1,
+		    &v, tx));
+		dn = mock_zap_reload_norm(dn, flags);
+		unit_ok(zap_lookup_by_dnode(dn, "hello", sizeof (uint64_t), 1,
+		    &v));
+		mock_zap_destroy(dn);
+	}
+
+	for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+		dnode_t *dn = mock_zap_create_params(params, "type");
+		unit_ok(zap_add_by_dnode(dn, "hello", sizeof (uint64_t), 1,
+		    &v, tx));
+		dn = mock_zap_reload_norm(dn, invalid[i]);
+		/* A failed open must not leave any state behind. */
+		unit_err(zap_lookup_by_dnode(dn, "hello", sizeof (uint64_t), 1,
+		    &v), EIO);
+		unit_err(zap_add_by_dnode(dn, "new", sizeof (uint64_t), 1,
+		    &v, tx), EIO);
+		mock_zap_destroy(dn);
+	}
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+
+	return (MUNIT_OK);
+}
+
 /* A normalized lookup can return the original name form on request. */
 static MunitResult
 test_norm_realname(const MunitParameter params[], void *data)
@@ -1928,6 +2015,7 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("norm_conflict",	test_norm_conflict, zap_type_params),
 	UNIT_TEST("norm_realname",	test_norm_realname, zap_type_params),
 	UNIT_TEST("norm_remove",	test_norm_remove, zap_type_params),
+	UNIT_TEST("norm_flags",		test_norm_flags, zap_type_params),
 
 	{ 0 },
 };
