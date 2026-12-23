@@ -447,6 +447,28 @@ dmu_os_is_l2cacheable(objset_t *os)
 }
 
 /*
+ * Check that no block tree of the dnodes in an objset block is deeper than
+ * dbuf_hold_impl() can recurse.  Their slots and bonus buffers aren't used.
+ */
+static boolean_t
+dmu_objset_nlevels_are_valid(arc_buf_t *buf)
+{
+	const objset_phys_t *osp = buf->b_data;
+
+	if (osp->os_meta_dnode.dn_nlevels > DN_MAX_LEVELS)
+		return (B_FALSE);
+	if (OBJSET_BUF_HAS_USERUSED(buf) &&
+	    (osp->os_userused_dnode.dn_nlevels > DN_MAX_LEVELS ||
+	    osp->os_groupused_dnode.dn_nlevels > DN_MAX_LEVELS))
+		return (B_FALSE);
+	if (OBJSET_BUF_HAS_PROJECTUSED(buf) &&
+	    osp->os_projectused_dnode.dn_nlevels > DN_MAX_LEVELS)
+		return (B_FALSE);
+
+	return (B_TRUE);
+}
+
+/*
  * Instantiates the objset_t in-memory structure corresponding to the
  * objset_phys_t that's pointed to by the specified blkptr_t.
  */
@@ -507,6 +529,14 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 			if (err == ECKSUM)
 				err = SET_ERROR(EIO);
 			return (err);
+		}
+
+		if (!dmu_objset_nlevels_are_valid(os->os_phys_buf)) {
+			zfs_dbgmsg("damaged dnode in objset block: "
+			    "objset=%llu", (u_longlong_t)zb.zb_objset);
+			arc_buf_destroy(os->os_phys_buf, &os->os_phys_buf);
+			kmem_free(os, sizeof (objset_t));
+			return (SET_ERROR(EIO));
 		}
 
 		if (spa_version(spa) < SPA_VERSION_USERSPACE)
