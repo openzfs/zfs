@@ -2194,6 +2194,12 @@ A minimum of
 .Em 100 ms
 is enforced.
 .Pp
+If the labels show that this host last imported the pool, the activity
+check is not extended to cover the
+.Sy zfs_multihost_fail_intervals
+recorded in the best uberblock, since no other host is left to suspend
+the pool.
+.Pp
 .Sy 0 No is equivalent to Sy 1 .
 .
 .It Sy zfs_multihost_fail_intervals Ns = Ns Sy 10 Pq uint
@@ -2210,7 +2216,8 @@ device.
 Otherwise, the pool will be suspended if
 .Sy zfs_multihost_fail_intervals No \(mu Sy zfs_multihost_interval
 milliseconds pass without a successful MMP write.
-This guarantees the activity test will see MMP writes if the pool is imported.
+This guarantees the activity test will see MMP writes if the pool is imported
+on another host.
 .Sy 1 No is equivalent to Sy 2 ;
 this is necessary to prevent the pool from being suspended
 due to normal, small I/O latency variations.
