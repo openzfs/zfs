@@ -5759,7 +5759,7 @@ zio_checksum_generate(zio_t *zio)
 static zio_t *
 zio_checksum_verify(zio_t *zio)
 {
-	zio_bad_cksum_t info;
+	zio_bad_cksum_t info = { 0 };
 	blkptr_t *bp = zio->io_bp;
 	int error;
 
