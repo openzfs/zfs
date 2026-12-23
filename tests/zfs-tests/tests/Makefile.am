@@ -1881,6 +1881,7 @@ ZTS_SCRIPT_FILES = \
 	functional/failmode/failmode_dmu_tx_continue.ksh \
 	functional/failmode/failmode_fsync_wait.ksh \
 	functional/failmode/failmode_fsync_continue.ksh \
+	functional/failmode/failmode_reguid.ksh \
 	functional/failmode/failmode_msync_wait.ksh \
 	functional/failmode/failmode_msync_continue.ksh \
 	functional/failmode/failmode_osync_wait.ksh \
