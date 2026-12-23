@@ -87,14 +87,32 @@ EOF
   cat /etc/apt/apt-mirrors.txt
 }
 
+# A slow mirror is given up after five minutes.  That limit covers only the
+# download: stopping dpkg halfway leaves it in a state that makes every later
+# apt-get install fail ("dpkg was interrupted").  For the same reason there is
+# no retry when the installation itself hangs until its own limit, which is
+# only there to end the job.  It normally takes a minute or two.
 install_apt_packages() {
-  if ! timeout 5m sudo apt-get install -y "$@"; then
+  local rc=0
+  if ! timeout 5m sudo apt-get install -y --download-only "$@"; then
     sudo sed -i '1d' /etc/apt/apt-mirrors.txt
     echo "Retrying with next mirror:"
     cat /etc/apt/apt-mirrors.txt
     sudo apt-get -y update
-    sudo apt-get install -y "$@"
   fi
+  timeout -k 30s 20m sudo apt-get install -y "$@" || rc=$?
+  case $rc in
+  0)
+    ;;
+  124|137)
+    echo "The package installation took more than 20 minutes, giving up."
+    return "$rc"
+    ;;
+  *)
+    echo "The package installation failed ($rc), trying once more:"
+    timeout -k 30s 20m sudo apt-get install -y "$@"
+    ;;
+  esac
 }
 
 setup_fast_apt_mirrors
