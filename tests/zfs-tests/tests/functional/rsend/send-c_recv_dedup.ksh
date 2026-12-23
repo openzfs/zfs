@@ -31,7 +31,7 @@
 
 verify_runnable "both"
 
-log_pass "Verify a compressed stream can be received into a deduped filesystem"
+log_assert "Verify a compressed stream can be received into a deduped filesystem"
 log_onexit cleanup_pool $POOL2
 
 typeset sendfs=$POOL2/sendfs
@@ -51,6 +51,6 @@ log_must eval "zfs send -c $sendfs@snap0 >$stream0"
 
 # Finally, make sure the receive works correctly.
 log_must eval "zfs recv -d $recvfs <$stream0"
-cmp_ds_cont $sendfs $recvfs
+log_must cmp_ds_cont $sendfs $recvfs/sendfs
 
 log_pass "The compressed stream could be received into a deduped filesystem"
