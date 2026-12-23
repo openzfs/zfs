@@ -24,8 +24,11 @@
 # Verify that send -L can not be turned off in an incremental.
 #
 
+stream=$TEST_BASE_DIR/stream.$$
+
 function cleanup
 {
+	rm -f $stream
 	log_must_busy zfs destroy -r $TESTPOOL/fs
 	log_must_busy zfs destroy -r $TESTPOOL/recv
 }
@@ -60,7 +63,9 @@ log_must zfs send -c -L -i @snap $TESTPOOL/fs@snap2 | zfs recv $TESTPOOL/recv/no
 log_must diff /$TESTPOOL/fs/file /$TESTPOOL/recv/noL-L/file
 
 log_must zfs send -c -L $TESTPOOL/fs@snap | zfs recv $TESTPOOL/recv/L-noL
-log_mustnot zfs send -c -i @snap $TESTPOOL/fs@snap2 | zfs recv $TESTPOOL/recv/L-noL
+log_must eval "zfs send -c -i @snap $TESTPOOL/fs@snap2 >$stream"
+log_mustnot_expect "destination contains large blocks" \
+    eval "zfs recv $TESTPOOL/recv/L-noL <$stream"
 log_must diff /$TESTPOOL/fs/.zfs/snapshot/snap/file /$TESTPOOL/recv/L-noL/file
 
 log_pass "Verify toggling send -L works as expected"
