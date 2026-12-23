@@ -157,6 +157,10 @@ tzap_try_promote(zap_t *zap, int integer_size, uint64_t num_integers,
 				return (B_FALSE);
 			VERIFY0(dmu_object_set_blocksize(zap->zap_objset,
 			    zap->zap_object, newsz, 0, tx));
+			if (newsz > SPA_OLD_MAXBLOCKSIZE) {
+				zap_flag_feature(zap,
+				    SPA_FEATURE_LARGE_MICROZAP, tx);
+			}
 		}
 		tzap_reencode_micro_to_tiny(zap, chunk, tx);
 	}
@@ -426,6 +430,8 @@ tzap_try_chunk_upgrade(zap_t *zap, uint16_t stride, size_t keylen,
 			return (B_FALSE);
 		VERIFY0(dmu_object_set_blocksize(zap->zap_objset,
 		    zap->zap_object, newsz, 0, tx));
+		if (newsz > SPA_OLD_MAXBLOCKSIZE)
+			zap_flag_feature(zap, SPA_FEATURE_LARGE_MICROZAP, tx);
 	}
 
 	return (tzap_upgrade_chunk(zap, new_chunk, tx) == 0);
