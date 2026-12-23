@@ -2798,6 +2798,7 @@ ZTS_SCRIPT_FILES = \
 	functional/zap_shrink/cleanup.ksh \
 	functional/zap_shrink/zap_shrink_001_pos.ksh \
 	functional/zap_shrink/zap_shrink_002_pos.ksh \
+	functional/zap_shrink/zap_shrink_003_pos.ksh \
 	functional/zap_shrink/setup.ksh \
 	functional/zap/cleanup.ksh \
 	functional/zap/zap_tiny_feature_009.ksh \
