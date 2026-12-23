@@ -57,7 +57,7 @@ tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
 tags = ['functional', 'block_cloning']
 
 [tests/functional/chattr:Linux]
-tests = ['chattr_001_pos', 'chattr_002_neg']
+tests = ['chattr_001_pos', 'chattr_002_neg', 'chattr_005_pos']
 tags = ['functional', 'chattr']
 
 [tests/functional/cli_root/zfs:Linux]
@@ -310,7 +310,7 @@ tags = ['functional', 'zvol', 'zvol_misc']
 
 [tests/functional/idmap_mount:Linux]
 tests = ['idmap_mount_001', 'idmap_mount_002', 'idmap_mount_003',
-    'idmap_mount_004', 'idmap_mount_005']
+    'idmap_mount_004', 'idmap_mount_005', 'idmap_mount_006']
 tags = ['functional', 'idmap_mount']
 
 [tests/unit/libtest:Linux]

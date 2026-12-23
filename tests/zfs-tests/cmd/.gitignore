@@ -19,6 +19,7 @@
 /file_uncached
 /file_write
 /get_diff
+/file_attr
 /getfsuuid
 /getversion
 /ioctl_unterminated
