@@ -331,10 +331,12 @@ zfs_cmpldev(uint64_t dev)
 	return (dev);
 }
 
-static void
+static int
 zfs_znode_sa_init(zfsvfs_t *zfsvfs, znode_t *zp,
     dmu_buf_t *db, dmu_object_type_t obj_type, sa_handle_t *sa_hdl)
 {
+	int error;
+
 	ASSERT(zfs_znode_held(zfsvfs, zp->z_id));
 
 	mutex_enter(&zp->z_lock);
@@ -342,8 +344,12 @@ zfs_znode_sa_init(zfsvfs_t *zfsvfs, znode_t *zp,
 	ASSERT0P(zp->z_sa_hdl);
 	ASSERT0P(zp->z_acl_cached);
 	if (sa_hdl == NULL) {
-		VERIFY0(sa_handle_get_from_db(zfsvfs->z_os, db, zp,
-		    SA_HDL_SHARED, &zp->z_sa_hdl));
+		error = sa_handle_get_from_db(zfsvfs->z_os, db, zp,
+		    SA_HDL_SHARED, &zp->z_sa_hdl);
+		if (error != 0) {
+			mutex_exit(&zp->z_lock);
+			return (error);
+		}
 	} else {
 		zp->z_sa_hdl = sa_hdl;
 		sa_set_userp(sa_hdl, zp);
@@ -352,6 +358,8 @@ zfs_znode_sa_init(zfsvfs_t *zfsvfs, znode_t *zp,
 	zp->z_is_sa = (obj_type == DMU_OT_SA) ? B_TRUE : B_FALSE;
 
 	mutex_exit(&zp->z_lock);
+
+	return (0);
 }
 
 void
@@ -556,7 +564,11 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp->z_blksz = blksz;
 	zp->z_sync_cnt = 0;
 
-	zfs_znode_sa_init(zfsvfs, zp, db, obj_type, hdl);
+	if (zfs_znode_sa_init(zfsvfs, zp, db, obj_type, hdl) != 0) {
+		/* There is no SA handle to drop the hold on db for us. */
+		sa_buf_rele(db, NULL);
+		goto error;
+	}
 
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MODE(zfsvfs), NULL, &mode, 8);
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_GEN(zfsvfs), NULL, &tmp_gen, 8);
@@ -1273,7 +1285,12 @@ zfs_rezget(znode_t *zp)
 		return (SET_ERROR(EINVAL));
 	}
 
-	zfs_znode_sa_init(zfsvfs, zp, db, doi.doi_bonus_type, NULL);
+	err = zfs_znode_sa_init(zfsvfs, zp, db, doi.doi_bonus_type, NULL);
+	if (err != 0) {
+		sa_buf_rele(db, NULL);
+		zfs_znode_hold_exit(zfsvfs, zh);
+		return (err);
+	}
 
 	/* reload cached values */
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_GEN(zfsvfs), NULL,
