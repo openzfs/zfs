@@ -1097,6 +1097,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_rewrite/zfs_rewrite_skip_current.ksh \
 	functional/cli_root/zfs_rewrite/zfs_rewrite_skip_snapshot.ksh \
 	functional/cli_root/zfs_rewrite/zfs_rewrite_skip_width.ksh \
+	functional/cli_root/zfs_rewrite/zfs_rewrite_volume.ksh \
 	functional/cli_root/zfs_rollback/cleanup.ksh \
 	functional/cli_root/zfs_rollback/setup.ksh \
 	functional/cli_root/zfs_rollback/zfs_rollback_001_pos.ksh \
