@@ -87,6 +87,7 @@
     ZFS_ACL_OBJ_ACE)
 
 #define	ALL_MODE_EXECS (S_IXUSR | S_IXGRP | S_IXOTH)
+#define	ALL_MODE_WRITES (S_IWUSR | S_IWGRP | S_IWOTH)
 
 static uint16_t
 zfs_ace_v0_get_type(void *acep)
@@ -879,6 +880,8 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 	int		entry_type;
 	mode_t		mode;
 	mode_t		seen = 0;
+	mode_t		append = 0;
+	mode_t		append_seen = 0;
 	zfs_ace_hdr_t 	*acep = NULL;
 	uint64_t	who;
 	uint16_t	iflags, type;
@@ -917,6 +920,13 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 					mode |= S_IWUSR;
 				}
 			}
+			if ((access_mask & ACE_APPEND_DATA) &&
+			    (!(append_seen & S_IWUSR))) {
+				append_seen |= S_IWUSR;
+				if (type == ALLOW) {
+					append |= S_IWUSR;
+				}
+			}
 			if ((access_mask & ACE_EXECUTE) &&
 			    (!(seen & S_IXUSR))) {
 				seen |= S_IXUSR;
@@ -938,6 +948,13 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 				seen |= S_IWGRP;
 				if (type == ALLOW) {
 					mode |= S_IWGRP;
+				}
+			}
+			if ((access_mask & ACE_APPEND_DATA) &&
+			    (!(append_seen & S_IWGRP))) {
+				append_seen |= S_IWGRP;
+				if (type == ALLOW) {
+					append |= S_IWGRP;
 				}
 			}
 			if ((access_mask & ACE_EXECUTE) &&
@@ -988,6 +1005,26 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 					}
 				}
 			}
+			if ((access_mask & ACE_APPEND_DATA)) {
+				if (!(append_seen & S_IWUSR)) {
+					append_seen |= S_IWUSR;
+					if (type == ALLOW) {
+						append |= S_IWUSR;
+					}
+				}
+				if (!(append_seen & S_IWGRP)) {
+					append_seen |= S_IWGRP;
+					if (type == ALLOW) {
+						append |= S_IWGRP;
+					}
+				}
+				if (!(append_seen & S_IWOTH)) {
+					append_seen |= S_IWOTH;
+					if (type == ALLOW) {
+						append |= S_IWOTH;
+					}
+				}
+			}
 			if ((access_mask & ACE_EXECUTE)) {
 				if (!(seen & S_IXUSR)) {
 					seen |= S_IXUSR;
@@ -1018,6 +1055,12 @@ zfs_mode_compute(uint64_t fmode, zfs_acl_t *aclp,
 				an_exec_denied = B_TRUE;
 		}
 	}
+
+	/*
+	 * RFC 8881 6.3.2 sets a write bit only when both WRITE_DATA
+	 * and APPEND_DATA are allowed.
+	 */
+	mode &= ~(ALL_MODE_WRITES & ~append);
 
 	/*
 	 * Failure to allow is effectively a deny, so execute permission

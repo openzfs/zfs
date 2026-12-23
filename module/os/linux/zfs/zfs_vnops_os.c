@@ -2582,13 +2582,17 @@ top:
 				ZTOI(attrzp)->i_gid = SGID_TO_KGID(new_kgid);
 			}
 		}
+		err = zfs_acl_chown_setattr(zp);
+		ASSERT0(err);
+		/*
+		 * zfs_acl_chown_setattr() recomputes z_mode for the new
+		 * owner, so take the mode to write after it.
+		 */
 		if (!(mask & ATTR_MODE)) {
 			SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MODE(zfsvfs),
 			    NULL, &new_mode, sizeof (new_mode));
 			new_mode = zp->z_mode;
 		}
-		err = zfs_acl_chown_setattr(zp);
-		ASSERT0(err);
 		if (attrzp) {
 			err = zfs_acl_chown_setattr(attrzp);
 			ASSERT0(err);
