@@ -96,11 +96,15 @@ log_note "sequentially imported 4 pools in $sequential_time seconds"
 #
 # import half of the pools in parallel
 #
+set -A pids
 SECONDS=0
 for i in {4..7}; do
-	log_must zpool import -d $DEVICE_DIR -f $POOLNAME-$i &
+	zpool import -d $DEVICE_DIR -f $POOLNAME-$i &
+	pids+=($!)
 done
-wait
+for pid in "${pids[@]}"; do
+	log_must wait $pid
+done
 parallel_time=$SECONDS
 log_note "asyncronously imported 4 pools in $parallel_time seconds"
 
