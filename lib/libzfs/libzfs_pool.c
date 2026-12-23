@@ -2856,8 +2856,25 @@ zpool_collect_leaves(zpool_handle_t *zhp, nvlist_t *nvroot, nvlist_t *res)
 	    &child, &children);
 
 	if (children == 0) {
-		char *path = zpool_vdev_name(hdl, zhp, nvroot,
-		    VDEV_NAME_PATH);
+		const char *cpath;
+		uint64_t value;
+		char *path;
+
+		/*
+		 * zpool_find_vdev() looks the leaf up by the path in its
+		 * config, so use that path rather than the name from
+		 * zpool_vdev_name(), which has the symbolic links in it
+		 * resolved when ZPOOL_VDEV_NAME_FOLLOW_LINKS is set.
+		 */
+		if (nvlist_lookup_uint64(nvroot, ZPOOL_CONFIG_NOT_PRESENT,
+		    &value) != 0 &&
+		    nvlist_lookup_string(nvroot, ZPOOL_CONFIG_PATH,
+		    &cpath) == 0) {
+			path = zfs_strdup(hdl, cpath);
+		} else {
+			path = zpool_vdev_name(hdl, zhp, nvroot,
+			    VDEV_NAME_PATH);
+		}
 
 		if (strcmp(path, VDEV_TYPE_INDIRECT) != 0 &&
 		    strcmp(path, VDEV_TYPE_HOLE) != 0)

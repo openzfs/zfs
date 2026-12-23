@@ -1454,6 +1454,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_initialize/zpool_initialize_anyraid_attach.ksh \
 	functional/cli_root/zpool_initialize/zpool_initialize_chunk_size.ksh \
 	functional/cli_root/zpool_initialize/zpool_initialize_fault_export_import_online.ksh \
+	functional/cli_root/zpool_initialize/zpool_initialize_follow_links.ksh \
 	functional/cli_root/zpool_initialize/zpool_initialize_import_export.ksh \
 	functional/cli_root/zpool_initialize/zpool_initialize_multiple_pools.ksh \
 	functional/cli_root/zpool_initialize/zpool_initialize_offline_export_import_online.ksh \
@@ -1594,6 +1595,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_trim/setup.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_attach_detach_add_remove.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_fault_export_import_online.ksh \
+	functional/cli_root/zpool_trim/zpool_trim_follow_links.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_import_export.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_last_offset.ksh \
 	functional/cli_root/zpool_trim/zpool_trim_multiple.ksh \
