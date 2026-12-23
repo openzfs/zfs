@@ -270,6 +270,7 @@ int
 spa_all_configs(uint64_t *generation, nvlist_t **pools)
 {
 	spa_t *spa = NULL;
+	boolean_t skipped = B_FALSE;
 
 	if (*generation == spa_config_generation)
 		return (SET_ERROR(EEXIST));
@@ -280,6 +281,20 @@ spa_all_configs(uint64_t *generation, nvlist_t **pools)
 
 	*pools = fnvlist_alloc();
 	while ((spa = spa_next(spa)) != NULL) {
+		/*
+		 * Leave out a pool that another thread is still importing.
+		 * It is not imported yet, and asking for its stats would
+		 * wait for the import, which can take a while for the MMP
+		 * activity check.  Do not advance the caller's generation
+		 * then, so its next call lists the pool once imported.
+		 */
+		if (spa->spa_load_thread != NULL &&
+		    spa->spa_load_thread != curthread &&
+		    spa->spa_load_state != SPA_LOAD_OPEN) {
+			skipped = B_TRUE;
+			continue;
+		}
+
 		if (INGLOBALZONE(curproc) ||
 		    zone_dataset_visible(spa_name(spa), NULL)) {
 			mutex_enter(&spa->spa_props_lock);
@@ -288,7 +303,8 @@ spa_all_configs(uint64_t *generation, nvlist_t **pools)
 			mutex_exit(&spa->spa_props_lock);
 		}
 	}
-	*generation = spa_config_generation;
+	if (!skipped)
+		*generation = spa_config_generation;
 	spa_namespace_exit(FTAG);
 
 	return (0);
