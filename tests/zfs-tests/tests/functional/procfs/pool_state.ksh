@@ -134,12 +134,12 @@ log_onexit cleanup
 log_assert "Testing /proc/spl/kstat/zfs/<pool>/state kstat"
 
 # Test that the initial pool is healthy
-check_all $TESTPOOL "ONLINE"
+log_must check_all $TESTPOOL "ONLINE"
 
 # Fault one of the disks, and check that pool is degraded
 read -r DISK1 _ <<<"$DISKS"
 log_must zpool offline -tf $TESTPOOL $DISK1
-check_all $TESTPOOL "DEGRADED"
+log_must check_all $TESTPOOL "DEGRADED"
 log_must zpool online $TESTPOOL $DISK1
 log_must zpool clear $TESTPOOL
 

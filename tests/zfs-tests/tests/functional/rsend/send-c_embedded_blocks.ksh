@@ -69,14 +69,14 @@ log_must zfs snapshot $sendfs@now
 log_must eval "zfs send -c $sendfs@now >$stream"
 log_must eval "zstream dump -v <$stream >$dump"
 log_must eval "zfs recv -d $recvfs <$stream"
-cmp_ds_cont $sendfs $recvfs
+log_must cmp_ds_cont $sendfs $recvfs/sendfs
 verify_stream_size $stream $sendfs
 log_mustnot stream_has_features $stream embed_data
 
 log_must eval "zfs send -c -e $sendfs@now >$stream2"
 log_must eval "zstream dump -v <$stream2 >$dump2"
 log_must eval "zfs recv -d $recvfs2 <$stream2"
-cmp_ds_cont $sendfs $recvfs2
+log_must cmp_ds_cont $sendfs $recvfs2/sendfs
 verify_stream_size $stream2 $sendfs
 log_must stream_has_features $stream2 embed_data
 
