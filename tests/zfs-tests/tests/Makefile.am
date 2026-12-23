@@ -1090,6 +1090,8 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_rewrite/cleanup.ksh \
 	functional/cli_root/zfs_rewrite/setup.ksh \
 	functional/cli_root/zfs_rewrite/zfs_rewrite.ksh \
+	functional/cli_root/zfs_rewrite/zfs_rewrite_blocksize.ksh \
+	functional/cli_root/zfs_rewrite/zfs_rewrite_blocksize_snapshot.ksh \
 	functional/cli_root/zfs_rewrite/zfs_rewrite_dedup_birth.ksh \
 	functional/cli_root/zfs_rewrite/zfs_rewrite_physical.ksh \
 	functional/cli_root/zfs_rewrite/zfs_rewrite_physical_raw_send.ksh \
