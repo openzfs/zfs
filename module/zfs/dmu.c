@@ -2677,7 +2677,12 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
 		compress = ZIO_COMPRESS_OFF;
 		checksum = ZIO_CHECKSUM_OFF;
 	} else {
-		compress = zio_compress_select(os->os_spa, dn->dn_compress,
+		/* Ignore an out-of-range on-disk dn_compress. */
+		enum zio_compress dn_compress = dn->dn_compress;
+		if (dn_compress >= ZIO_COMPRESS_FUNCTIONS)
+			dn_compress = ZIO_COMPRESS_INHERIT;
+
+		compress = zio_compress_select(os->os_spa, dn_compress,
 		    compress);
 		complevel = zio_complevel_select(os->os_spa, compress,
 		    complevel, complevel);
