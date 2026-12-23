@@ -794,10 +794,20 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 		 * under writeback again after our wait was taken by another
 		 * writeback, with its current contents; our caller waits for
 		 * that, as after any WB_SYNC_ALL writepages.
+		 *
+		 * WB_SYNC_ALL ignores the page budget in nr_to_write, so lift
+		 * it for this pass. But with sync=always our caller may be the
+		 * flusher in WB_SYNC_NONE mode, which works out from
+		 * nr_to_write how many pages we wrote. So hand its own budget
+		 * back, less the pages this pass wrote. That may be negative,
+		 * as after any WB_SYNC_ALL pass.
 		 */
+		long nr_to_write = wbc->nr_to_write;
+
 		(void) filemap_fdatawait_keep_errors(mapping);
 		wbc->nr_to_write = LONG_MAX;
 		result = zpl_write_cache_pages(mapping, wbc, &for_sync);
+		wbc->nr_to_write = nr_to_write - (LONG_MAX - wbc->nr_to_write);
 		if (result == 0)
 			result = zpl_writepages_commit(zfsvfs, zp);
 		wbc->sync_mode = sync_mode;
