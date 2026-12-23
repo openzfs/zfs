@@ -36,6 +36,10 @@ tags = ['functional', 'acl', 'posix-sa']
 tests = ['anyraid_create_child_fails']
 tags = ['functional', 'anyraid']
 
+[tests/functional/append:Linux]
+tests = ['file_append_noappend']
+tags = ['functional', 'append']
+
 [tests/functional/block_cloning:Linux]
 tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
     'block_cloning_ficlonerange_partial',
