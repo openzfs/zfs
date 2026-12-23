@@ -1425,6 +1425,7 @@ dnode_buf_evict_async(void *dbu)
  * ENOENT - The requested dnode is not allocated (DNODE_MUST_BE_ALLOCATED)
  *        - The requested dnode is being freed (DNODE_MUST_BE_ALLOCATED)
  * EIO    - I/O error when reading the meta dnode dbuf.
+ *        - The on-disk dnode is damaged (DNODE_MUST_BE_ALLOCATED)
  *
  * succeeds even for free dnodes.
  */
@@ -1527,6 +1528,7 @@ dnode_hold_impl(objset_t *os, uint64_t object, int flag, int slots,
 	dnh = NULL;
 	if (dnc == NULL) {
 		dnode_children_t *winner;
+		void *free_slot = DN_SLOT_FREE;
 		int skip = 0;
 
 		dnc = kmem_zalloc(sizeof (dnode_children_t) +
@@ -1546,12 +1548,23 @@ dnode_hold_impl(objset_t *os, uint64_t object, int flag, int slots,
 			if (dn_block[i].dn_type != DMU_OT_NONE) {
 				int interior = dn_block[i].dn_extra_slots;
 
+				/*
+				 * This dnode can't be held, and it's unknown
+				 * how many slots it has.  Those after it that
+				 * look allocated may well be good dnodes, but
+				 * don't reuse those that look free.
+				 */
+				if (interior >= epb - i) {
+					interior = 0;
+					free_slot = DN_SLOT_INTERIOR;
+				}
+
 				dnode_set_slots(dnc, i, 1, DN_SLOT_ALLOCATED);
 				dnode_set_slots(dnc, i + 1, interior,
 				    DN_SLOT_INTERIOR);
 				skip = interior;
 			} else {
-				dnh[i].dnh_dnode = DN_SLOT_FREE;
+				dnh[i].dnh_dnode = free_slot;
 				skip = 0;
 			}
 		}
@@ -1605,6 +1618,14 @@ dnode_hold_impl(objset_t *os, uint64_t object, int flag, int slots,
 			if (DN_SLOT_IS_PTR(dnh->dnh_dnode)) {
 				DNODE_STAT_BUMP(dnode_hold_alloc_lock_misses);
 				dn = dnh->dnh_dnode;
+			} else if (!dnode_phys_is_valid(dn_block + idx,
+			    epb - idx)) {
+				dnode_slots_rele(dnc, idx, slots);
+				dbuf_rele(db, FTAG);
+				zfs_dbgmsg("damaged dnode: objset=%llu "
+				    "object=%llu", (u_longlong_t)
+				    dmu_objset_id(os), (u_longlong_t)object);
+				return (SET_ERROR(EIO));
 			} else {
 				dn = dnode_create(os, dn_block + idx, db,
 				    object, dnh);

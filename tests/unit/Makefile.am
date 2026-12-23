@@ -26,7 +26,8 @@ UNIT_TESTS = \
 	%D%/test_backtrace \
 	%D%/test_timer \
 	%D%/test_zfs_file \
-	%D%/test_indirect_mapping
+	%D%/test_indirect_mapping \
+	%D%/test_dnode
 if BUILD_LINUX
 UNIT_TESTS += %D%/test_fmd_timer
 endif
@@ -192,6 +193,16 @@ nodist_%C%_test_indirect_mapping_SOURCES = \
 %C%_test_indirect_mapping_LDADD = \
 	libspl.la \
 	libunit.la
+
+
+%C%_test_dnode_CFLAGS = $(AM_CFLAGS)
+
+%C%_test_dnode_SOURCES = \
+	%D%/test_dnode.c
+
+%C%_test_dnode_LDADD = \
+	libunit.la \
+	libspl.la
 
 
 %C%_test_nvpair_stress_CFLAGS = $(AM_CFLAGS) $(LIBTIRPC_CFLAGS)
