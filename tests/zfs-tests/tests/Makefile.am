@@ -1353,6 +1353,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_expand/zpool_expand_005_pos.ksh \
 	functional/cli_root/zpool_expand/zpool_expand_006_pos.ksh \
 	functional/cli_root/zpool_expand/zpool_expand_007_pos.ksh \
+	functional/cli_root/zpool_expand/zpool_expand_008_pos.ksh \
 	functional/cli_root/zpool_export/cleanup.ksh \
 	functional/cli_root/zpool_export/setup.ksh \
 	functional/cli_root/zpool_export/zpool_export_001_pos.ksh \
