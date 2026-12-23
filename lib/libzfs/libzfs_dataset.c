@@ -4144,7 +4144,7 @@ zfs_snapshot_nvl(libzfs_handle_t *hdl, nvlist_t *snaps, nvlist_t *props)
 	char pool[ZFS_MAX_DATASET_NAME_LEN];
 
 	(void) snprintf(errbuf, sizeof (errbuf),
-	    "cannot create snapshots ");
+	    "cannot create snapshots");
 
 	elem = NULL;
 	while ((elem = nvlist_next_nvpair(snaps, elem)) != NULL) {
@@ -4168,6 +4168,24 @@ zfs_snapshot_nvl(libzfs_handle_t *hdl, nvlist_t *snaps, nvlist_t *props)
 		return (-1);
 	(void) strlcpy(pool, nvpair_name(elem), sizeof (pool));
 	pool[strcspn(pool, "/@")] = '\0';
+
+	/*
+	 * The kernel fails a request that spans pools with EXDEV, the same
+	 * error it uses for two snapshots of one dataset, so check here to
+	 * report the right cause.
+	 */
+	size_t poollen = strlen(pool);
+	while ((elem = nvlist_next_nvpair(snaps, elem)) != NULL) {
+		const char *snapname = nvpair_name(elem);
+
+		if (strncmp(snapname, pool, poollen) != 0 ||
+		    (snapname[poollen] != '/' && snapname[poollen] != '@')) {
+			zfs_error_aux(hdl, "all snapshots must be in the "
+			    "same pool");
+			return (zfs_error(hdl, EZFS_CROSSTARGET, errbuf));
+		}
+	}
+
 	zpool_hdl = zpool_open(hdl, pool);
 	if (zpool_hdl == NULL)
 		return (-1);
