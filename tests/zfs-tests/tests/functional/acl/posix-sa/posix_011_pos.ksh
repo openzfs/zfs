@@ -1,0 +1,1 @@
+../posix/posix_011_pos.ksh
