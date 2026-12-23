@@ -4894,14 +4894,14 @@ zfs_freebsd_fplookup_vexec(struct vop_fplookup_vexec_args *v)
 	vp = v->a_vp;
 	zp = VTOZ_SMR(vp);
 	if (__predict_false(zp == NULL))
-		return (EAGAIN);
+		return (EFAILEDINSMR);
 	pflags = atomic_load_64(&zp->z_pflags);
 	if (pflags & ZFS_AV_QUARANTINED)
-		return (EAGAIN);
+		return (EFAILEDINSMR);
 	if (pflags & ZFS_XATTR)
-		return (EAGAIN);
+		return (EFAILEDINSMR);
 	if ((pflags & ZFS_NO_EXECS_DENIED) == 0)
-		return (EAGAIN);
+		return (EFAILEDINSMR);
 	return (0);
 }
 
@@ -4915,12 +4915,12 @@ zfs_freebsd_fplookup_symlink(struct vop_fplookup_symlink_args *v)
 	vp = v->a_vp;
 	zp = VTOZ_SMR(vp);
 	if (__predict_false(zp == NULL)) {
-		return (EAGAIN);
+		return (EFAILEDINSMR);
 	}
 
 	target = atomic_load_consume_ptr(&zp->z_cached_symlink);
 	if (target == NULL) {
-		return (EAGAIN);
+		return (EFAILEDINSMR);
 	}
 	return (cache_symlink_resolve(v->a_fpl, target, strlen(target)));
 }
@@ -7188,7 +7188,7 @@ struct vop_vector zfs_vnodeops = {
 	.vop_inactive =		zfs_freebsd_inactive,
 	.vop_need_inactive =	zfs_freebsd_need_inactive,
 	.vop_reclaim =		zfs_freebsd_reclaim,
-	.vop_fplookup_vexec = zfs_freebsd_fplookup_vexec,
+	.vop_fplookup_vexec =	zfs_freebsd_fplookup_vexec,
 	.vop_fplookup_symlink = zfs_freebsd_fplookup_symlink,
 	.vop_access =		zfs_freebsd_access,
 	.vop_allocate =		VOP_EOPNOTSUPP,
@@ -7267,8 +7267,8 @@ VFS_VOP_VECTOR_REGISTER(zfs_fifoops);
  */
 struct vop_vector zfs_shareops = {
 	.vop_default =		&default_vnodeops,
-	.vop_fplookup_vexec =	VOP_EAGAIN,
-	.vop_fplookup_symlink =	VOP_EAGAIN,
+	.vop_fplookup_vexec =	VOP_EFAILEDINSMR,
+	.vop_fplookup_symlink =	VOP_EFAILEDINSMR,
 	.vop_access =		zfs_freebsd_access,
 	.vop_inactive =		zfs_freebsd_inactive,
 	.vop_reclaim =		zfs_freebsd_reclaim,

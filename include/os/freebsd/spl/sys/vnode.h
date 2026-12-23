@@ -92,6 +92,11 @@ vn_flush_cached_data(vnode_t *vp, boolean_t sync)
 
 #define	vn_matchops(vp, vops)	((vp)->v_op == &(vops))
 
+#ifndef EFAILEDINSMR
+#define	EFAILEDINSMR	EAGAIN
+#define	VOP_EFAILEDINSMR	VOP_EAGAIN
+#endif
+
 /*
  * We will use va_spare is place of Solaris' va_mask.
  * This field is initialized in zfs_setattr().
