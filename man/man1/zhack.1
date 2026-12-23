@@ -13,7 +13,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd August 9, 2026
+.Dd December 14, 2026
 .Dt ZHACK 1
 .Os
 .
@@ -226,6 +226,96 @@ Without
 this is a dry run and no changes are made.
 The pool must be exported.
 .
+.It Xo
+.Nm zhack
+.Cm scrub
+.Op Fl t
+.Oo
+.Fl C |
+.Xo
+.Op Fl S Ar date
+.Op Fl E Ar date
+.Xc
+.Oc
+.Ar pool
+.Xc
+.It Xo
+.Nm zhack
+.Cm scrub
+.Fl e Ns | Ns Fl p Ns | Ns Fl s
+.Ar pool
+.Xc
+Import an exported
+.Ar pool
+in userland, scrub it, and export it again, for a system without the ZFS
+kernel module or for scan development.
+The options and the request are those of
+.Xr zpool-scrub 8 :
+.Fl e
+scrubs only the blocks in the error log,
+.Fl p
+pauses and
+.Fl s
+stops a scrub, and
+.Fl t ,
+.Fl C ,
+.Fl S
+and
+.Fl E
+select a thorough scrub and the range of transaction groups to scrub.
+A paused scrub resumes, and a scrub still in progress from the last import is
+finished.
+A resilver or error scrub still in progress is finished before the scrub
+starts.
+With
+.Fl e ,
+.Fl t ,
+.Fl C ,
+.Fl S
+or
+.Fl E ,
+the command fails if another scrub is in progress.
+Except with
+.Fl p
+and
+.Fl s ,
+the command waits for the scan to finish and prints a summary; import the
+pool and run
+.Nm zpool Cm status Fl v
+for the details.
+Scan tunables can be set with the global
+.Fl o
+option; those that most affect a scrub are
+.Sy zfs_scan_checkpoint_intval ,
+.Sy zfs_scan_max_ext_gap ,
+.Sy zfs_scan_mem_lim_fact ,
+.Sy zfs_scan_mem_lim_soft_fact ,
+.Sy zfs_scrub_min_time_ms ,
+.Sy zfs_no_scrub_prefetch
+and
+.Sy zfs_txg_timeout ,
+described in
+.Xr zfs 4 .
+.Pp
+The pool must be exported.
+A pool of that name imported on this system is refused, as is a pool with the
+.Sy multihost
+property set that is imported on another system.
+Otherwise make sure that no other system has the pool imported.
+If
+.Nm
+is interrupted, the pool is left as after a crash: import it as usual, and the
+scrub continues from the last progress written to the pool.
+Unlike the other subcommands,
+.Cm scrub
+refuses a pool with active read-write features that this
+.Nm
+does not support.
+Scrubbing a damaged pool writes repairs and can spread damage that a
+scrub cannot detect.
+.Nm zdb Fl cc
+checks a pool without writing to it.
+.
 .El
 .
 .Sh GLOBAL OPTIONS
@@ -283,8 +373,11 @@ tank: marked absent leaf 5646371977210937898 offline
 .
 .Sh SEE ALSO
 .Xr ztest 1 ,
+.Xr zfs 4 ,
 .Xr zpool-features 7 ,
 .Xr zpoolprops 7 ,
+.Xr zdb 8 ,
 .Xr zfs 8 ,
 .Xr zpool-import 8 ,
-.Xr zpool-online 8
+.Xr zpool-online 8 ,
+.Xr zpool-scrub 8

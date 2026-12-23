@@ -8550,23 +8550,13 @@ wait_callback(zpool_handle_t *zhp, void *data)
 static time_t
 date_string_to_sec(const char *timestr, boolean_t rounding)
 {
-	struct tm tm = {0};
-	int adjustment = rounding ? 1 : 0;
+	time_t sec;
 
-	/* Allow mktime to determine timezone. */
-	tm.tm_isdst = -1;
-
-	if (strptime(timestr, "%Y-%m-%d %H:%M", &tm) == NULL) {
-		if (strptime(timestr, "%Y-%m-%d", &tm) == NULL) {
-			fprintf(stderr, "Failed to parse the date.\n");
-			usage(B_FALSE);
-		}
-		adjustment *= 24 * 60 * 60;
-	} else {
-		adjustment *= 60;
+	if (zpool_date_string_to_sec(timestr, rounding, &sec) != 0) {
+		fprintf(stderr, "Failed to parse the date.\n");
+		usage(B_FALSE);
 	}
-
-	return (mktime(&tm) + adjustment);
+	return (sec);
 }
 
 /*

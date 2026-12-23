@@ -39,6 +39,7 @@
 #include <sys/fs/zfs.h>
 #include <sys/dmu_objset.h>
 #include <sys/dsl_pool.h>
+#include <sys/dsl_scan.h>
 #include <sys/zio_checksum.h>
 #include <sys/zio_compress.h>
 #include <sys/zfeature.h>
@@ -55,6 +56,14 @@ static importargs_t g_importargs;
 static char *g_pool;
 static boolean_t g_readonly;
 static boolean_t g_dump_dbgmsg;
+
+/*
+ * Most subcommands exist to edit pools that this zhack may not fully
+ * understand, so feature checks are off when they import and open a pool.
+ * A subcommand that writes ordinary pool data, such as scrub repairs, sets
+ * this to refuse pools with read-write features this zhack doesn't support.
+ */
+static boolean_t g_check_features;
 
 /*
  * In readonly imports, metaslab space maps are not opened unless this is set.
@@ -129,7 +138,16 @@ usage(void)
 	    "        create leaked MOS objects for testing\n"
 	    "        -c <count> leaked DSL clone maps to create (default 1)\n"
 	    "        -s <count> leaked SPA space maps to create (default 1)\n"
-	    "        dry-run unless -w\n");
+	    "        dry-run unless -w\n"
+	    "\n"
+	    "    scrub [-t] [-C | [-S date] [-E date]] <pool>\n"
+	    "    scrub -e | -p | -s <pool>\n"
+	    "        scrub an exported pool from userland, as zpool scrub\n"
+	    "        does, and wait for it to finish; scan tunables for -o\n"
+	    "        include zfs_scan_checkpoint_intval,\n"
+	    "        zfs_scan_max_ext_gap, zfs_scan_mem_lim_fact,\n"
+	    "        zfs_scan_mem_lim_soft_fact, zfs_scrub_min_time_ms,\n"
+	    "        zfs_no_scrub_prefetch and zfs_txg_timeout (see zfs(4))\n");
 	exit(1);
 }
 
@@ -213,6 +231,12 @@ zhack_import(char *target, boolean_t readonly)
 	nvlist_t *props;
 	int error;
 
+	/*
+	 * The cachefile belongs to the kernel module.  Without this, the
+	 * import would rewrite it with only the pools open in this process.
+	 */
+	spa_config_path = (char *)"";
+
 	kernel_init(readonly ? SPA_MODE_READ :
 	    (SPA_MODE_READ | SPA_MODE_WRITE));
 
@@ -231,17 +255,19 @@ zhack_import(char *target, boolean_t readonly)
 	if (error)
 		fatal(NULL, FTAG, "cannot import '%s'", target);
 
-	props = NULL;
+	/* A pool with an altroot is not written to any cachefile. */
+	props = fnvlist_alloc();
+	fnvlist_add_string(props, zpool_prop_to_name(ZPOOL_PROP_ALTROOT), "/");
 	if (readonly) {
-		VERIFY0(nvlist_alloc(&props, NV_UNIQUE_NAME, 0));
-		VERIFY0(nvlist_add_uint64(props,
-		    zpool_prop_to_name(ZPOOL_PROP_READONLY), 1));
+		fnvlist_add_uint64(props,
+		    zpool_prop_to_name(ZPOOL_PROP_READONLY), 1);
 	}
 
-	zfeature_checks_disable = B_TRUE;
+	zfeature_checks_disable = !g_check_features;
 	error = spa_import(target, config, props,
 	    (readonly ? ZFS_IMPORT_SKIP_MMP : ZFS_IMPORT_NORMAL));
 	fnvlist_free(config);
+	fnvlist_free(props);
 	zfeature_checks_disable = B_FALSE;
 	if (error == EEXIST)
 		error = 0;
@@ -258,7 +284,7 @@ zhack_spa_open(char *target, boolean_t readonly, const void *tag, spa_t **spa)
 
 	zhack_import(target, readonly);
 
-	zfeature_checks_disable = B_TRUE;
+	zfeature_checks_disable = !g_check_features;
 	err = spa_open(target, spa, tag);
 	zfeature_checks_disable = B_FALSE;
 
@@ -2119,6 +2145,207 @@ zhack_do_label(int argc, char **argv)
 	return (err);
 }
 
+static time_t
+zhack_scrub_date(const char *timestr, boolean_t rounding)
+{
+	time_t sec;
+
+	if (zpool_date_string_to_sec(timestr, rounding, &sec) != 0) {
+		(void) fprintf(stderr, "error: cannot parse date '%s'\n",
+		    timestr);
+		usage();
+	}
+	return (sec);
+}
+
+/*
+ * Wait for any scan in progress: a resilver, a scrub or an error scrub, which
+ * the spa_wait() activities do not cover.
+ */
+static int
+zhack_scan_wait(spa_t *spa)
+{
+	dsl_pool_t *dp = spa_get_dsl(spa);
+	boolean_t waited;
+	int error;
+
+	if ((error = spa_wait(spa_name(spa), ZPOOL_WAIT_RESILVER,
+	    &waited)) != 0 ||
+	    (error = spa_wait(spa_name(spa), ZPOOL_WAIT_SCRUB, &waited)) != 0)
+		return (error);
+
+	while (dsl_errorscrubbing(dp) && !dsl_errorscrub_is_paused(dp->dp_scan))
+		txg_wait_synced(dp, 0);
+	return (0);
+}
+
+/*
+ * Scrub an exported pool from userland.  The options and their meaning are
+ * those of "zpool scrub", and the request goes through the same
+ * spa_scan_request() as the ioctl; -w is implied for anything but -p and -s.
+ */
+static int
+zhack_do_scrub(int argc, char **argv)
+{
+	uint64_t scan_type = POOL_SCAN_SCRUB;
+	uint64_t scan_cmd = POOL_SCRUB_NORMAL;
+	uint64_t scan_flags = 0;
+	time_t date_start = 0, date_end = 0;
+	boolean_t is_error = B_FALSE, is_pause = B_FALSE, is_stop = B_FALSE;
+	boolean_t is_plain, finished;
+	pool_scan_stat_t ps;
+	char examined[32], repaired[32];
+	dsl_pool_t *dp;
+	char *target;
+	spa_t *spa;
+	int c, error;
+
+	while ((c = getopt(argc, argv, "CE:epS:st")) != -1) {
+		switch (c) {
+		case 'C':
+			scan_cmd |= POOL_SCRUB_FROM_LAST_TXG;
+			break;
+		case 'E':
+			/* Round up as zpool scrub does, to include it. */
+			date_end = zhack_scrub_date(optarg, B_TRUE);
+			break;
+		case 'e':
+			is_error = B_TRUE;
+			break;
+		case 'p':
+			is_pause = B_TRUE;
+			break;
+		case 'S':
+			date_start = zhack_scrub_date(optarg, B_FALSE);
+			break;
+		case 's':
+			is_stop = B_TRUE;
+			break;
+		case 't':
+			scan_flags |= POOL_SCRUB_THOROUGH;
+			break;
+		default:
+			usage();
+		}
+	}
+	argc -= optind;
+	argv += optind;
+
+	if (argc != 1) {
+		(void) fprintf(stderr, "error: %s\n", argc == 0 ?
+		    "missing pool name" : "too many arguments");
+		usage();
+	}
+	target = argv[0];
+
+	/* -e, -p and -s each stand alone; the rest select what to scrub. */
+	is_plain = (scan_cmd == POOL_SCRUB_NORMAL && scan_flags == 0 &&
+	    date_start == 0 && date_end == 0);
+	if (is_error + is_pause + is_stop > (is_plain ? 1 : 0) ||
+	    (date_end != 0 && date_start > date_end) ||
+	    spa_scan_validate(scan_type, scan_cmd, scan_flags, date_start,
+	    date_end) != 0) {
+		(void) fprintf(stderr, "error: invalid combination of "
+		    "options\n");
+		usage();
+	}
+	if (is_error)
+		scan_type = POOL_SCAN_ERRORSCRUB;
+	else if (is_pause)
+		scan_cmd = POOL_SCRUB_PAUSE;
+	else if (is_stop)
+		scan_type = POOL_SCAN_NONE;
+
+	g_check_features = B_TRUE;
+	zhack_spa_open(target, B_FALSE, FTAG, &spa);
+	dp = spa_get_dsl(spa);
+
+	/*
+	 * The pool may have been exported with a scan in progress, which the
+	 * import resumed.  Finish it if it is what was asked for; wait for a
+	 * resilver, or an error scrub before a scrub, and then try again.
+	 */
+	while ((error = spa_scan_request(spa, scan_type, scan_cmd, scan_flags,
+	    date_start, date_end)) == EBUSY && !is_pause && !is_stop) {
+		if (dsl_scan_scrubbing(dp)) {
+			if (is_error || !is_plain)
+				break;
+			(void) printf("scrub in progress, waiting for it\n");
+			(void) fflush(stdout);
+			error = 0;
+			break;
+		}
+		if (dsl_errorscrubbing(dp)) {
+			if (dsl_errorscrub_is_paused(dp->dp_scan))
+				break;
+			(void) printf("error scrub in progress, waiting for "
+			    "it\n");
+			if (is_error) {
+				error = 0;
+				break;
+			}
+		} else {
+			(void) printf("resilver in progress, waiting for it\n");
+		}
+		(void) fflush(stdout);
+		if (zhack_scan_wait(spa) != 0)
+			break;
+	}
+
+	/* As for zpool scrub, these two are not failures. */
+	if (error == ENOENT && is_pause) {
+		(void) printf("no scrub in progress\n");
+		goto out;
+	}
+	if (error == ECANCELED && is_error) {
+		(void) printf("no errors to scrub\n");
+		goto out;
+	}
+	if (error != 0) {
+		fatal(spa, FTAG, "cannot %s '%s': %s", is_pause ? "pause" :
+		    is_stop ? "stop" : "scrub", target,
+		    error == ENOENT ? "no scrub in progress" :
+		    error == EBUSY ? "another scan is in progress or paused" :
+		    strerror(error));
+	}
+	if (is_pause || is_stop)
+		goto out;
+
+	if (spa_has_checkpoint(spa) && !is_error) {
+		(void) printf("warning: will not scrub state that belongs to "
+		    "the checkpoint of pool '%s'\n", target);
+	}
+
+	error = zhack_scan_wait(spa);
+	if (error == 0)
+		error = spa_scan_get_stats(spa, &ps);
+	if (error != 0) {
+		fatal(spa, FTAG, "cannot wait for the scrub of '%s': %s",
+		    target, strerror(error));
+	}
+
+	if (is_error) {
+		finished = (ps.pss_error_scrub_state == DSS_FINISHED);
+		zfs_nicenum(ps.pss_error_scrub_examined, examined,
+		    sizeof (examined));
+		(void) printf("error scrub %s: %s blocks examined\n",
+		    finished ? "finished" : "stopped", examined);
+	} else {
+		finished = (ps.pss_state == DSS_FINISHED);
+		zfs_nicebytes(ps.pss_examined, examined, sizeof (examined));
+		zfs_nicebytes(ps.pss_processed, repaired, sizeof (repaired));
+		(void) printf("scrub %s: %s examined, %s repaired, "
+		    "%llu errors\n", finished ? "finished" : "stopped",
+		    examined, repaired, (u_longlong_t)ps.pss_errors);
+	}
+	spa_close(spa, FTAG);
+	return (finished ? 0 : 1);
+
+out:
+	spa_close(spa, FTAG);
+	return (0);
+}
+
 #define	MAX_NUM_PATHS 1024
 
 int
@@ -2197,6 +2424,8 @@ main(int argc, char **argv)
 		return (zhack_do_label(argc, argv));
 	} else if (strcmp(subcommand, "metaslab") == 0) {
 		rv = zhack_do_metaslab(argc, argv);
+	} else if (strcmp(subcommand, "scrub") == 0) {
+		rv = zhack_do_scrub(argc, argv);
 	} else {
 		(void) fprintf(stderr, "error: unknown subcommand: %s\n",
 		    subcommand);
