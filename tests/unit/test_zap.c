@@ -1154,6 +1154,73 @@ test_cursor_serialize(const MunitParameter params[], void *data)
 }
 
 /*
+ * mze_cd is 32 bits on disk, but only 16 bits in memory. After an entry with
+ * the largest cd, the cursor must advance to the next hash.
+ */
+static MunitResult
+test_cursor_max_cd(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	/* "a" and "A" have the same hash. */
+	static const struct {
+		const char *name;
+		uint32_t cd;
+	} ents[] = {
+		{ "a", 0 }, { "A", UINT16_MAX }, { "b", UINT16_MAX },
+		{ "c", UINT16_MAX }, { "d", 0 },
+	};
+	const uint64_t all = (1 << ARRAY_SIZE(ents)) - 1;
+
+	/* Write the entries before anything opens the ZAP. */
+	dnode_t *dn = mock_zap_create_norm_microzap(U8_TEXTPREP_TOUPPER);
+	dmu_buf_t *db;
+	unit_ok(dmu_buf_hold_by_dnode(dn, 0, FTAG, &db, 0));
+	mzap_ent_phys_t *mzep = ((mzap_phys_t *)db->db_data)->mz_chunk;
+	for (size_t i = 0; i < ARRAY_SIZE(ents); i++) {
+		mzep[i].mze_value = i;
+		mzep[i].mze_cd = ents[i].cd;
+		(void) strlcpy(mzep[i].mze_name, ents[i].name, MZAP_NAME_LEN);
+	}
+	dmu_buf_rele(db, FTAG);
+
+	/* The cursor must return each entry exactly once. */
+	zap_cursor_t zc;
+	zap_attribute_t *za = zap_attribute_alloc();
+	uint64_t seen = 0;
+	unit_ok(zap_cursor_init_by_dnode(&zc, dn));
+	for (size_t i = 0; i < ARRAY_SIZE(ents); i++) {
+		unit_ok(zap_cursor_retrieve(&zc, za));
+		seen |= 1 << za->za_first_integer;
+		zap_cursor_advance(&zc);
+	}
+	unit_eq(seen, all);
+	unit_err(zap_cursor_retrieve(&zc, za), ENOENT);
+	zap_cursor_fini(&zc);
+
+	/* Same with the cursor serialized after each entry. */
+	uint64_t cookie = 0;
+	seen = 0;
+	for (size_t i = 0; i < ARRAY_SIZE(ents); i++) {
+		unit_ok(zap_cursor_init_serialized_by_dnode(&zc, dn, cookie));
+		unit_ok(zap_cursor_retrieve(&zc, za));
+		seen |= 1 << za->za_first_integer;
+		zap_cursor_advance(&zc);
+		cookie = zap_cursor_serialize(&zc);
+		zap_cursor_fini(&zc);
+	}
+	unit_eq(seen, all);
+	unit_ok(zap_cursor_init_serialized_by_dnode(&zc, dn, cookie));
+	unit_err(zap_cursor_retrieve(&zc, za), ENOENT);
+	zap_cursor_fini(&zc);
+
+	zap_attribute_free(za);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
+/*
  * The following tests confirm that the cursor is properly cleaning up dnode
  * holds taken (or not) across the lifetime of the cursor. The test is not
  * about how or when it takes holds, only that the dnode refcount is the
@@ -1903,6 +1970,7 @@ static const MunitTest zap_tests[] = {
 
 	UNIT_TEST_ZAP_TYPES("cursor",		test_cursor),
 	UNIT_TEST_ZAP_TYPES("cursor_serialize",	test_cursor_serialize),
+	UNIT_TEST("cursor_max_cd",		test_cursor_max_cd),
 
 	UNIT_TEST_ZAP_TYPES(
 	    "cursor_release_unused",	test_cursor_release_unused),
