@@ -22,6 +22,16 @@ failsafe_user = root
 failsafe = callbacks/zfs_failsafe
 tags = ['functional']
 
+[tests/functional/acl/aclscope:FreeBSD]
+tests = ['aclscope_001_pos', 'aclscope_002_pos', 'aclscope_003_pos',
+    'aclscope_004_pos', 'aclscope_005_pos', 'aclscope_006_pos',
+    'aclscope_007_pos', 'aclscope_008_pos', 'aclscope_009_pos',
+    'aclscope_010_pos', 'aclscope_011_pos', 'aclscope_013_pos',
+    'aclscope_014_pos',
+    'aclscope_015_pos', 'aclscope_016_pos', 'aclscope_018_pos',
+    'aclscope_019_pos', 'aclscope_020_pos']
+tags = ['functional', 'acl', 'aclscope']
+
 [tests/functional/block_cloning:FreeBSD]
 tests = ['block_cloning_copyfilerange_appendonly',
     'block_cloning_copyfilerange_clone',

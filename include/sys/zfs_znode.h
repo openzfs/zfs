@@ -103,6 +103,7 @@ extern "C" {
 #define	SA_ZPL_PAD(z)		z->z_attr_table[ZPL_PAD]
 #define	SA_ZPL_PROJID(z)	z->z_attr_table[ZPL_PROJID]
 #define	SA_ZPL_SEQ(z)		z->z_attr_table[ZPL_SEQ]
+#define	SA_ZPL_AFS_LOCK(z)	z->z_attr_table[ZPL_AFS_LOCK]
 
 /*
  * may_grow for a dmu_tx_hold_sa() that may persist z_seq: the SA layout

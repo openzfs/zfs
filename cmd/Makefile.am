@@ -25,6 +25,14 @@ zfs_ids_to_path_LDADD = \
 	libzfs.la
 
 
+bin_SCRIPTS       += zfs_aclscope_links
+CLEANFILES        += zfs_aclscope_links
+dist_noinst_DATA  += %D%/zfs_aclscope_links
+SHELLCHECKSCRIPTS += %D%/zfs_aclscope_links
+zfs_aclscope_links: %D%/zfs_aclscope_links
+	$(AM_V_at)cp $< $@
+
+
 zhack_CPPFLAGS = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS)
 
 sbin_PROGRAMS   += zhack
