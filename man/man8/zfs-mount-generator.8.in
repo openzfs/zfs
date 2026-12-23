@@ -75,9 +75,17 @@ None, uses
 .It Sy keylocation Ns = Ns Sy https:// Ns Ar URL Pq et al.\&
 .Sy Wants Ns = , Sy After Ns = : Pa network-online.target
 .It Sy keylocation Ns = Ns Sy file:// Ns < Ns Ar path Ns >
-.Sy RequiresMountsFor Ns = Ns Ar path
+.Sy Wants Ns = , Sy After Ns = : No Mount units for all prefixes of
+.Ar path
 .El
 .
+Prefix mount units are only wanted and ordered after, not required, so
+stopping the file system holding the key file does not stop the key-loading
+unit.
+If the key file path is not absolute or not normalized, the key-loading unit
+gets
+.Sy RequiresMountsFor Ns =
+on the path instead.
 The service also uses the same
 .Sy Wants Ns = ,
 .Sy After Ns = ,
