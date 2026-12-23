@@ -902,8 +902,22 @@ test_tinyzap_lookup_errors(const MunitParameter params[], void *data)
 	unit_err(zap_lookup_by_dnode(dn, "k",
 	    sizeof (uint64_t), 0, &buf64), EOVERFLOW);
 
-	mock_tx_destroy((mock_dmu_tx_t *)tx);
 	unit_true(mock_zap_is_tinyzap(dn));
+	mock_zap_destroy(dn);
+
+	/* num_integers too small -> EOVERFLOW, with the integers that fit */
+	uint64_t v2[2] = { 10, 20 };
+	uint64_t buf[2] = { 0, 99 };
+	dn = (dnode_t *)mock_dnode_create(512, DMU_OT_DIRECTORY_CONTENTS);
+	mzap_create_impl(dn, 0, 0, tx);
+	unit_ok(zap_add_by_dnode(dn, "k", sizeof (uint64_t), 2, v2, tx));
+	unit_true(mock_zap_is_tinyzap(dn));
+	unit_err(zap_lookup_by_dnode(dn, "k",
+	    sizeof (uint64_t), 1, buf), EOVERFLOW);
+	unit_eq(buf[0], 10);
+	unit_eq(buf[1], 99);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
 	mock_zap_destroy(dn);
 	return (MUNIT_OK);
 }
