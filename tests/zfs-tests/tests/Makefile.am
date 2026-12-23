@@ -431,6 +431,10 @@ ZTS_DATA_FILES = \
 	functional/rsend/embedded-uncompressed-64.zsend.bz2 \
 	functional/rsend/embspill.dat.bz2 \
 	functional/rsend/fs.tar.gz \
+	functional/rsend/object-checksum-sha512.zsend.bz2 \
+	functional/rsend/object-checksum-zilog2.zsend.bz2 \
+	functional/rsend/object-compress-lz4.zsend.bz2 \
+	functional/rsend/object-compress-zstd.zsend.bz2 \
 	functional/rsend/rsend.cfg \
 	functional/rsend/rsend.kshlib \
 	functional/rsend/spill-raw-compress-empty.zsend.bz2 \
@@ -2467,6 +2471,7 @@ ZTS_SCRIPT_FILES = \
 	functional/rsend/recv_embedded_blksz_neg.ksh \
 	functional/rsend/recv_embedded_compress_neg.ksh \
 	functional/rsend/recv_embedded_uncompressed_neg.ksh \
+	functional/rsend/recv_object_legacy_neg.ksh \
 	functional/rsend/send_doall.ksh \
 	functional/rsend/send_dryrun_redirect.ksh \
 	functional/rsend/send_embedded_large_block.ksh \
