@@ -2557,6 +2557,7 @@ ZTS_SCRIPT_FILES = \
 	functional/slog/slog_replay_fs_002.ksh \
 	functional/slog/slog_replay_fs_posixacl.ksh \
 	functional/slog/slog_replay_fs_posixacl_order.ksh \
+	functional/slog/slog_replay_fs_rename_flags.ksh \
 	functional/slog/slog_replay_fs_split_truncate.ksh \
 	functional/slog/slog_replay_fs_split_write.ksh \
 	functional/slog/slog_replay_fs_times.ksh \

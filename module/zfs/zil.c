@@ -2811,9 +2811,15 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 
 	/*
 	 * Ensure the data of a renamed file is committed before the rename.
+	 * For an exchange, zfs_log_rename_exchange() has done the target.
 	 */
-	if ((itx->itx_lr.lrc_txtype & ~TX_CI) == TX_RENAME)
+	switch (itx->itx_lr.lrc_txtype & ~TX_CI) {
+	case TX_RENAME:
+	case TX_RENAME_EXCHANGE:
+	case TX_RENAME_WHITEOUT:
 		zil_async_to_sync(zilog, itx->itx_oid);
+		break;
+	}
 
 	if (spa_freeze_txg(zilog->zl_spa) != UINT64_MAX)
 		txg = ZILTEST_TXG;
