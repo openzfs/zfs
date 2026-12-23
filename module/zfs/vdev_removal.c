@@ -870,8 +870,16 @@ spa_finish_removal(spa_t *spa, dsl_scan_state_t state, dmu_tx_t *tx)
 	spa_vdev_removal_t *svr = spa->spa_vdev_removal;
 	ASSERT3U(dmu_tx_get_txg(tx), ==, spa_syncing_txg(spa));
 
-	/* Ensure the removal thread has completed before we free the svr. */
+	/*
+	 * Ensure the removal thread has completed before we free the svr,
+	 * and that no other caller of spa_vdev_remove_suspend() still waits
+	 * to take svr_lock back after the thread cleared svr_thread.
+	 */
 	spa_vdev_remove_suspend(spa);
+	mutex_enter(&svr->svr_lock);
+	while (svr->svr_suspend_waiters != 0)
+		cv_wait(&svr->svr_cv, &svr->svr_lock);
+	mutex_exit(&svr->svr_lock);
 
 	ASSERT(state == DSS_FINISHED || state == DSS_CANCELED);
 
@@ -1408,6 +1416,7 @@ vdev_remove_complete(spa_t *spa)
 	 * vdev_metaslab_fini()
 	 */
 	txg_wait_synced(spa->spa_dsl_pool, 0);
+	(void) ZINJECT_POINT(spa, "vdev_remove_complete:start", NULL);
 	txg = spa_vdev_enter(spa);
 	vdev_t *vd = vdev_lookup_top(spa, spa->spa_vdev_removal->svr_vdev_id);
 	ASSERT0P(vd->vdev_initialize_thread);
@@ -1889,9 +1898,12 @@ spa_vdev_remove_suspend(spa_t *spa)
 
 	mutex_enter(&svr->svr_lock);
 	svr->svr_thread_exit = B_TRUE;
+	svr->svr_suspend_waiters++;
 	while (svr->svr_thread != NULL)
 		cv_wait(&svr->svr_cv, &svr->svr_lock);
 	svr->svr_thread_exit = B_FALSE;
+	if (--svr->svr_suspend_waiters == 0)
+		cv_broadcast(&svr->svr_cv);
 	mutex_exit(&svr->svr_lock);
 }
 
