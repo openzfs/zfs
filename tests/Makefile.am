@@ -24,6 +24,7 @@ dist_scripts_runfiles_DATA = \
 	%D%/runfiles/hygiene.run \
 	%D%/runfiles/linux.run \
 	%D%/runfiles/longevity.run \
+	%D%/runfiles/multi-import.run \
 	%D%/runfiles/perf-regression.run \
 	%D%/runfiles/sanity.run \
 	%D%/runfiles/sunos.run
