@@ -76,7 +76,7 @@ function cleanup
 	log_must set_tunable32 SYNC_PASS_DONT_COMPRESS \
 	    $ORIG_SYNC_PASS_DONT_COMPRESS
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
-	rm -rf $VDEV_DIR $VDEV_HIDDEN
+	rm -rf $VDEV_DIR $VDEV_HIDDEN $VDEV_DIR.segments
 }
 
 #
@@ -92,28 +92,34 @@ function setup_split_pool
 }
 
 #
-# Overwrite one sector in every 128K of vdev $1, at offset $2.
+# Overwrite the first sector of segment $2 of every block of the file on the
+# file vdev $1.  $3 has the output of get_split_segments.
 #
-function damage_vdev
+function damage_segment # vdev segment segments_file
 {
 	typeset vdev=$1
-	typeset -i off=$((4 * 1024 * 1024 + $2))
-	typeset -i end=$(($(stat_size $vdev) - 4 * 1024 * 1024))
+	typeset -i count=0
+	typeset off
 
-	while ((off < end)); do
+	for off in $(awk -v s=$2 '$2 == s { printf("%.0f\n", $4) }' $3); do
+		# The data starts after the 4M of the front labels.
 		dd if=/dev/urandom of=$vdev bs=512 count=1 conv=notrunc \
-		    seek=$((off / 512)) 2>/dev/null || \
+		    seek=$(((4 * 1024 * 1024 + off) / 512)) 2>/dev/null || \
 		    log_fail "Failed to overwrite $vdev at $off"
-		((off += 128 * 1024))
+		((count += 1))
 	done
+	log_note "Overwrote segment $2 of $count blocks on $vdev"
+	log_must test $count -eq $((16 * 1024 / 128))
 }
 
 #
-# Overwrite a sector of every block on each child of the mirror, in
-# different segments.  Then lower the limit on the combinations of segments
-# that a read tries; the caller restores it.  The limit is lowered after
-# the import, so that the import can reconstruct split metadata blocks that
-# were damaged.
+# Overwrite a sector of every block of the file on each child of the mirror,
+# in different segments.  Then lower the limit on the combinations of segments
+# that a read tries; the caller restores it.
+#
+# Only the file is damaged.  A metadata block that isn't split is only
+# readable if one child has all of it, so damaging both children anywhere
+# else can make the pool impossible to import.
 #
 # Metadata that is written in a late sync pass isn't compressed, so its
 # blocks can be up to 128K.  That is rare, and only happens for some txgs.
@@ -122,12 +128,17 @@ function damage_vdev
 #
 function damage_mirror_and_limit
 {
+	typeset segments=$VDEV_DIR.segments
+
+	# The file is in the root dataset, which zdb calls "<pool>/".
+	get_split_segments $TESTPOOL $TESTPOOL/ $SPLIT_FILE >$segments
 	log_must set_tunable32 SYNC_PASS_DONT_COMPRESS 1
 	log_must zpool export $TESTPOOL
 	log_must set_tunable32 SYNC_PASS_DONT_COMPRESS \
 	    $ORIG_SYNC_PASS_DONT_COMPRESS
-	damage_vdev $VDEV_B1 0
-	damage_vdev $VDEV_B2 8192
+	damage_segment $VDEV_B1 0 $segments
+	damage_segment $VDEV_B2 1 $segments
+	rm -f $segments
 	log_must zpool import -d $VDEV_DIR $TESTPOOL
 	log_must set_tunable32 RECONSTRUCT_INDIRECT_COMBINATIONS_MAX 1
 }
@@ -279,11 +290,11 @@ SPLIT_POOL_SPREAD=""
 
 #
 # Each child of the mirror has a bad sector in a different segment of every
-# block, so a block is only good in a combination of segments from both
-# children.  With the limit set to one combination, the scrub tries the one
-# that takes every segment from the first child, and then a random one.
-# Where it doesn't find the good one, it has to give the new vdev the old
-# vdev's segments without verifying them.
+# block of the file, so a block is only good in a combination of segments
+# from both children.  With the limit set to one combination, the scrub tries
+# the one that takes every segment from the first child, and then a random
+# one.  Where it doesn't find the good one, it has to give the new vdev the
+# old vdev's segments without verifying them.
 #
 log_note "Replace the second child of a mirror when blocks can't be" \
     "reconstructed"
