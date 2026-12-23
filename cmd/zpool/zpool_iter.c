@@ -65,7 +65,8 @@ zpool_compare(const void *larg, const void *rarg)
 
 /*
  * Callback function for pool_list_get().  Adds the given pool to the AVL tree
- * of known pools.
+ * of known pools.  A pool that is already in the tree is not added again,
+ * which is not an error.
  */
 static int
 add_pool(zpool_handle_t *zhp, zpool_list_t *zlp)
@@ -91,7 +92,6 @@ add_pool(zpool_handle_t *zhp, zpool_list_t *zlp)
 		node->zn_last_refresh = zlp->zl_last_refresh;
 		zpool_close(zhp);
 		free(new);
-		return (-1);
 	}
 
 	return (0);
@@ -99,8 +99,7 @@ add_pool(zpool_handle_t *zhp, zpool_list_t *zlp)
 
 /*
  * add_pool(), but always returns 0. This allows zpool_iter() to continue
- * even if a pool exists in the tree, or we fail to get the properties for
- * a new one.
+ * even if we fail to get the properties for a new pool.
  */
 static int
 add_pool_cb(zpool_handle_t *zhp, void *data)
