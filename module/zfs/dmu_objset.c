@@ -89,6 +89,7 @@ static void dmu_objset_find_dp_cb(void *arg);
 
 static void dmu_objset_upgrade(objset_t *os, dmu_objset_upgrade_cb_t cb);
 static void dmu_objset_upgrade_stop(objset_t *os);
+static void dmu_objset_projectused_init(objset_t *os, dmu_tx_t *tx);
 
 void
 dmu_objset_init(void)
@@ -2252,8 +2253,56 @@ dmu_objset_do_userquota_updates_prep(objset_t *os, dmu_tx_t *tx)
 	    DMU_PROJECTUSED_DNODE(os)->dn_type == DMU_OT_NONE) {
 		VERIFY0(zap_create_claim(os, DMU_PROJECTUSED_OBJECT,
 		    DMU_OT_USERGROUP_USED, DMU_OT_NONE, 0, tx));
+		dmu_objset_projectused_init(os, tx);
 	}
 	return (B_TRUE);
+}
+
+/*
+ * Called in syncing context when the project accounting object is created,
+ * before this txg's deltas are applied.  Every delta is charged to the
+ * object's user, group and project alike, and objects that predate
+ * feature@project_quota have no project ID, so they belong to project 0
+ * (ZFS_DEFAULT_PROJID).  So project 0 starts with the user totals, which
+ * accounts the existing objects without dirtying them, and from then on
+ * the per-object deltas keep the project totals equal to the user totals.
+ */
+static void
+dmu_objset_projectused_init(objset_t *os, dmu_tx_t *tx)
+{
+	zap_cursor_t zc;
+	zap_attribute_t *za;
+	char name[20 + DMU_OBJACCT_PREFIX_LEN];
+	uint64_t used = 0;
+	uint64_t objused = 0;
+
+	ASSERT(dmu_tx_is_syncing(tx));
+
+	za = zap_attribute_alloc();
+	for (zap_cursor_init(&zc, os, DMU_USERUSED_OBJECT);
+	    zap_cursor_retrieve(&zc, za) == 0;
+	    zap_cursor_advance(&zc)) {
+		if (strncmp(za->za_name, DMU_OBJACCT_PREFIX,
+		    DMU_OBJACCT_PREFIX_LEN) == 0)
+			objused += za->za_first_integer;
+		else
+			used += za->za_first_integer;
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+
+	if (used != 0) {
+		(void) snprintf(name, sizeof (name), "%llx",
+		    (longlong_t)ZFS_DEFAULT_PROJID);
+		VERIFY0(zap_increment(os, DMU_PROJECTUSED_OBJECT, name,
+		    (int64_t)used, tx));
+	}
+	if (objused != 0) {
+		(void) snprintf(name, sizeof (name), DMU_OBJACCT_PREFIX "%llx",
+		    (longlong_t)ZFS_DEFAULT_PROJID);
+		VERIFY0(zap_increment(os, DMU_PROJECTUSED_OBJECT, name,
+		    (int64_t)objused, tx));
+	}
 }
 
 /*
@@ -2559,7 +2608,15 @@ dmu_objset_id_quota_upgrade_cb(objset_t *os)
 		dmu_objset_ds(os)->ds_feature_activation[
 		    SPA_FEATURE_PROJECT_QUOTA] = (void *)B_TRUE;
 
-	err = dmu_objset_space_upgrade(os);
+	/*
+	 * Marking each object dirty in dmu_objset_space_upgrade() doesn't
+	 * account it to a project, as its projid doesn't change; the
+	 * existing objects are charged to project 0 when the project
+	 * accounting object is created (dmu_objset_projectused_init()).
+	 * So the space upgrade is only needed for the user object counts.
+	 */
+	if (!dmu_objset_userobjspace_present(os))
+		err = dmu_objset_space_upgrade(os);
 	if (err)
 		return (err);
 
@@ -2568,6 +2625,20 @@ dmu_objset_id_quota_upgrade_cb(objset_t *os)
 		os->os_flags |= OBJSET_FLAG_USEROBJACCOUNTING_COMPLETE;
 	if (dmu_objset_projectquota_enabled(os))
 		os->os_flags |= OBJSET_FLAG_PROJECTQUOTA_COMPLETE;
+
+	/*
+	 * Without the space upgrade nothing may dirty the dataset, so dirty
+	 * it here: its sync writes the flags above and activates the
+	 * features, and creates and initializes the project accounting.
+	 */
+	dmu_tx_t *tx = dmu_tx_create(os);
+	err = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (err != 0) {
+		dmu_tx_abort(tx);
+		return (SET_ERROR(EAGAIN));
+	}
+	dsl_dataset_dirty(dmu_objset_ds(os), tx);
+	dmu_tx_commit(tx);
 
 	if (txg_wait_synced_flags(dmu_objset_pool(os), 0,
 	    TXG_WAIT_SUSPEND) != 0)
