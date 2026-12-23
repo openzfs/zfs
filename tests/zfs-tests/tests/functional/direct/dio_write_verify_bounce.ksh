@@ -39,11 +39,11 @@
 #	   after its first failure, and the pool must count every
 #	   write and the retry as Direct I/O
 #	6. Repeat on a new file with 32M writes of 256 blocks each.
-#	   The copy goes out 16M at a time, so the redone write takes
-#	   two passes.  Verify must fail 1 to 256 times, all in the
-#	   first failing write, and the pool must count every block
-#	   plus the 256 blocks of that write a second time
-#	7. Read the files back and check the pool for errors
+#	   Verify must fail 1 to 256 times, all in the first failing
+#	   write, and the pool must count every block plus the 256
+#	   blocks of that write a second time
+#	7. Read the files back, check that every page is where it was
+#	   in the buffer, and check the pool for errors
 #
 
 verify_runnable "global"
@@ -92,7 +92,7 @@ function bounce_pass # file bs count
 	before=$(kstat_pool $TESTPOOL iostats.direct_write_count)
 	fails_before=$(get_zpool_status_chksum_verify_failures \
 	    $TESTPOOL "raidz")
-	log_must manipulate_user_buffer -f $1 -n $3 -b $2 -w
+	log_must manipulate_user_buffer -f $1 -n $3 -b $2 -v -w
 	after=$(kstat_pool $TESTPOOL iostats.direct_write_count)
 	fails_after=$(get_zpool_status_chksum_verify_failures \
 	    $TESTPOOL "raidz")

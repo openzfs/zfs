@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
@@ -39,8 +40,10 @@ static int numblocks = 100;
 static char *execname = NULL;
 static int print_usage = 0;
 static int randompattern = 0;
+static int verify_pages = 0;
 static int fd;
 char *buf = NULL;
+static long pagesize;
 
 typedef struct {
 	int entire_file_completed;
@@ -52,7 +55,7 @@ usage(void)
 	(void) fprintf(stderr,
 	    "usage %s -f filename [-b blocksize] [-e wr_error_expected]\n"
 	    "         [-n numblocks] [-p randompattern] -r read_op \n"
-	    "         -w write_op [-h help]\n"
+	    "         [-v verify_pages] -w write_op [-h help]\n"
 	    "\n"
 	    "Testing whether checksum verify works correctly for O_DIRECT.\n"
 	    "when manipulating the contents of a userspace buffer.\n"
@@ -72,6 +75,9 @@ usage(void)
 	    "    randompattern:  Fill data buffer with random data for \n"
 	    "                    writes. Default behavior is to fill the \n"
 	    "                    buffer with known data pattern (0xdeadbeef)\n"
+	    "    verify_pages:   Start each page of the buffer with its\n"
+	    "                    number, which is not manipulated, and check\n"
+	    "                    the numbers in the file after the writes\n"
 	    "    help:           Print usage information and exit.\n"
 	    "\n"
 	    "    Required parameters:\n"
@@ -96,7 +102,7 @@ parse_options(int argc, char *argv[])
 	extern int optind, optopt;
 	execname = argv[0];
 
-	while ((c = getopt(argc, argv, "b:ef:hn:rw")) != -1) {
+	while ((c = getopt(argc, argv, "b:ef:hn:rvw")) != -1) {
 		switch (c) {
 			case 'b':
 				blocksize = atoi(optarg);
@@ -121,6 +127,10 @@ parse_options(int argc, char *argv[])
 
 			case 'r':
 				read_op = 1;
+				break;
+
+			case 'v':
+				verify_pages = 1;
 				break;
 
 			case 'w':
@@ -224,11 +234,50 @@ manipulate_buf_thread(void *arg)
 
 	while (!args->entire_file_completed) {
 		rand_offset = (rand() % blocksize);
+		if (verify_pages && rand_offset % pagesize < sizeof (uint64_t))
+			continue;
 		rand_char = (rand() % (126 - 33) + 33);
 		buf[rand_offset] = rand_char;
 	}
 
 	pthread_exit(NULL);
+}
+
+/*
+ * Check that every page of the file has the number that the same page of the
+ * buffer had.
+ */
+static void
+check_pages(void)
+{
+	char *rbuf = malloc(blocksize);
+	int rfd = open(filename, O_RDONLY);
+
+	if (rbuf == NULL || rfd == -1) {
+		perror(filename);
+		exit(2);
+	}
+	for (int i = 0; i < numblocks; i++) {
+		if (pread(rfd, rbuf, blocksize, (off_t)i * blocksize) !=
+		    blocksize) {
+			perror("pread");
+			exit(2);
+		}
+		for (int off = 0; off < blocksize; off += pagesize) {
+			uint64_t num;
+
+			memcpy(&num, rbuf + off, sizeof (num));
+			if (num != off / pagesize + 1) {
+				(void) fprintf(stderr, "%s: write %d, page "
+				    "%ld: wrong data, page number %llu\n",
+				    execname, i, off / pagesize + 1,
+				    (unsigned long long)num);
+				exit(3);
+			}
+		}
+	}
+	(void) close(rfd);
+	free(rbuf);
 }
 
 int
@@ -259,8 +308,8 @@ main(int argc, char *argv[])
 		exit(2);
 	}
 
-	int err = posix_memalign((void **)&buf, sysconf(_SC_PAGE_SIZE),
-	    blocksize);
+	pagesize = sysconf(_SC_PAGE_SIZE);
+	int err = posix_memalign((void **)&buf, pagesize, blocksize);
 	if (err != 0) {
 		(void) fprintf(stderr,
 		    "%s: %s\n", execname, strerror(err));
@@ -280,6 +329,12 @@ main(int argc, char *argv[])
 			/* Putting random data in buffer */
 			for (int i = 0; i < blocksize; i++)
 				buf[i] = rand();
+		}
+		for (int off = 0; verify_pages && off < blocksize;
+		    off += pagesize) {
+			uint64_t num = off / pagesize + 1;
+
+			memcpy(&buf[off], &num, sizeof (num));
 		}
 	}
 
@@ -318,6 +373,9 @@ main(int argc, char *argv[])
 	assert(args.entire_file_completed == 1);
 
 	(void) close(fd);
+
+	if (write_op && verify_pages)
+		check_pages();
 
 	free(buf);
 
