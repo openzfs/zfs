@@ -2725,7 +2725,9 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 			goto out;
 		}
 
-		if ((err = zfs_acl_chmod_setattr(zp, &aclp, new_mode)))
+		if ((err = zfs_acl_chmod_setattr(zp, &aclp, new_mode,
+		    (mask & AT_UID) ? new_uid : zp->z_uid,
+		    (mask & AT_GID) ? new_gid : zp->z_gid)))
 			goto out;
 
 		if (!zp->z_is_sa && ((acl_obj = zfs_external_acl(zp)) != 0)) {
