@@ -33,8 +33,11 @@
 #       2. check zfs get all fs
 #
 
+PROPS=$TEST_BASE_DIR/props.$$
+
 function cleanup
 {
+	rm -f $PROPS
 	log_must cleanup_quota
 }
 
@@ -45,7 +48,9 @@ log_assert "Check zfs get all will not print out user|group quota"
 log_must zfs set userquota@$QUSER1=50m $QFS
 log_must zfs set groupquota@$QGROUP=100m $QFS
 
-log_mustnot zfs get all $QFS | grep userquota
-log_mustnot zfs get all $QFS | grep groupquota
+# 'zfs get all' does print defaultuserquota and defaultgroupquota.
+log_must eval "zfs get all $QFS >$PROPS"
+log_mustnot grep userquota@ $PROPS
+log_mustnot grep groupquota@ $PROPS
 
 log_pass "zfs get all will not print out user|group quota"
