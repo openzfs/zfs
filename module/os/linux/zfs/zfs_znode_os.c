@@ -434,6 +434,7 @@ zfs_inode_set_ops(zfsvfs_t *zfsvfs, struct inode *ip)
 	case S_IFDIR:
 		ip->i_op = &zpl_dir_inode_operations;
 		ip->i_fop = &zpl_dir_file_operations;
+		ITOZ(ip)->z_dir_eof = 0;
 		ITOZ(ip)->z_zn_prefetch = B_TRUE;
 		break;
 
@@ -1315,6 +1316,8 @@ zfs_rezget(znode_t *zp)
 	}
 
 	zp->z_projid = projid;
+	/* A receive or rollback can replace the directory contents. */
+	zp->z_dir_eof = 0;
 
 	/*
 	 * Reload z_has_seq and z_seq from disk so stale in-core state from

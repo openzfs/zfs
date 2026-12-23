@@ -872,6 +872,8 @@ zfs_link_create(zfs_dirlock_t *dl, znode_t *zp, dmu_tx_t *tx, int flag)
 	mutex_exit(&zp->z_lock);
 
 	mutex_enter(&dzp->z_lock);
+	/* A new name can sort after the last readdir cookie. */
+	dzp->z_dir_eof = 0;
 	dzp->z_size++;
 	if (zp_is_dir)
 		inc_nlink(ZTOI(dzp));
@@ -1087,6 +1089,7 @@ zfs_link_destroy(zfs_dirlock_t *dl, znode_t *zp, dmu_tx_t *tx, int flag,
 	}
 
 	mutex_enter(&dzp->z_lock);
+	dzp->z_dir_eof = 0;
 	dzp->z_size--;		/* one dirent removed */
 	if (zp_is_dir)
 		drop_nlink(ZTOI(dzp));	/* ".." link from zp */

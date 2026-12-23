@@ -1613,10 +1613,25 @@ zfs_readdir(struct inode *ip, struct dir_context *ctx, cred_t *cr)
 	uint8_t		type;
 	int		done = 0;
 	uint64_t	parent;
+	uint64_t	seq;
 	uint64_t	offset; /* must be unsigned; checks for < 1 */
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
+
+	/*
+	 * After returning the last entries, getdents calls us again to
+	 * get a zero-length result. Avoid reopening the ZAP to confirm
+	 * the same EOF. Offsets through 3 depend on the visibility of
+	 * the control directory, so never cache them.
+	 */
+	mutex_enter(&zp->z_lock);
+	seq = atomic_load_64(&zp->z_seq);
+	if (ctx->pos > 3 && (uint64_t)ctx->pos == zp->z_dir_eof) {
+		mutex_exit(&zp->z_lock);
+		goto out;
+	}
+	mutex_exit(&zp->z_lock);
 
 	if ((error = sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
 	    &parent, sizeof (parent))) != 0)
@@ -1725,6 +1740,13 @@ zfs_readdir(struct inode *ip, struct dir_context *ctx, cred_t *cr)
 			offset += 1;
 		}
 		ctx->pos = offset;
+	}
+	if (error == ENOENT && offset > 3) {
+		/* Do not reinstate an EOF invalidated during iteration. */
+		mutex_enter(&zp->z_lock);
+		if (seq == atomic_load_64(&zp->z_seq))
+			zp->z_dir_eof = offset;
+		mutex_exit(&zp->z_lock);
 	}
 	zp->z_zn_prefetch = B_FALSE; /* a lookup will re-enable pre-fetching */
 
