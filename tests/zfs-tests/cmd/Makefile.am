@@ -150,6 +150,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/getfsuuid
 scripts_zfs_tests_bin_PROGRAMS += %D%/getversion
 scripts_zfs_tests_bin_PROGRAMS += %D%/user_ns_exec
 scripts_zfs_tests_bin_PROGRAMS += %D%/makedir
+scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_dirty
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_subpage
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_writer
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_zero_partial

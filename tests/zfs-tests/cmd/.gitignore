@@ -31,6 +31,7 @@
 /mkfile
 /mkfiles
 /mktree
+/mmap_dirty
 /mmap_eof_extend
 /mmap_exec
 /mmap_fadvise_readahead_subpage
