@@ -50,6 +50,7 @@
 /nvlist_to_lua
 /nvlist_unterminated
 /open_by_fid
+/pool_set_props
 /quotactl_fd
 /randfree_file
 /randwritecomp
