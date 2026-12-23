@@ -2691,8 +2691,18 @@ dmu_write_policy(objset_t *os, dnode_t *dn, int level, int wp, zio_prop_t *zp)
 		    dedup_checksum != ZIO_CHECKSUM_OFF)
 			compress = ZIO_COMPRESS_EMPTY;
 
+		/*
+		 * Ignore an on-disk dn_checksum that is out of range, or that
+		 * is an embedded checksum and would overwrite file data.
+		 */
+		enum zio_checksum dn_checksum = dn->dn_checksum;
+		if (dn_checksum >= ZIO_CHECKSUM_FUNCTIONS ||
+		    (zio_checksum_table[dn_checksum].ci_flags &
+		    ZCHECKSUM_FLAG_EMBEDDED))
+			dn_checksum = ZIO_CHECKSUM_INHERIT;
+
 		checksum = (dedup_checksum == ZIO_CHECKSUM_OFF) ?
-		    zio_checksum_select(dn->dn_checksum, checksum) :
+		    zio_checksum_select(dn_checksum, checksum) :
 		    dedup_checksum;
 
 		/*
