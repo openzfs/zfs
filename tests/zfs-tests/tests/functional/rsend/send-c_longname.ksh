@@ -70,7 +70,7 @@ log_must zfs snapshot $sendfs@now
 log_must eval "zfs send -p $sendfs@now >$stream"
 log_must eval "zstream dump -v <$stream >$dump"
 log_must eval "zfs recv $recvfs <$stream"
-cmp_ds_cont $sendfs $recvfs
+log_must cmp_ds_cont $sendfs $recvfs
 log_must stream_has_features $stream longname
 
 # Ensure the receiving pool has feature@longname activated after receiving.
