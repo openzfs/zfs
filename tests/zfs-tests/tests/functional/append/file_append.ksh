@@ -50,6 +50,15 @@ done
 
 log_must rm -f $filename
 
+# Small appends just beyond 64 KiB should share a block size without
+# exposing the space reserved for the next append as file data.
+log_must file_append -f $filename -e 66048 -b 512 -n 129
+typeset blksz=$(stat_blksz $filename)
+log_must file_append -f $filename -e 66560 -b 512 -n 1
+log_must test "$(stat_blksz $filename)" -eq "$blksz"
+log_must test "$(stat_size $filename)" -eq 66560
+log_must rm -f $filename
+
 expected=0
 
 # Repeat same test using O_DIRECT writes with O_APPEND
