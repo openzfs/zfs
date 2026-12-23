@@ -74,12 +74,12 @@ function check_gang_bp
 
 function check_is_gang_bp
 {
-	check_gang_bp $1 || log_fail "Not a gang DVA: \"$1\""
+	check_gang_bp "$1" || log_fail "Not a gang DVA: \"$1\""
 }
 
 function check_not_gang_bp
 {
-	check_gang_bp $1 && log_fail "Gang DVA: \"$1\""
+	check_gang_bp "$1" && log_fail "Gang DVA: \"$1\""
 }
 
 function check_gang_dva
