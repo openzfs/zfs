@@ -31,7 +31,6 @@
 #include <sys/dmu_objset.h>
 #include <sys/spa_impl.h>
 #include <sys/zfeature.h>
-#include <sys/dmu_tx.h>
 
 /*
  * The maximum size (in bytes) of a microzap before it is converted to a
@@ -459,20 +458,6 @@ mzap_upgrade(zap_t **zapp, dmu_tx_t *tx, zap_flags_t flags)
 	zap_name_t *zn = zap_name_alloc(zap, B_FALSE);
 
 	if (MZAP_IS_TINYZAP(mzp)) {
-		/*
-		 * spa_feature_decr() requires syncing context.
-		 */
-		spa_t *spa = dmu_objset_spa(zap->zap_objset);
-		if (dmu_tx_is_syncing(tx)) {
-			if (spa_feature_is_active(spa, SPA_FEATURE_TINYZAP))
-				spa_feature_decr(spa, SPA_FEATURE_TINYZAP, tx);
-		} else {
-			tzap_feature_arg_t *tfa =
-			    kmem_alloc(sizeof (*tfa), KM_SLEEP);
-			tfa->tfa_spa = spa;
-			dmu_tx_callback_register(tx,
-			    tzap_feature_decr_cb, tfa);
-		}
 		/*
 		 * TinyZAP: entries use tzap_ent_phys_t format,
 		 * tzap_upgrade_entries() handles the fzap_add_cd().

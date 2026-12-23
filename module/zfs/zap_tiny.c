@@ -24,60 +24,6 @@
 #include <sys/btree.h>
 #include <sys/zfeature.h>
 #include <sys/dmu_objset.h>
-#include <sys/dsl_pool.h>
-#include <sys/dsl_synctask.h>
-#include <sys/dmu_tx.h>
-
-void
-tzap_feature_incr_sync(void *arg, dmu_tx_t *tx)
-{
-	tzap_feature_arg_t *tfa = arg;
-	spa_feature_incr(tfa->tfa_spa, SPA_FEATURE_TINYZAP, tx);
-	kmem_free(tfa, sizeof (*tfa));
-}
-
-void
-tzap_feature_decr_sync(void *arg, dmu_tx_t *tx)
-{
-	tzap_feature_arg_t *tfa = arg;
-	if (spa_feature_is_active(tfa->tfa_spa, SPA_FEATURE_TINYZAP))
-		spa_feature_decr(tfa->tfa_spa, SPA_FEATURE_TINYZAP, tx);
-	kmem_free(tfa, sizeof (*tfa));
-}
-
-/*
- * dmu_tx post-commit callback: incr|decr TinyZAP feature refcount.
- * Fires in syncing context after the upgrading tx commits.  Safe to
- * call spa_feature_{incr|decr} here without holding any tx.
- */
-
-void
-tzap_feature_incr_cb(void *arg, int error)
-{
-	tzap_feature_arg_t *tfa = arg;
-
-	if (error == 0)
-		/* tfa freed by tzap_feature_incr_sync */
-		VERIFY0(dsl_sync_task(spa_name(tfa->tfa_spa), NULL,
-		    tzap_feature_incr_sync, tfa, 0, ZFS_SPACE_CHECK_NONE));
-	else
-		/* tx aborted, upgrade did not happen, just free */
-		kmem_free(tfa, sizeof (*tfa));
-}
-
-void
-tzap_feature_decr_cb(void *arg, int error)
-{
-	tzap_feature_arg_t *tfa = arg;
-
-	if (error == 0)
-		/* tfa freed by tzap_feature_decr_sync */
-		VERIFY0(dsl_sync_task(spa_name(tfa->tfa_spa), NULL,
-		    tzap_feature_decr_sync, tfa, 0, ZFS_SPACE_CHECK_NONE));
-	else
-		/* tx aborted, upgrade did not happen, just free */
-		kmem_free(tfa, sizeof (*tfa));
-}
 
 /* Allow promotion of MicroZAP directories to TinyZAP. */
 static int zap_tiny_enabled = 1;
@@ -220,17 +166,7 @@ tzap_try_promote(zap_t *zap, int integer_size, uint64_t num_integers,
 	zap_m_phys(zap)->mz_chunk_shift = chunk_log2;
 	zap_m_phys(zap)->mz_value_ints = (uint8_t)(stride / sizeof (uint64_t));
 
-	/*
-	 * spa_feature_incr() requires syncing context.
-	 */
-	if (dmu_tx_is_syncing(tx)) {
-		spa_feature_incr(spa, SPA_FEATURE_TINYZAP, tx);
-	} else {
-		tzap_feature_arg_t *tfa = kmem_alloc(sizeof (*tfa), KM_SLEEP);
-		tfa->tfa_spa = spa;
-		/* tfa freed by callback */
-		dmu_tx_callback_register(tx, tzap_feature_incr_cb, tfa);
-	}
+	zap_flag_feature(zap, SPA_FEATURE_TINYZAP, tx);
 
 	/* Only set in-memory state here if NOT re-encoded above */
 	if (zap->zap_m.zap_num_entries == 0) {

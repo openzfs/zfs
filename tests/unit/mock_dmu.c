@@ -25,7 +25,6 @@
 #include <sys/dmu_tx.h>
 #include <sys/dnode.h>
 #include <sys/dsl_dataset.h>
-#include <sys/dsl_synctask.h>
 #include <sys/spa.h>
 #include <sys/zfeature.h>
 
@@ -324,26 +323,14 @@ boolean_t
 dsl_dataset_feature_is_active(dsl_dataset_t *ds, spa_feature_t f)
 {
 	(void) ds; (void) f;
-	return (B_FALSE);
+	/* There is no mock dataset to activate a feature on. */
+	return (B_TRUE);
 }
 
 void
 dsl_dataset_dirty(dsl_dataset_t *ds, dmu_tx_t *tx)
 {
 	(void) ds; (void) tx;
-}
-
-/* Mock dsl_sync_task */
-int
-dsl_sync_task(const char *pool, dsl_checkfunc_t *checkfunc,
-    dsl_syncfunc_t *syncfunc, void *arg, int blocks_modified,
-    zfs_space_check_t space_check)
-{
-	(void) pool, (void) checkfunc, (void) blocks_modified;
-	(void) space_check;
-	/* Mock: run the sync task immediately as if it were already synced. */
-	syncfunc(arg, NULL);
-	return (0);
 }
 
 boolean_t
@@ -438,12 +425,4 @@ dmu_tx_is_syncing(dmu_tx_t *tx)
 {
 	(void) tx;
 	return (B_FALSE);
-}
-
-void
-dmu_tx_callback_register(dmu_tx_t *tx, dmu_tx_callback_func_t *func, void *data)
-{
-	(void) tx;
-	/* Mock transactions always commit immediately. */
-	func(data, 0);
 }

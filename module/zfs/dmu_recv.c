@@ -1099,6 +1099,17 @@ dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 	}
 
 	/*
+	 * TinyZAPs are received as plain blocks, so nothing later on the
+	 * receive side would notice them and activate the feature.
+	 */
+	if (featureflags & DMU_BACKUP_FEATURE_TINYZAP &&
+	    !dsl_dataset_feature_is_active(newds, SPA_FEATURE_TINYZAP)) {
+		dsl_dataset_activate_feature(newds->ds_object,
+		    SPA_FEATURE_TINYZAP, (void *)B_TRUE, tx);
+		newds->ds_feature[SPA_FEATURE_TINYZAP] = (void *)B_TRUE;
+	}
+
+	/*
 	 * If we actually created a non-clone, we need to create the objset
 	 * in our new dataset. If this is a raw send we postpone this until
 	 * dmu_recv_stream() so that we can allocate the metadnode with the
