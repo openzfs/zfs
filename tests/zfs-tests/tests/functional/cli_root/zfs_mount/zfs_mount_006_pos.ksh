@@ -90,7 +90,7 @@ log_must ismounted $TESTPOOL/$TESTFS
 log_must zfs set overlay=off $TESTPOOL/$TESTFS
 if ! is_illumos; then
 	touch $mtpt/file.1
-	log_must ls -l $mtpt | grep file
+	log_must eval "ls -l $mtpt | grep file"
 fi
 
 mounted $TESTPOOL/$TESTFS || \
