@@ -472,6 +472,8 @@ vdev_raidz_map_free_vsd(zio_t *zio)
 		rm->rm_lr = NULL;
 	}
 
+	if (rm->rm_first_map != NULL)
+		vdev_raidz_map_free(rm->rm_first_map);
 	vdev_raidz_map_free(rm);
 }
 
@@ -974,7 +976,7 @@ vdev_raidz_map_alloc_expanded(zio_t *zio,
 			 * to the new location has been initiated. We know
 			 * that the copy has completed because we have the
 			 * rangelock over the block's whole allocation (see
-			 * vdev_raidz_io_start()), which the copy holds
+			 * vdev_raidz_map_alloc_width()), which the copy holds
 			 * exclusively while it is in progress.
 			 */
 			if (row_use_scratch ||
@@ -2421,29 +2423,22 @@ vdev_raidz_psize_to_asize(vdev_t *vd, uint64_t psize, uint64_t txg)
 	return (asize);
 }
 
-static boolean_t
-vdev_raidz_io_exceeds_dva(zio_t *zio, uint64_t logical_width,
-    uint64_t *required_asizep, uint64_t *owned_asizep)
+/*
+ * Return the ASIZE that the BP's DVA being read here owns: the DVA on this
+ * top-level vdev at the zio's offset (its gang header for a gang DVA).
+ * Returns 0 if the zio is not on a top-level vdev or no DVA matches.
+ */
+static uint64_t
+vdev_raidz_dva_owned_asize(zio_t *zio)
 {
 	vdev_t *vd = zio->io_vd;
 	vdev_t *tvd = vd->vdev_top;
 	const blkptr_t *bp = zio->io_bp;
+	uint64_t owned = 0;
 
-	ASSERT3P(bp, !=, NULL);
-	ASSERT(BP_GET_DEDUP(bp));
+	if (vd != tvd || bp == NULL)
+		return (0);
 
-	/*
-	 * Production RAIDZ expansion applies to a top-level RAIDZ; nested
-	 * ztest layouts are bypassed here. Indirect vdevs cannot coexist
-	 * with a RAIDZ top (device removal and vdev-add both refuse), so
-	 * remapped I/O never reaches this check.
-	 */
-	if (vd != tvd)
-		return (B_FALSE);
-
-	*required_asizep = vdev_raidz_psize_to_asize_width(vd, zio->io_size,
-	    logical_width);
-	*owned_asizep = 0;
 	for (int d = 0; d < BP_GET_NDVAS(bp); d++) {
 		const dva_t *dva = &bp->blk_dva[d];
 
@@ -2458,16 +2453,85 @@ vdev_raidz_io_exceeds_dva(zio_t *zio, uint64_t logical_width,
 		 * occur in an already-malformed BP; keep the smallest owned
 		 * extent so the containment check stays conservative.
 		 */
-		if (*owned_asizep == 0)
-			*owned_asizep = asize;
+		if (owned == 0)
+			owned = asize;
 		else
-			*owned_asizep = MIN(*owned_asizep, asize);
+			owned = MIN(owned, asize);
 	}
+	return (owned);
+}
+
+static boolean_t
+vdev_raidz_io_exceeds_dva(zio_t *zio, uint64_t logical_width,
+    uint64_t *required_asizep, uint64_t *owned_asizep)
+{
+	vdev_t *vd = zio->io_vd;
+
+	ASSERT3P(zio->io_bp, !=, NULL);
+	ASSERT(BP_GET_DEDUP(zio->io_bp));
+
+	/*
+	 * Production RAIDZ expansion applies to a top-level RAIDZ; nested
+	 * ztest layouts are bypassed here. Indirect vdevs cannot coexist
+	 * with a RAIDZ top (device removal and vdev-add both refuse), so
+	 * remapped I/O never reaches this check.
+	 */
+	if (vd != vd->vdev_top)
+		return (B_FALSE);
+
+	*required_asizep = vdev_raidz_psize_to_asize_width(vd, zio->io_size,
+	    logical_width);
+	*owned_asizep = vdev_raidz_dva_owned_asize(zio);
 
 	/* Root-vdev dispatch derives the target and offset from a BP DVA. */
 	ASSERT3U(*owned_asizep, !=, 0);
 	/* A release build still fails closed if that invariant is violated. */
 	return (*owned_asizep == 0 || *required_asizep > *owned_asizep);
+}
+
+/*
+ * A BP records only its physical birth, and the logical width of an
+ * expanded raidz is chosen from it.  If the birth is wrong (a damaged BP,
+ * or a copy that a dedup entry gained after an expansion, #18826), the
+ * block is read with a width it was not written with and fails its
+ * checksum although its sectors are intact.  Such a read may be retried
+ * with the other widths this vdev has had: its original width and the
+ * width after each completed expansion, in that order, skipping the
+ * birth's width.  A width qualifies only if the DVA owns exactly the
+ * ASIZE that the width allocates for the block's PSIZE, so its map covers
+ * the DVA's own allocation and nothing else.  The checksum decides, as it
+ * does for combinatorial reconstruction.
+ *
+ * Return the skip'th such width, or 0 if there is none.
+ */
+static uint64_t
+vdev_raidz_retry_width(zio_t *zio, uint64_t birth_width, int skip)
+{
+	vdev_t *vd = zio->io_vd;
+	vdev_raidz_t *vdrz = vd->vdev_tsd;
+	uint64_t width = 0;
+
+	/* Before vd_expand_lock: a gang header's ASIZE takes it. */
+	uint64_t owned = vdev_raidz_dva_owned_asize(zio);
+
+	mutex_enter(&vdrz->vd_expand_lock);
+	reflow_node_t *re = avl_first(&vdrz->vd_expand_txgs);
+	uint64_t w = vdrz->vd_original_width;
+	while (owned != 0) {
+		if (w != birth_width &&
+		    vdev_raidz_psize_to_asize_width(vd, zio->io_size, w) ==
+		    owned && skip-- == 0) {
+			width = w;
+			break;
+		}
+		if (re == NULL)
+			break;
+		w = re->re_logical_width;
+		re = AVL_NEXT(&vdrz->vd_expand_txgs, re);
+	}
+	mutex_exit(&vdrz->vd_expand_lock);
+
+	return (width);
 }
 
 /*
@@ -2795,67 +2859,22 @@ vdev_raidz_io_start_read(zio_t *zio, raidz_map_t *rm)
 }
 
 /*
- * Start an IO operation on a RAIDZ VDev
- *
- * Outline:
- * - For write operations:
- *   1. Generate the parity data
- *   2. Create child zio write operations to each column's vdev, for both
- *      data and parity.
- *   3. If the column skips any sectors for padding, create optional dummy
- *      write zio children for those areas to improve aggregation continuity.
- * - For read operations:
- *   1. Create child zio read operations to each data column's vdev to read
- *      the range of data required for zio.
- *   2. If this is a scrub or resilver operation, or if any of the data
- *      vdevs have had errors, then create zio read operations to the parity
- *      columns' VDevs as well.
+ * Build the map of a zio at the given logical width.  A map at a width
+ * other than the physical one, while an expansion is copying, needs the
+ * expansion rangelock over the zio's range: lr is that lock if the caller
+ * holds it already (a retry of the read at another width), else it is
+ * taken here.  A retry (may_wait false) can't wait for it: it gets NULL.
  */
-static void
-vdev_raidz_io_start(zio_t *zio)
+static raidz_map_t *
+vdev_raidz_map_alloc_width(zio_t *zio, uint64_t logical_width,
+    zfs_locked_range_t *lr, boolean_t may_wait)
 {
 	vdev_t *vd = zio->io_vd;
 	vdev_t *tvd = vd->vdev_top;
 	vdev_raidz_t *vdrz = vd->vdev_tsd;
 	raidz_map_t *rm;
 
-	uint64_t logical_width = vdev_raidz_get_logical_width(vdrz,
-	    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
 	if (logical_width != vdrz->vd_physical_width) {
-		if (BP_GET_DEDUP(zio->io_bp)) {
-			uint64_t required_asize;
-			uint64_t owned_asize;
-
-			if (vdev_raidz_io_exceeds_dva(zio, logical_width,
-			    &required_asize, &owned_asize)) {
-				if (owned_asize == 0) {
-					zfs_dbgmsg("%s: rejecting "
-					    "direct raidz vdev %llu at offset "
-					    "%llx size %llu: no BP DVA owns it",
-					    spa_name(zio->io_spa),
-					    (u_longlong_t)vd->vdev_guid,
-					    (u_longlong_t)zio->io_offset,
-					    (u_longlong_t)zio->io_size);
-				} else {
-					zfs_dbgmsg("%s: rejecting raidz "
-					    "vdev %llu at offset %llx "
-					    "size %llu: required birth-width "
-					    "ASIZE %llu "
-					    "exceeds DVA owned ASIZE %llu",
-					    spa_name(zio->io_spa),
-					    (u_longlong_t)vd->vdev_guid,
-					    (u_longlong_t)zio->io_offset,
-					    (u_longlong_t)zio->io_size,
-					    (u_longlong_t)required_asize,
-					    (u_longlong_t)owned_asize);
-				}
-				zio->io_error = SET_ERROR(EIO);
-				zio_execute(zio);
-				return;
-			}
-		}
-
-		zfs_locked_range_t *lr = NULL;
 		uint64_t synced_offset = UINT64_MAX;
 		uint64_t next_offset = UINT64_MAX;
 		boolean_t use_scratch = B_FALSE;
@@ -2874,9 +2893,23 @@ vdev_raidz_io_start(zio_t *zio)
 		if (vdrz->vn_vre.vre_state == DSS_SCANNING) {
 			ASSERT3P(vd->vdev_spa->spa_raidz_expand, ==,
 			    &vdrz->vn_vre);
-			lr = zfs_rangelock_enter(&vdrz->vn_vre.vre_rangelock,
-			    zio->io_offset, vdev_raidz_psize_to_asize_width(vd,
-			    zio->io_size, logical_width), RL_READER);
+			if (lr == NULL) {
+				if (!may_wait)
+					return (NULL);
+				/*
+				 * Lock the block's whole allocation.  A retry
+				 * at another width reuses this lock, and its
+				 * width allocates exactly the ASIZE the DVA
+				 * owns, so cover that too.
+				 */
+				uint64_t lock_size = MAX(
+				    vdev_raidz_psize_to_asize_width(vd,
+				    zio->io_size, logical_width),
+				    vdev_raidz_dva_owned_asize(zio));
+				lr = zfs_rangelock_enter(
+				    &vdrz->vn_vre.vre_rangelock,
+				    zio->io_offset, lock_size, RL_READER);
+			}
 			use_scratch =
 			    (RRSS_GET_STATE(&vd->vdev_spa->spa_ubsync) ==
 			    RRSS_SCRATCH_VALID);
@@ -2898,12 +2931,104 @@ vdev_raidz_io_start(zio_t *zio)
 		    tvd->vdev_ashift, vdrz->vd_physical_width,
 		    logical_width, vdrz->vd_nparity,
 		    synced_offset, next_offset, use_scratch);
-		rm->rm_lr = lr;
 	} else {
 		rm = vdev_raidz_map_alloc(zio,
 		    tvd->vdev_ashift, logical_width, vdrz->vd_nparity);
 	}
+	rm->rm_lr = lr;
 	rm->rm_original_width = vdrz->vd_original_width;
+
+	return (rm);
+}
+
+/*
+ * Start an IO operation on a RAIDZ VDev
+ *
+ * Outline:
+ * - For write operations:
+ *   1. Generate the parity data
+ *   2. Create child zio write operations to each column's vdev, for both
+ *      data and parity.
+ *   3. If the column skips any sectors for padding, create optional dummy
+ *      write zio children for those areas to improve aggregation continuity.
+ * - For read operations:
+ *   1. Create child zio read operations to each data column's vdev to read
+ *      the range of data required for zio.
+ *   2. If this is a scrub or resilver operation, or if any of the data
+ *      vdevs have had errors, then create zio read operations to the parity
+ *      columns' VDevs as well.
+ */
+static void
+vdev_raidz_io_start(zio_t *zio)
+{
+	vdev_t *vd = zio->io_vd;
+	vdev_raidz_t *vdrz = vd->vdev_tsd;
+	raidz_map_t *rm;
+	int width_retry = 0;
+
+	uint64_t logical_width = vdev_raidz_get_logical_width(vdrz,
+	    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
+	if (logical_width != vdrz->vd_physical_width &&
+	    BP_GET_DEDUP(zio->io_bp)) {
+		uint64_t required_asize;
+		uint64_t owned_asize;
+
+		if (vdev_raidz_io_exceeds_dva(zio, logical_width,
+		    &required_asize, &owned_asize)) {
+			/*
+			 * The birth's width doesn't fit this DVA.  A read
+			 * can start at a width that does, if there is one.
+			 */
+			uint64_t w = 0;
+			if (zio->io_type == ZIO_TYPE_READ)
+				w = vdev_raidz_retry_width(zio, logical_width,
+				    0);
+			if (w != 0) {
+				zfs_dbgmsg("%s: reading raidz vdev %llu at "
+				    "offset %llx size %llu at width %llu: "
+				    "birth width %llu ASIZE %llu exceeds "
+				    "DVA owned ASIZE %llu",
+				    spa_name(zio->io_spa),
+				    (u_longlong_t)vd->vdev_guid,
+				    (u_longlong_t)zio->io_offset,
+				    (u_longlong_t)zio->io_size,
+				    (u_longlong_t)w,
+				    (u_longlong_t)logical_width,
+				    (u_longlong_t)required_asize,
+				    (u_longlong_t)owned_asize);
+				logical_width = w;
+				width_retry = 1;
+			} else if (owned_asize == 0) {
+				zfs_dbgmsg("%s: rejecting "
+				    "direct raidz vdev %llu at offset "
+				    "%llx size %llu: no BP DVA owns it",
+				    spa_name(zio->io_spa),
+				    (u_longlong_t)vd->vdev_guid,
+				    (u_longlong_t)zio->io_offset,
+				    (u_longlong_t)zio->io_size);
+			} else {
+				zfs_dbgmsg("%s: rejecting raidz "
+				    "vdev %llu at offset %llx "
+				    "size %llu: required birth-width "
+				    "ASIZE %llu "
+				    "exceeds DVA owned ASIZE %llu",
+				    spa_name(zio->io_spa),
+				    (u_longlong_t)vd->vdev_guid,
+				    (u_longlong_t)zio->io_offset,
+				    (u_longlong_t)zio->io_size,
+				    (u_longlong_t)required_asize,
+				    (u_longlong_t)owned_asize);
+			}
+			if (w == 0) {
+				zio->io_error = SET_ERROR(EIO);
+				zio_execute(zio);
+				return;
+			}
+		}
+	}
+
+	rm = vdev_raidz_map_alloc_width(zio, logical_width, NULL, B_TRUE);
+	rm->rm_width_retry = width_retry;
 
 	zio->io_vsd = rm;
 	zio->io_vsd_ops = &vdev_raidz_vsd_ops;
@@ -4057,6 +4182,84 @@ vdev_raidz_io_done_unrecoverable(zio_t *zio)
 	}
 }
 
+/*
+ * A read failed its checksum at its width, combinatorial reconstruction
+ * included.  Start it again at the next width vdev_raidz_retry_width()
+ * offers, and keep the first map to report against if none works.
+ * Return B_TRUE if a retry was started.
+ */
+static boolean_t
+vdev_raidz_io_retry_width(zio_t *zio)
+{
+	vdev_t *vd = zio->io_vd;
+	vdev_raidz_t *vdrz = vd->vdev_tsd;
+	raidz_map_t *rm = zio->io_vsd;
+
+	if (vd->vdev_ops != &vdev_raidz_ops || zio->io_type != ZIO_TYPE_READ)
+		return (B_FALSE);
+
+	uint64_t birth_width = vdev_raidz_get_logical_width(vdrz,
+	    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
+	uint64_t width = vdev_raidz_retry_width(zio, birth_width,
+	    rm->rm_width_retry);
+	if (width == 0)
+		return (B_FALSE);
+	raidz_map_t *nrm = vdev_raidz_map_alloc_width(zio, width, rm->rm_lr,
+	    B_FALSE);
+	if (nrm == NULL)
+		return (B_FALSE);
+
+	zfs_dbgmsg("%s: raidz vdev %llu offset %llx size %llu failed its "
+	    "checksum (birth %llu, width %llu), retry %d at width %llu",
+	    spa_name(zio->io_spa), (u_longlong_t)vd->vdev_guid,
+	    (u_longlong_t)zio->io_offset, (u_longlong_t)zio->io_size,
+	    (u_longlong_t)BP_GET_PHYSICAL_BIRTH(zio->io_bp),
+	    (u_longlong_t)birth_width, rm->rm_width_retry + 1,
+	    (u_longlong_t)width);
+
+	nrm->rm_width_retry = rm->rm_width_retry + 1;
+	rm->rm_lr = NULL;
+	if (rm->rm_first_map != NULL) {
+		nrm->rm_first_map = rm->rm_first_map;
+		rm->rm_first_map = NULL;
+		vdev_raidz_map_free(rm);
+	} else {
+		nrm->rm_first_map = rm;
+	}
+	zio->io_vsd = nrm;
+	zio->io_error = 0;
+
+	if (nrm->rm_phys_col != NULL) {
+		vdev_raidz_io_start_read_phys_cols(zio, nrm);
+	} else {
+		for (int i = 0; i < nrm->rm_nrows; i++)
+			vdev_raidz_io_start_read_row(zio, nrm->rm_row[i],
+			    B_TRUE);
+	}
+	if (zio->io_stage != ZIO_STAGE_VDEV_IO_START)
+		zio_vdev_io_redone(zio);
+	return (B_TRUE);
+}
+
+/*
+ * All widths failed: go back to the first map, so that the failure is
+ * reported as it would have been without the retries.
+ */
+static void
+vdev_raidz_io_retry_restore(zio_t *zio)
+{
+	raidz_map_t *rm = zio->io_vsd;
+	raidz_map_t *first = rm->rm_first_map;
+
+	if (first == NULL)
+		return;
+	first->rm_lr = rm->rm_lr;
+	rm->rm_lr = NULL;
+	rm->rm_first_map = NULL;
+	vdev_raidz_map_free(rm);
+	zio->io_vsd = first;
+}
+
 void
 vdev_raidz_io_done(zio_t *zio)
 {
@@ -4119,6 +4322,15 @@ vdev_raidz_io_done(zio_t *zio)
 			if (zio->io_post & ZIO_POST_DIO_CHKSUM_ERR)
 				return;
 
+			if (rm->rm_width_retry != 0) {
+				zfs_dbgmsg("%s: raidz vdev %llu offset %llx "
+				    "size %llu read on width retry %d",
+				    spa_name(zio->io_spa),
+				    (u_longlong_t)zio->io_vd->vdev_guid,
+				    (u_longlong_t)zio->io_offset,
+				    (u_longlong_t)zio->io_size,
+				    rm->rm_width_retry);
+			}
 			for (int i = 0; i < rm->rm_nrows; i++) {
 				raidz_row_t *rr = rm->rm_row[i];
 				vdev_raidz_io_done_verified(zio, rr);
@@ -4210,6 +4422,15 @@ vdev_raidz_io_done(zio_t *zio)
 			 * that is also a known failure, that's fine.
 			 */
 			zio->io_error = vdev_raidz_combrec(zio);
+			if (zio->io_error == ECKSUM &&
+			    vdev_raidz_io_retry_width(zio))
+				return;
+			if (zio->io_error != 0 &&
+			    ((raidz_map_t *)zio->io_vsd)->rm_first_map !=
+			    NULL) {
+				vdev_raidz_io_retry_restore(zio);
+				zio->io_error = SET_ERROR(ECKSUM);
+			}
 			if (zio->io_error == ECKSUM &&
 			    !(zio->io_flags & ZIO_FLAG_SPECULATIVE)) {
 				vdev_raidz_io_done_unrecoverable(zio);
