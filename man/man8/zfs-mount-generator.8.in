@@ -55,7 +55,10 @@ datasets exist for a given mountpoint and there's more than one.
 Encryption roots always generate
 .Sy zfs-load-key@ Ns Ar root Ns Sy .service ,
 even if
-.Sy off .
+.Sy off ,
+unless
+.Sy org.openzfs.systemd:ignore Ns = Ns Sy on
+and every dataset in the cache that uses it as its encryption root is ignored.
 .
 .It Sy atime Ns = , Sy relatime Ns = , Sy devices Ns = , Sy exec Ns = , Sy readonly Ns = , Sy setuid Ns = , Sy nbmand Ns =
 Used to generate mount options equivalent to
@@ -109,7 +112,9 @@ Waxes or wanes strength of default reverse dependencies of the mount unit, see
 below.
 .
 .It Sy org.openzfs.systemd:ignore Ns = Ns Sy on Ns | Ns Sy off
-.No Skip if Sy on .
+.No Skip the mount unit if Sy on .
+.No The key-loading unit of an encryption root is also skipped, unless a
+dataset in the cache that uses it as its encryption root is not ignored.
 .No Defaults to Sy off .
 .El
 .
