@@ -30,6 +30,24 @@
 #include <sys/string.h>
 #include <sys/misc.h>
 #include <linux/kthread_compat.h>
+#if defined(HAVE_HK_TYPE_DOMAIN) || defined(HAVE_HK_FLAG_DOMAIN)
+#include <linux/rcupdate.h>
+#include <linux/sched/isolation.h>
+#endif
+#if defined(HAVE_CPUSET_CPU_IS_ISOLATED)
+#include <linux/cpuset.h>
+#endif
+
+#if defined(HAVE_HK_TYPE_DOMAIN)
+#define	SPL_HK_TYPE_DOMAIN	HK_TYPE_DOMAIN
+#define	SPL_HK_TYPE_TICK	HK_TYPE_TICK
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+#define	SPL_HK_TYPE_DOMAIN_BOOT	HK_TYPE_DOMAIN_BOOT
+#endif
+#elif defined(HAVE_HK_FLAG_DOMAIN)
+#define	SPL_HK_TYPE_DOMAIN	HK_FLAG_DOMAIN
+#define	SPL_HK_TYPE_TICK	HK_FLAG_TICK
+#endif
 
 /*
  * Thread interfaces
@@ -55,6 +73,8 @@ thread_generic_wrapper(void *arg)
 	ASSERT(tp->tp_magic == TP_MAGIC);
 	func = tp->tp_func;
 	args = tp->tp_args;
+	if (!(current->flags & PF_NO_SETAFFINITY))
+		spl_housekeeping_affine_tsk(current);
 	set_current_state(tp->tp_state);
 	set_user_nice((kthread_t *)current, PRIO_TO_NICE(tp->tp_pri));
 	kmem_free(tp->tp_name, tp->tp_name_size);
@@ -124,10 +144,192 @@ __thread_create(caddr_t stk, size_t  stksize, thread_func_t func,
 		return (NULL);
 	}
 
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+	spl_kthread_affine_housekeeping(tsk);
+#endif
 	wake_up_process(tsk);
 	return ((kthread_t *)tsk);
 }
 EXPORT_SYMBOL(__thread_create);
+
+/*
+ * Build the housekeeping CPU mask.  When boot is set, use the boot-time
+ * DOMAIN mask intersected with the tick mask for preferred affinity
+ * managed by the kernel; otherwise fill mask with the live mask,
+ * including cpuset isolated partition filtering where available.
+ */
+static void
+spl_housekeeping_cpumask_impl(cpumask_t *mask, boolean_t boot)
+{
+#if defined(SPL_HK_TYPE_DOMAIN)
+	const struct cpumask *domain;
+	const struct cpumask *tick;
+	boolean_t fallback = B_FALSE;
+
+	/*
+	 * Newer kernels publish the housekeeping masks via RCU and may
+	 * replace and free them as cpuset isolated partitions change.
+	 * This is harmless on kernels where the masks are boot-static.
+	 */
+	rcu_read_lock();
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+	domain = housekeeping_cpumask(boot ? SPL_HK_TYPE_DOMAIN_BOOT :
+	    SPL_HK_TYPE_DOMAIN);
+#else
+	(void) boot;
+	domain = housekeeping_cpumask(SPL_HK_TYPE_DOMAIN);
+#endif
+	tick = housekeeping_cpumask(SPL_HK_TYPE_TICK);
+	cpumask_and(mask, domain, tick);
+	if (cpumask_empty(mask)) {
+		/*
+		 * DOMAIN and TICK come from independent boot isolations.
+		 * If they are disjoint, no mask satisfies both; prefer
+		 * DOMAIN so threads avoid isolcpus= CPUs rather than
+		 * failing creation, and leave nohz_full= CPUs available.
+		 */
+		cpumask_copy(mask, domain);
+		fallback = B_TRUE;
+	}
+	rcu_read_unlock();
+	cpumask_and(mask, mask, cpu_possible_mask);
+	if (cpumask_empty(mask)) {
+		/*
+		 * Deliberate last resort: an empty affinity mask cannot be
+		 * applied, so keep threads runnable on all possible CPUs
+		 * and warn once.
+		 */
+		pr_warn_once("spl: no housekeeping CPUs, using all possible "
+		    "CPUs\n");
+		cpumask_copy(mask, cpu_possible_mask);
+	} else if (fallback) {
+		pr_warn_once("spl: disjoint isolcpus=/nohz_full= CPU sets, "
+		    "using isolcpus housekeeping CPUs\n");
+	}
+#if defined(HAVE_CPUSET_CPU_IS_ISOLATED)
+	if (!boot) {
+		int cpu;
+
+		/*
+		 * cpuset_cpu_is_isolated() reads the boot-allocated
+		 * isolated_cpus mask without callback_lock.  A concurrent
+		 * partition update can only return a transient/stale answer;
+		 * the mask is never freed, and a stale bit only affects this
+		 * best-effort mask.
+		 */
+		for_each_cpu(cpu, mask) {
+			if (cpuset_cpu_is_isolated(cpu))
+				cpumask_clear_cpu(cpu, mask);
+		}
+		if (cpumask_empty(mask)) {
+			/* Last-resort fallback; see above. */
+			pr_warn_once("spl: all housekeeping CPUs are in "
+			    "isolated partitions, using all possible CPUs\n");
+			cpumask_copy(mask, cpu_possible_mask);
+		}
+	}
+#endif
+#else
+	(void) boot;
+	cpumask_copy(mask, cpu_possible_mask);
+#endif
+}
+
+/*
+ * Fill mask with the possible CPUs which are allowed to run housekeeping
+ * work.  With no CPU isolation configured this is all possible CPUs.  The
+ * domain mask covers isolcpus= and the tick mask covers nohz_full=, so
+ * intersect both.  Where the kernel exposes cpuset_cpu_is_isolated(), also
+ * exclude CPUs in cpuset isolated partitions.  Threads are kept off CPUs
+ * isolated by isolcpus=, nohz_full=, or an isolated partition, unless no
+ * usable CPU remains and the fallback applies.
+ */
+void
+spl_housekeeping_cpumask(cpumask_t *mask)
+{
+	spl_housekeeping_cpumask_impl(mask, B_FALSE);
+}
+
+/*
+ * Restrict a thread to the housekeeping CPUs, warning on failure.
+ */
+void
+spl_housekeeping_affine_tsk(struct task_struct *tsk)
+{
+	cpumask_var_t mask;
+	int err;
+
+	if (!zalloc_cpumask_var(&mask, GFP_KERNEL)) {
+		pr_warn_once("spl: unable to allocate CPU mask for %s\n",
+		    tsk->comm);
+		return;
+	}
+	spl_housekeeping_cpumask(mask);
+	err = set_cpus_allowed_ptr(tsk, mask);
+	if (err != 0) {
+		pr_warn_once("spl: unable to set CPU mask for %s: %d\n",
+		    tsk->comm, err);
+	}
+	free_cpumask_var(mask);
+}
+
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+static boolean_t
+spl_kthread_affine_preferred_mask(struct task_struct *tsk,
+    const struct cpumask *mask)
+{
+	int err = kthread_affine_preferred(tsk, mask);
+
+	if (err != 0) {
+		pr_warn_once("spl: unable to set preferred CPU mask for %s: "
+		    "%d\n", tsk->comm, err);
+		return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
+void
+spl_kthread_affine_housekeeping(struct task_struct *tsk)
+{
+	cpumask_var_t mask;
+
+	if (!zalloc_cpumask_var(&mask, GFP_KERNEL)) {
+		pr_warn_once("spl: unable to allocate CPU mask for %s\n",
+		    tsk->comm);
+		return;
+	}
+	spl_housekeeping_cpumask_impl(mask, B_TRUE);
+	(void) spl_kthread_affine_preferred_mask(tsk, mask);
+	free_cpumask_var(mask);
+}
+
+boolean_t
+spl_kthread_affine_cpu(struct task_struct *tsk, int cpu)
+{
+	return (spl_kthread_affine_preferred_mask(tsk, cpumask_of(cpu)));
+}
+#endif
+
+/*
+ * Return the number of online housekeeping CPUs.  Taskqs sized by CPU
+ * count should scale with the CPUs their threads are allowed to run on.
+ */
+int
+spl_housekeeping_cpu_count(void)
+{
+	cpumask_var_t mask;
+	int count;
+
+	if (!zalloc_cpumask_var(&mask, GFP_KERNEL))
+		return (num_online_cpus());
+
+	spl_housekeeping_cpumask(mask);
+	cpumask_and(mask, mask, cpu_online_mask);
+	count = cpumask_weight(mask);
+	free_cpumask_var(mask);
+
+	return (count);
+}
 
 /*
  * spl_kthread_create - Wrapper providing pre-3.13 semantics for
@@ -155,6 +357,7 @@ spl_kthread_create(int (*func)(void *), void *data, const char namefmt[], ...)
 				continue;
 			return (NULL);
 		} else {
+			spl_housekeeping_affine_tsk(tsk);
 			return (tsk);
 		}
 	} while (1);
