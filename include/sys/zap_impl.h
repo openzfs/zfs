@@ -538,14 +538,7 @@ void tzap_upgrade_entries(mzap_phys_t *mzp, size_t db_size,
 
 void tzap_get_stats(zap_t *zap, zap_stats_t *zs);
 
-#ifdef ZFS_DEBUG
-#define	TZAP_VERIFY_PHYS(zap) \
-	tzap_verify_phys(__FUNCTION__, zap)
-#else
-#define	TZAP_VERIFY_PHYS(zap) (B_TRUE)
-#endif
-
-extern boolean_t tzap_verify_phys(const char *caller, zap_t *zap);
+boolean_t tzap_verify_phys(const mzap_phys_t *mzp, uint64_t size);
 
 /* Fatzap implementation. */
 void fzap_byteswap(void *buf, size_t size);

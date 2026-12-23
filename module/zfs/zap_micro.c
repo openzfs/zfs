@@ -79,23 +79,19 @@ mzap_byteswap(mzap_phys_t *buf, size_t size)
 	buf->mz_flags = BSWAP_16(buf->mz_flags);
 	buf->mz_chunk_shift = BSWAP_8(buf->mz_chunk_shift);
 	buf->mz_value_ints = BSWAP_8(buf->mz_value_ints);
-	boolean_t tinyzap = MZAP_IS_TINYZAP(buf);
+	/* If the geometry is bad, mzap_open() will refuse to open the ZAP. */
+	boolean_t tinyzap = MZAP_IS_TINYZAP(buf) && tzap_verify_phys(buf, size);
 	uint16_t stride = tinyzap ? MZAP_STRIDE(buf) : 0;
 	uint16_t chunk = MZAP_ENT_LEN; /* default: MicroZAP */
 
-	if (tinyzap && stride != 0) {
-		ASSERT3U(buf->mz_chunk_shift, >=, TZAP_MIN_CHUNK_LOG2);
-		ASSERT3U(buf->mz_chunk_shift, <=, TZAP_MAX_CHUNK_LOG2);
+	if (stride != 0)
 		chunk = MZAP_CHUNK_SIZE(buf);
-		ASSERT3U(stride, >=, TZAP_MIN_STRIDE);
-		ASSERT3U(stride, <=, tzap_max_stride(chunk));
-	}
 
 	/* Number of entry slots after the 64-byte header. */
 	int max = (int)((size - MZAP_ENT_LEN) / chunk);
 
 	for (int i = 0; i < max; i++) {
-		if (tinyzap && stride != 0) {
+		if (stride != 0) {
 			tzap_ent_phys_t *tze = (tzap_ent_phys_t *)(
 			    (uint8_t *)buf->mz_chunk + (size_t)i * chunk);
 			/*
@@ -305,6 +301,12 @@ mzap_open(dmu_buf_t *db)
 		}
 	} else {
 		zap->zap_ismicro = TRUE;
+		mzap_phys_t *mzp = zap_m_phys(zap);
+		if (MZAP_IS_TINYZAP(mzp) &&
+		    !tzap_verify_phys(mzp, db->db_size)) {
+			winner = NULL;	/* No actual winner here... */
+			goto handle_winner;
+		}
 	}
 
 	/*
@@ -324,23 +326,6 @@ mzap_open(dmu_buf_t *db)
 
 		mzap_phys_t *mzp = zap_m_phys(zap);
 		if (MZAP_IS_TINYZAP(mzp)) {
-			/*
-			 * Validate entire TinyZAP geometry before touching
-			 * any field. mz_chunk_shift and mz_value_ints are
-			 * uint8_t.  No endian issue.
-			 */
-			if (!TZAP_VERIFY_PHYS(zap)) {
-				/*
-				 * DEBUG: Geometry is corrupt. return EIO.
-				 */
-				rw_exit(&zap->zap_rwlock);
-				rw_destroy(&zap->zap_rwlock);
-				if (!zap->zap_ismicro)
-					mutex_destroy(
-					    &zap->zap_f.zap_num_entries_mtx);
-				kmem_free(zap, sizeof (zap_t));
-				return (NULL); /* caller checks for NULL */
-			}
 			uint16_t stride = MZAP_STRIDE(mzp);
 			zap->zap_m.zap_stride = stride;
 			if (stride != 0) {
@@ -350,8 +335,6 @@ mzap_open(dmu_buf_t *db)
 				 * so TZE_PHYS() computes correct byte offsets.
 				 */
 				uint16_t chunk = MZAP_CHUNK_SIZE(mzp);
-				ASSERT3U(chunk, >=, TZAP_MIN_CHUNK);
-				ASSERT3U(chunk, <=, TZAP_MAX_CHUNK);
 				zap->zap_m.zap_chunk_size = chunk;
 				zap->zap_m.zap_num_chunks =
 				    (int16_t)((db->db_size -

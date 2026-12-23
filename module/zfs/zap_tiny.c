@@ -675,63 +675,19 @@ tzap_get_stats(zap_t *zap, zap_stats_t *zs)
 }
 
 /*
- * tzap_verify_phys: validate on-disk mz_flags before any dereference.
+ * tzap_verify_phys: check the geometry of a TinyZAP block of the given size.
+ * It comes from disk, so check it before using it to address the entries.
  */
 boolean_t
-tzap_verify_phys(const char *caller, zap_t *zap)
+tzap_verify_phys(const mzap_phys_t *mzp, uint64_t size)
 {
-	mzap_phys_t *mzp = zap_m_phys(zap);
-
-	if (!MZAP_IS_TINYZAP(mzp)) {
-		cmn_err(CE_WARN, "%s: obj=%llu mz_flags=0x%x: "
-		    "TINY bit missing", caller,
-		    (u_longlong_t)zap->zap_object,
-		    (unsigned)mzp->mz_flags);
+	if (mzp->mz_chunk_shift < TZAP_MIN_CHUNK_LOG2 ||
+	    mzp->mz_chunk_shift > TZAP_MAX_CHUNK_LOG2)
 		return (B_FALSE);
-	}
 
-	uint16_t stride = MZAP_STRIDE(mzp);
-	uint8_t log2 = mzp->mz_chunk_shift;
 	uint16_t chunk = MZAP_CHUNK_SIZE(mzp);
-
-	if (stride != 0 && (stride % sizeof (uint64_t)) != 0) {
-		cmn_err(CE_WARN, "%s: obj=%llu bad stride=%u",
-		    caller, (u_longlong_t)zap->zap_object, stride);
-		return (B_FALSE);
-	}
-
-	if (log2 < TZAP_MIN_CHUNK_LOG2 || log2 > TZAP_MAX_CHUNK_LOG2) {
-		cmn_err(CE_WARN, "%s: obj=%llu bad chunk_log2=%u",
-		    caller, (u_longlong_t)zap->zap_object, log2);
-		return (B_FALSE);
-	}
-
-	if (chunk != (1U << log2)) {
-		cmn_err(CE_WARN, "%s: obj=%llu chunk=%u != 1<<%u=%u",
-		    caller, (u_longlong_t)zap->zap_object,
-		    chunk, log2, 1U << log2);
-		return (B_FALSE);
-	}
-
-	if (stride + sizeof (uint32_t) + TZAP_MIN_NAME_LEN > chunk) {
-		cmn_err(CE_WARN, "%s: obj=%llu stride=%u won't fit in chunk=%u",
-		    caller, (u_longlong_t)zap->zap_object, stride, chunk);
-		return (B_FALSE);
-	}
-
-	/* Sanity: computed nchunks must be > 0 */
-	int nchunks = (int)((zap->zap_dbuf->db_size - MZAP_ENT_LEN) / chunk);
-	if (nchunks <= 0) {
-		cmn_err(CE_WARN, "%s: obj=%llu nchunks=%d <= 0 "
-		    "(dbuf_size=%lu chunk=%u)",
-		    caller, (u_longlong_t)zap->zap_object, nchunks,
-		    (ulong_t)zap->zap_dbuf->db_size, chunk);
-		return (B_FALSE);
-	}
-
-	dprintf("%s: obj=%llu TinyZAP layout OK nchunks=%d\n",
-	    caller, (u_longlong_t)zap->zap_object, nchunks);
-	return (B_TRUE);
+	return (MZAP_STRIDE(mzp) <= tzap_max_stride(chunk) &&
+	    size >= MZAP_ENT_LEN + chunk);
 }
 
 ZFS_MODULE_PARAM(zfs, , zap_tiny_enabled, INT, ZMOD_RW,
