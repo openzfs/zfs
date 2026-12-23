@@ -87,19 +87,22 @@ EOF
   cat /etc/apt/apt-mirrors.txt
 }
 
+# A mirror can answer the probe and still lack some packages, or stall.  Go
+# on to the next one until the list is empty.
 install_apt_packages() {
-  if ! timeout 5m sudo apt-get install -y "$@"; then
+  until timeout 2m sudo apt-get -y update &&
+      timeout 5m sudo apt-get install -y "$@"; do
     sudo sed -i '1d' /etc/apt/apt-mirrors.txt
+    if [ ! -s /etc/apt/apt-mirrors.txt ]; then
+      echo "No apt mirror works"
+      return 1
+    fi
     echo "Retrying with next mirror:"
     cat /etc/apt/apt-mirrors.txt
-    sudo apt-get -y update
-    sudo apt-get install -y "$@"
-  fi
+  done
 }
 
 setup_fast_apt_mirrors
-
-sudo apt-get -y update
 
 install_apt_packages axel cloud-image-utils daemonize libvirt-clients \
   libvirt-daemon-system qemu-system-x86 virtinst zfsutils-linux
