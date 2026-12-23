@@ -73,6 +73,8 @@ function cleanup
 	log_must set_tunable32 SCAN_SUSPEND_PROGRESS $ORIG_SCAN_SUSPEND_PROGRESS
 	log_must set_tunable32 RECONSTRUCT_INDIRECT_COMBINATIONS_MAX \
 	    $ORIG_COMBINATIONS_MAX
+	log_must set_tunable32 SYNC_PASS_DONT_COMPRESS \
+	    $ORIG_SYNC_PASS_DONT_COMPRESS
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
 	rm -rf $VDEV_DIR $VDEV_HIDDEN
 }
@@ -113,9 +115,17 @@ function damage_vdev
 # the import, so that the import can reconstruct split metadata blocks that
 # were damaged.
 #
+# Metadata that is written in a late sync pass isn't compressed, so its
+# blocks can be up to 128K.  That is rare, and only happens for some txgs.
+# Do it for all of the metadata that the export writes, so that the pool
+# always has such blocks.
+#
 function damage_mirror_and_limit
 {
+	log_must set_tunable32 SYNC_PASS_DONT_COMPRESS 1
 	log_must zpool export $TESTPOOL
+	log_must set_tunable32 SYNC_PASS_DONT_COMPRESS \
+	    $ORIG_SYNC_PASS_DONT_COMPRESS
 	damage_vdev $VDEV_B1 0
 	damage_vdev $VDEV_B2 8192
 	log_must zpool import -d $VDEV_DIR $TESTPOOL
@@ -196,6 +206,7 @@ ORIG_REMOVE_MAX_SEGMENT=$(get_tunable REMOVE_MAX_SEGMENT)
 ORIG_METASLAB_ALIQUOT=$(get_tunable METASLAB_ALIQUOT)
 ORIG_SCAN_SUSPEND_PROGRESS=$(get_tunable SCAN_SUSPEND_PROGRESS)
 ORIG_COMBINATIONS_MAX=$(get_tunable RECONSTRUCT_INDIRECT_COMBINATIONS_MAX)
+ORIG_SYNC_PASS_DONT_COMPRESS=$(get_tunable SYNC_PASS_DONT_COMPRESS)
 log_onexit cleanup
 
 log_note "Replace a single-disk vdev with a new vdev"
