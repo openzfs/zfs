@@ -44,6 +44,10 @@ typedef struct dmu_recv_cookie {
 	boolean_t drc_resumable;
 	boolean_t drc_should_save;
 	boolean_t drc_raw;
+	/* opt-in (--allow-encryption-change) to swap the encryption root */
+	boolean_t drc_allow_enc_change;
+/* set at begin: the head really is replaced across that boundary */
+	boolean_t drc_enc_transition;
 	boolean_t drc_clone;
 	boolean_t drc_spill;
 	/* Largest block a non-raw receive can encrypt for the destination. */
