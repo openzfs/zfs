@@ -12686,8 +12686,35 @@ zpool_do_events_short(nvlist_t *nvl, ev_opts_t *opts)
 	(void) printf("%s\n", ptr);
 }
 
+/*
+ * Print a name or a string value in scripted mode.  A backslash, newline or
+ * tab is written as \\, \n or \t, so that every payload member stays on
+ * a line of its own and the first tab on the line always ends the name.
+ */
 static void
-zpool_do_events_nvprint(nvlist_t *nvl, int depth)
+zpool_do_events_print_escaped(const char *s)
+{
+	for (; *s != '\0'; s++) {
+		switch (*s) {
+		case '\\':
+			(void) fputs("\\\\", stdout);
+			break;
+		case '\n':
+			(void) fputs("\\n", stdout);
+			break;
+		case '\t':
+			(void) fputs("\\t", stdout);
+			break;
+		default:
+			(void) putchar(*s);
+			break;
+		}
+	}
+}
+
+static void
+zpool_do_events_nvprint(nvlist_t *nvl, int depth, const char *prefix,
+    boolean_t scripted)
 {
 	nvpair_t *nvp;
 	static char flagstr[256];
@@ -12697,6 +12724,7 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 
 		data_type_t type = nvpair_type(nvp);
 		const char *name = nvpair_name(nvp);
+		char *path = NULL;
 
 		boolean_t b;
 		uint8_t i8;
@@ -12706,7 +12734,45 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 		const char *str;
 		nvlist_t *cnv;
 
-		printf("%*s%s = ", depth, "", name);
+		if (scripted) {
+			if (prefix == NULL)
+				verify(asprintf(&path, "%s", name) != -1);
+			else
+				verify(asprintf(&path, "%s.%s", prefix,
+				    name) != -1);
+
+			if (type == DATA_TYPE_NVLIST) {
+				(void) nvpair_value_nvlist(nvp, &cnv);
+				zpool_do_events_nvprint(cnv, depth + 8,
+				    path, B_TRUE);
+				free(path);
+				continue;
+			}
+
+			if (type == DATA_TYPE_NVLIST_ARRAY) {
+				nvlist_t **val;
+				uint_t i, nelem;
+
+				(void) nvpair_value_nvlist_array(nvp, &val,
+				    &nelem);
+				for (i = 0; i < nelem; i++) {
+					char *elemname;
+
+					verify(asprintf(&elemname,
+					    "%s[%u]", path, i) != -1);
+					zpool_do_events_nvprint(val[i],
+					    depth + 8, elemname, B_TRUE);
+					free(elemname);
+				}
+				free(path);
+				continue;
+			}
+
+			zpool_do_events_print_escaped(path);
+			(void) putchar('\t');
+		} else {
+			printf("%*s%s = ", depth, "", name);
+		}
 
 		switch (type) {
 		case DATA_TYPE_BOOLEAN:
@@ -12787,9 +12853,17 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			    FM_EREPORT_PAYLOAD_ZFS_VDEV_STATE) == 0 ||
 			    strcmp(name,
 			    FM_EREPORT_PAYLOAD_ZFS_VDEV_LASTSTATE) == 0) {
-				printf("\"%s\" (0x%llx)",
-				    zpool_state_to_name(i64, VDEV_AUX_NONE),
-				    (u_longlong_t)i64);
+				if (scripted) {
+					printf("%s (0x%llx)",
+					    zpool_state_to_name(i64,
+					    VDEV_AUX_NONE),
+					    (u_longlong_t)i64);
+				} else {
+					printf("\"%s\" (0x%llx)",
+					    zpool_state_to_name(i64,
+					    VDEV_AUX_NONE),
+					    (u_longlong_t)i64);
+				}
 			} else if (strcmp(name,
 			    FM_EREPORT_PAYLOAD_ZFS_ZIO_FLAGS) == 0) {
 				(void) zfs_valstr_zio_flag(i64, flagstr,
@@ -12808,13 +12882,18 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 
 		case DATA_TYPE_STRING:
 			(void) nvpair_value_string(nvp, &str);
-			printf("\"%s\"", str ? str : "<NULL>");
+			if (scripted)
+				zpool_do_events_print_escaped(
+				    str ? str : "<NULL>");
+			else
+				printf("\"%s\"", str ? str : "<NULL>");
 			break;
 
 		case DATA_TYPE_NVLIST:
 			printf("(embedded nvlist)\n");
 			(void) nvpair_value_nvlist(nvp, &cnv);
-			zpool_do_events_nvprint(cnv, depth + 8);
+			zpool_do_events_nvprint(cnv, depth + 8, NULL,
+			    B_FALSE);
 			printf("%*s(end %s)", depth, "", name);
 			break;
 
@@ -12827,7 +12906,8 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			for (i = 0; i < nelem; i++) {
 				printf("%*s%s[%d] = %s\n",
 				    depth, "", name, i, "(embedded nvlist)");
-				zpool_do_events_nvprint(val[i], depth + 8);
+				zpool_do_events_nvprint(val[i], depth + 8,
+				    NULL, B_FALSE);
 				printf("%*s(end %s[%i]\n",
 				    depth, "", name, i);
 			}
@@ -12840,8 +12920,11 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_int8_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%x ", val[i]);
+			for (i = 0; i < nelem; i++) {
+				printf("0x%x", val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12851,8 +12934,11 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_uint8_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%x ", val[i]);
+			for (i = 0; i < nelem; i++) {
+				printf("0x%x", val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12862,8 +12948,11 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_int16_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%x ", val[i]);
+			for (i = 0; i < nelem; i++) {
+				printf("0x%x", val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12873,8 +12962,11 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_uint16_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%x ", val[i]);
+			for (i = 0; i < nelem; i++) {
+				printf("0x%x", val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12884,8 +12976,11 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_int32_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%x ", val[i]);
+			for (i = 0; i < nelem; i++) {
+				printf("0x%x", val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12895,8 +12990,11 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_uint32_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%x ", val[i]);
+			for (i = 0; i < nelem; i++) {
+				printf("0x%x", val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12906,9 +13004,12 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_int64_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%llx ",
+			for (i = 0; i < nelem; i++) {
+				printf("0x%llx",
 				    (u_longlong_t)val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12918,9 +13019,12 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_uint64_array(nvp, &val, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("0x%llx ",
+			for (i = 0; i < nelem; i++) {
+				printf("0x%llx",
 				    (u_longlong_t)val[i]);
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12930,9 +13034,16 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 			uint_t i, nelem;
 
 			(void) nvpair_value_string_array(nvp, &str, &nelem);
-			for (i = 0; i < nelem; i++)
-				printf("\"%s\" ",
-				    str[i] ? str[i] : "<NULL>");
+			for (i = 0; i < nelem; i++) {
+				if (scripted)
+					zpool_do_events_print_escaped(
+					    str[i] ? str[i] : "<NULL>");
+				else
+					printf("\"%s\"",
+					    str[i] ? str[i] : "<NULL>");
+				if (!scripted || i + 1 < nelem)
+					printf(" ");
+			}
 
 			break;
 			}
@@ -12947,6 +13058,7 @@ zpool_do_events_nvprint(nvlist_t *nvl, int depth)
 		}
 
 		printf("\n");
+		free(path);
 	}
 }
 
@@ -12980,7 +13092,8 @@ zpool_do_events_next(ev_opts_t *opts)
 		zpool_do_events_short(nvl, opts);
 
 		if (opts->verbose) {
-			zpool_do_events_nvprint(nvl, 8);
+			zpool_do_events_nvprint(nvl, 8, NULL,
+			    opts->scripted != 0);
 			printf("\n");
 		}
 		(void) fflush(stdout);
