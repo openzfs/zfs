@@ -229,6 +229,7 @@ ZTS_DATA_FILES = \
 	functional/cli_root/zpool_create/zpool_create.cfg \
 	functional/cli_root/zpool_create/zpool_create.shlib \
 	functional/cli_root/zpool_destroy/zpool_destroy.cfg \
+	functional/cli_root/zpool_detach/zpool_detach.kshlib \
 	functional/cli_root/zpool_events/zpool_events.cfg \
 	functional/cli_root/zpool_events/zpool_events.kshlib \
 	functional/cli_root/zpool_expand/zpool_expand.cfg \
@@ -1333,6 +1334,8 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_detach/cleanup.ksh \
 	functional/cli_root/zpool_detach/setup.ksh \
 	functional/cli_root/zpool_detach/zpool_detach_001_neg.ksh \
+	functional/cli_root/zpool_detach/zpool_detach_005_pos.ksh \
+	functional/cli_root/zpool_detach/zpool_detach_006_pos.ksh \
 	functional/cli_root/zpool_detach/zpool_detach_spare_throttle.ksh \
 	functional/cli_root/zpool_events/cleanup.ksh \
 	functional/cli_root/zpool_events/setup.ksh \
