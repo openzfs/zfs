@@ -519,6 +519,9 @@ ZTS_DATA_FILES = \
 	functional/idmap_mount/idmap_mount_common.kshlib
 
 ZTS_SCRIPT_FILES = \
+	functional/acl/nfsv4/cleanup.ksh \
+	functional/acl/nfsv4/nfsv4_create_mode.ksh \
+	functional/acl/nfsv4/setup.ksh \
 	functional/acl/off/cleanup.ksh \
 	functional/acl/off/dosmode.ksh \
 	functional/acl/off/posixmode.ksh \
