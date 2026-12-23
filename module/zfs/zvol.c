@@ -537,19 +537,7 @@ zvol_replay_truncate(void *arg1, void *arg2, boolean_t byteswap)
 	offset = lr->lr_offset;
 	length = lr->lr_length;
 
-	dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
-	dmu_tx_mark_netfree(tx);
-	int error = dmu_tx_assign(tx, DMU_TX_WAIT);
-	if (error != 0) {
-		dmu_tx_abort(tx);
-	} else {
-		(void) zil_replaying(zv->zv_zilog, tx);
-		dmu_tx_commit(tx);
-		error = dmu_free_long_range(zv->zv_objset, ZVOL_OBJ, offset,
-		    length);
-	}
-
-	return (error);
+	return (zvol_free_range(zv, offset, length));
 }
 
 /*
@@ -1055,7 +1043,7 @@ zvol_log_write(zvol_state_t *zv, dmu_tx_t *tx, uint64_t offset,
 /*
  * Log a DKIOCFREE/free-long-range to the ZIL with TX_TRUNCATE.
  */
-void
+static void
 zvol_log_truncate(zvol_state_t *zv, dmu_tx_t *tx, uint64_t off, uint64_t len)
 {
 	itx_t *itx;
@@ -1074,6 +1062,37 @@ zvol_log_truncate(zvol_state_t *zv, dmu_tx_t *tx, uint64_t off, uint64_t len)
 	zil_itx_assign(zilog, itx, tx);
 }
 
+/*
+ * Free a range of the volume and log it.  The caller holds the range lock
+ * as writer, except during replay, when nothing else uses the volume.
+ *
+ * dmu_free_long_range() uses transactions of its own, so the record can't
+ * be in the same one as the free.  Its transaction must come after them: a
+ * record is dropped once its txg has synced, and if the free were in a
+ * later txg, a crash between the two would lose it.  During replay the
+ * same goes for noting that the record has been replayed.
+ *
+ * On an error part or all of the range may have been freed.
+ */
+int
+zvol_free_range(zvol_state_t *zv, uint64_t off, uint64_t len)
+{
+	int error = dmu_free_long_range(zv->zv_objset, ZVOL_OBJ, off, len);
+	if (error != 0)
+		return (error);
+
+	dmu_tx_t *tx = dmu_tx_create(zv->zv_objset);
+	dmu_tx_mark_netfree(tx);
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		return (error);
+	}
+	zvol_log_truncate(zv, tx, off, len);
+	dmu_tx_commit(tx);
+
+	return (0);
+}
 
 static void
 zvol_get_done(zgd_t *zgd, int error)
