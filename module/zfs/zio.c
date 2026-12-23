@@ -1059,6 +1059,8 @@ zio_destroy(zio_t *zio)
 	ASSERT3P(zio->io_child_batch, ==, NULL);
 	ASSERT3P(zio->io_exec_next, ==, NULL);
 	metaslab_trace_fini(ZIO_ALLOC_LIST(zio));
+	if (zio->io_bp_failed != NULL)
+		kmem_free(zio->io_bp_failed, sizeof (blkptr_t));
 	list_destroy(&zio->io_parent_list);
 	list_destroy(&zio->io_child_list);
 	mutex_destroy(&zio->io_lock);
@@ -6348,11 +6350,34 @@ zio_done(zio_t *zio)
 	 */
 	zio_inherit_child_errors(zio, ZIO_CHILD_LOGICAL);
 
+	/*
+	 * Give back the blocks of the failed attempt of a reexecuted write.
+	 */
+	if (zio->io_bp_failed != NULL) {
+		metaslab_free(zio->io_spa, zio->io_bp_failed,
+		    BP_GET_BIRTH(zio->io_bp_failed), B_TRUE);
+		kmem_free(zio->io_bp_failed, sizeof (blkptr_t));
+		zio->io_bp_failed = NULL;
+	}
+
 	if ((zio->io_error ||
 	    (zio->io_post & (ZIO_POST_REEXECUTE|ZIO_POST_SUSPEND))) &&
 	    IO_IS_ALLOCATING(zio) && zio->io_gang_leader == zio &&
-	    !(zio->io_flags & (ZIO_FLAG_IO_REWRITE | ZIO_FLAG_NOPWRITE)))
-		zio_dva_unallocate(zio, zio->io_gang_tree, zio->io_bp);
+	    !(zio->io_flags & (ZIO_FLAG_IO_REWRITE | ZIO_FLAG_NOPWRITE))) {
+		/*
+		 * Keep the blocks of a write to reexecute until the next
+		 * attempt has allocated its own, so that it does not get
+		 * them again. Gang blocks are given back now.
+		 */
+		if ((zio->io_post & ZIO_POST_REEXECUTE) &&
+		    zio->io_gang_tree == NULL && !BP_IS_HOLE(zio->io_bp)) {
+			zio->io_bp_failed = kmem_alloc(sizeof (blkptr_t),
+			    KM_SLEEP);
+			*zio->io_bp_failed = *zio->io_bp;
+		} else {
+			zio_dva_unallocate(zio, zio->io_gang_tree, zio->io_bp);
+		}
+	}
 
 	zio_gang_tree_free(&zio->io_gang_tree);
 
