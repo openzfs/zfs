@@ -2418,6 +2418,7 @@ ZTS_SCRIPT_FILES = \
 	functional/rsend/recv_dedup_encrypted_zvol.ksh \
 	functional/rsend/recv_dedup.ksh \
 	functional/rsend/recv_dot_name_neg.ksh \
+	functional/rsend/recv_longname_disabled.ksh \
 	functional/rsend/recv_validate_001_neg.ksh \
 	functional/rsend/recv_write_compress_neg.ksh \
 	functional/rsend/rsend_001_pos.ksh \
