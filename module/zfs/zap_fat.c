@@ -91,7 +91,7 @@ static uint_t zap_shrink_test_grow_ptrtbl = 0;
 int fzap_default_block_shift = 14; /* 16k blocksize */
 
 static uint64_t zap_allocate_blocks(zap_t *zap, int nblocks);
-static int zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx);
+static void zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx);
 
 void
 fzap_byteswap(void *vbuf, size_t size)
@@ -1025,9 +1025,15 @@ fzap_remove(zap_name_t *zn, dmu_tx_t *tx)
 		zap_entry_remove(&zeh);
 		zap_increment_num_entries(zn->zn_zap, -1, tx);
 
+		/*
+		 * The entry is gone, so the removal has succeeded whether or
+		 * not the empty leaf can be collapsed into its sibling.
+		 */
 		if (zap_leaf_phys(l)->l_hdr.lh_nentries == 0 &&
-		    zap_shrink_enabled)
-			return (zap_shrink(zn, l, tx));
+		    zap_shrink_enabled) {
+			zap_shrink(zn, l, tx);
+			return (0);
+		}
 	}
 	zap_put_leaf(l);
 	return (err);
@@ -1304,8 +1310,12 @@ zap_shrink_test_grow_claim(void)
  * 8. Free disk block of the removed leaf (dmu_free_range).
  * 9. Decrement prefix_len of the remaining leaf.
  * 10. Repeat the steps.
+ *
+ * Shrinking only saves space. If a block it needs can't be read, it stops, with
+ * the ZAP consistent and the empty leaves still in place. That isn't an error
+ * for the caller, whose entry has already been removed.
  */
-static int
+static void
 zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 {
 	zap_t *zap = zn->zn_zap;
@@ -1313,7 +1323,6 @@ zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 	uint64_t prefix = zap_leaf_phys(l)->l_hdr.lh_prefix;
 	uint64_t prefix_len = zap_leaf_phys(l)->l_hdr.lh_prefix_len;
 	boolean_t trunc = B_FALSE;
-	int err = 0;
 
 	ASSERT0(zap_leaf_phys(l)->l_hdr.lh_nentries);
 	ASSERT3U(prefix_len, <=, zap_f_phys(zap)->zap_ptrtbl.zt_shift);
@@ -1351,8 +1360,7 @@ zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 		/*
 		 * Dereference sibling leaf and check if it is empty.
 		 */
-		if ((err = zap_deref_leaf(zap, sl_hash, tx, RW_READER,
-		    &sl)) != 0)
+		if (zap_deref_leaf(zap, sl_hash, tx, RW_READER, &sl) != 0)
 			break;
 
 		ASSERT3U(ZAP_HASH_IDX(sl_hash, prefix_len), ==, sl_prefix);
@@ -1405,8 +1413,8 @@ zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 		 */
 		if (l == NULL) {
 			/* sibling 0 */
-			if ((err = zap_deref_leaf(zap, (slbit ? sl_hash : hash),
-			    tx, RW_WRITER, &l)) != 0)
+			if (zap_deref_leaf(zap, (slbit ? sl_hash : hash),
+			    tx, RW_WRITER, &l) != 0)
 				break;
 
 			/*
@@ -1419,8 +1427,8 @@ zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 		}
 
 		/* sibling 1 */
-		if ((err = zap_deref_leaf(zap, (slbit ? hash : sl_hash), tx,
-		    RW_WRITER, &sl)) != 0)
+		if (zap_deref_leaf(zap, (slbit ? hash : sl_hash), tx,
+		    RW_WRITER, &sl) != 0)
 			break;
 
 		/*
@@ -1450,8 +1458,8 @@ zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 		/*
 		 * Set ptrtbl entries to point out to the slibling 0 blkid
 		 */
-		if ((err = zap_set_idx_range_to_blk(zap, idx, nptrs, l->l_blkid,
-		    tx)) != 0) {
+		if (zap_set_idx_range_to_blk(zap, idx, nptrs, l->l_blkid,
+		    tx) != 0) {
 			zap_put_leaf(sl);
 			break;
 		}
@@ -1484,8 +1492,6 @@ zap_shrink(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 
 	if (l != NULL)
 		zap_put_leaf(l);
-
-	return (err);
 }
 
 ZFS_MODULE_PARAM(zfs, , zap_iterate_prefetch, INT, ZMOD_RW,
