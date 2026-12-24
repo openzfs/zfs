@@ -36,6 +36,10 @@ tags = ['functional', 'acl', 'posix-sa']
 tests = ['anyraid_create_child_fails']
 tags = ['functional', 'anyraid']
 
+[tests/functional/atime:Linux]
+tests = ['lazytime_001_pos']
+tags = ['functional', 'atime']
+
 [tests/functional/block_cloning:Linux]
 tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
     'block_cloning_ficlonerange_partial',

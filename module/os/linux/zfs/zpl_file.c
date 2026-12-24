@@ -125,9 +125,6 @@ zpl_release(struct inode *ip, struct file *filp)
 	fstrans_cookie_t cookie;
 
 	cookie = spl_fstrans_mark();
-	if (ITOZ(ip)->z_atime_dirty)
-		zfs_mark_inode_dirty(ip);
-
 	crhold(cr);
 	error = -zfs_close(ip, filp->f_flags, cr);
 	spl_fstrans_unmark(cookie);
