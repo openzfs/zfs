@@ -46,11 +46,11 @@ sudo docker builder prune -a
 probe_mirror() {
   local url=$1 path=$2 updates=$3 spd date
   spd=$(curl -4 -fsSL -r 0-524287 --connect-timeout 2 --max-time 3 \
-    -o /dev/null -w '%{speed_download}' "${url}${path}" 2>/dev/null || echo 0)
+    -o /dev/null -w '%{speed_download}' "${url}${path}" 2>/dev/null || true)
   date=$(curl -4 -fsSL -r 0-1023 --connect-timeout 2 --max-time 3 \
     "${url}${updates}" 2>/dev/null | sed -n 's/^Date: //p' || true)
   date=$(date -d "${date:-@0}" +%s 2>/dev/null || echo 0)
-  printf '%s %s %s\n' "$spd" "$date" "$url"
+  printf '%s %s %s\n' "${spd:-0}" "$date" "$url"
 }
 
 setup_fast_apt_mirrors() {
