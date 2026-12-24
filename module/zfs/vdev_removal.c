@@ -159,16 +159,19 @@ static int zfs_removal_ignore_errors = 0;
  */
 uint_t vdev_removal_max_span = 32 * 1024;
 
-/*
- * This is used by the test suite so that it can ensure that certain
- * actions happen while in the middle of a removal.
- */
-static int zfs_removal_suspend_progress = 0;
-
 #define	VDEV_REMOVAL_ZAP_OBJS	"lzap"
 
 static __attribute__((noreturn)) void spa_vdev_remove_thread(void *arg);
 static int spa_vdev_remove_cancel_impl(spa_t *spa);
+
+/* A pause at "vdev_removal:copy" ends when this is true. */
+static boolean_t
+vdev_remove_exiting(void *arg)
+{
+	spa_vdev_removal_t *svr = arg;
+
+	return (svr->svr_thread_exit);
+}
 
 static void
 spa_sync_removing_state(spa_t *spa, dmu_tx_t *tx)
@@ -1772,13 +1775,14 @@ again:
 			spa_config_exit(spa, SCL_CONFIG, FTAG);
 
 			/*
-			 * This delay will pause the removal around the point
-			 * specified by zfs_removal_suspend_progress. We do this
-			 * solely from the test suite or during debugging.
+			 * Injection point for tests, before each copy:
+			 * "zinject -n vdev_removal:copy" can delay or pause
+			 * the removal here.  An error has no effect.  A pause
+			 * ends once the removal is suspended, as for an export
+			 * or a cancel, and the thread then exits.
 			 */
-			while (zfs_removal_suspend_progress &&
-			    !svr->svr_thread_exit)
-				delay(hz);
+			(void) ZINJECT_POINT_STOP(spa, "vdev_removal:copy",
+			    vdev_remove_exiting, svr, NULL);
 
 			mutex_enter(&vca.vca_lock);
 			while (vca.vca_outstanding_bytes >
@@ -2682,10 +2686,6 @@ ZFS_MODULE_PARAM(zfs_vdev, zfs_, remove_max_segment, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_vdev, vdev_, removal_max_span, UINT, ZMOD_RW,
 	"Largest span of free chunks a remap segment can span");
-
-ZFS_MODULE_PARAM(zfs_vdev, zfs_, removal_suspend_progress, UINT, ZMOD_RW,
-	"Pause device removal after this many bytes are copied "
-	"(debug use only - causes removal to hang)");
 
 EXPORT_SYMBOL(free_from_removing_vdev);
 EXPORT_SYMBOL(spa_removal_get_stats);
