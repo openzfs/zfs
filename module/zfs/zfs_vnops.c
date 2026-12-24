@@ -586,12 +586,13 @@ zfs_clear_setid_bits_if_necessary(zfsvfs_t *zfsvfs, znode_t *zp, cred_t *cr,
 		(void) sa_update(zp->z_sa_hdl, SA_ZPL_MODE(zfsvfs),
 		    (void *)&newmode, sizeof (uint64_t), tx);
 
-		mutex_exit(&zp->z_acl_lock);
-
 		/*
 		 * Make sure SUID/SGID bits will be removed when we replay the
 		 * log. If the setid bits are keep coming back, don't log more
 		 * than one TX_SETATTR per transaction group.
+		 *
+		 * Log under z_acl_lock, as zfs_setattr() does, so that the
+		 * records of concurrent mode changes are in order.
 		 */
 		if (*clear_setid_bits_txgp != dmu_tx_get_txg(tx)) {
 			vattr_t va = {0};
@@ -603,9 +604,8 @@ zfs_clear_setid_bits_if_necessary(zfsvfs_t *zfsvfs, znode_t *zp, cred_t *cr,
 			    ATTR_MODE, NULL);
 			*clear_setid_bits_txgp = dmu_tx_get_txg(tx);
 		}
-	} else {
-		mutex_exit(&zp->z_acl_lock);
 	}
+	mutex_exit(&zp->z_acl_lock);
 }
 
 /*
