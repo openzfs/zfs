@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 19, 2026
+.Dd December 22, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -98,8 +98,59 @@ Force a vdev into the DEGRADED or FAULTED state.
 .It Xo
 .Nm zinject
 .Fl d Ar vdev
+.Fl A Sy pause
+.Op Fl n Ar point
+.Op Fl T Ar type
+.Op Fl Q Ar priority
+.Op Fl f Ar frequency
+.Ar pool
+.Xc
+Hold each I/O to
+.Ar vdev
+that reaches a hold point, a use of
+.Sy ZINJECT_POINT_HOLD Ns () ,
+until the handler is cleared with
+.Fl c .
+The point is
+.Sy zio:vdev_io_start
+unless
+.Fl n
+names another; there the I/O has its block pointer, and no device has
+been read or written.
+An I/O that the vdev queue takes comes back to the point when the queue
+issues it, and is not held or counted again then.
+An I/O let go by clearing a hold passes the point again, so another hold
+handler on the device holds it in turn.
+The I/O is set aside and the thread that issued it goes on, so any number
+of I/Os can be held; each one counts as an injection.
+.Fl T
+and
+.Fl Q
+pick the I/O by type and priority.
+Point handlers
+.Pq Fl n No alone
+at a hold point only count matches.
+As with other device handlers, the pool cannot be exported while the
+handler is in place.
+A command that changes the configuration of the pool, such as
+.Xr zpool-add 8
+or
+.Xr zpool-online 8 ,
+can wait for a held I/O, and commands that look up any pool, such as
+.Xr zpool-list 8 ,
+then wait until the handler is cleared.
+An export unmounts the file systems of the pool before it is refused, and
+an unmount waits until the handler is cleared if an I/O is held that the
+pool needs to sync, such as an intent log write, or, on
+.Fx ,
+a read from that file system.
+.
+.It Xo
+.Nm zinject
+.Fl d Ar vdev
 .Fl D Ar latency : Ns Ar lanes
 .Op Fl T Ar read|write|all
+.Op Fl Q Ar priority
 .Op Fl f Ar frequency
 .Ar pool
 .Xc
@@ -144,6 +195,9 @@ followed by
 .Fl D Ar 25 : Ns Ar 2
 will create 3 lanes on the device: one lane with a latency
 of 10 ms and two lanes with a 25 ms latency.
+The delay is added when the I/O completes, after the device has done it;
+to keep an I/O from reaching the device, hold it with
+.Fl A Sy pause .
 .
 .It Xo
 .Nm zinject
@@ -151,6 +205,7 @@ of 10 ms and two lanes with a 25 ms latency.
 .Op Fl e Ar device_error
 .Op Fl L Ar label_error
 .Op Fl T Ar failure
+.Op Fl Q Ar priority
 .Op Fl f Ar frequency
 .Op Fl F
 .Ar pool
@@ -423,6 +478,27 @@ fails.
 .It Fl P Sy import Ns | Ns Sy export
 Delay a future import or export
 .Pq requires Fl s .
+.It Fl Q Ar priority
+With
+.Fl d ,
+act only on I/O of this priority:
+.Sy sync_read ,
+.Sy sync_write ,
+.Sy async_read
+.Pq prefetch ,
+.Sy async_write ,
+.Sy scrub ,
+.Sy removal ,
+.Sy initializing ,
+.Sy trim ,
+.Sy rebuild
+or
+.Sy now .
+Not with
+.Fl L
+or
+.Fl A Sy degrade Ns | Ns Sy fault .
+Only the listing of holds shows the priority.
 .It Fl q
 Quiet mode.
 Only print the handler number added.

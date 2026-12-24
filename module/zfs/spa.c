@@ -6881,8 +6881,9 @@ spa_inject_addref(char *name)
 
 /*
  * Dropping a reference doesn't take spa_namespace_lock.  A thread that
- * holds it may be paused at an injection point, such as an import at a
- * spa_load point, and clearing a handler must not wait for that thread.
+ * holds it may be waiting for an I/O held by a device hold handler, or be
+ * paused at an injection point, such as an import at a spa_load point,
+ * and clearing a handler must not wait for that thread.
  * The reference keeps the spa from being exported, so it is still there
  * to be updated; spa_export_common() reads the count under the lock, and
  * sees it either before or after the drop.  The exception is a pool left

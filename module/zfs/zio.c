@@ -46,6 +46,7 @@
 #include <sys/abd.h>
 #include <sys/dsl_crypt.h>
 #include <cityhash.h>
+#include <sys/zinject.h>
 
 /*
  * ==========================================================================
@@ -5182,6 +5183,17 @@ zio_vdev_io_start(zio_t *zio)
 	uint64_t align;
 	spa_t *spa = zio->io_spa;
 
+	/*
+	 * A test can hold the I/O here, with its block pointer taken and
+	 * before any device is read or written.
+	 */
+	if (ZINJECT_POINT_HOLD(zio, "zio:vdev_io_start",
+	    "type %u priority %u vdev %llu offset %llu size %llu",
+	    zio->io_type, zio->io_priority,
+	    vd != NULL ? (u_longlong_t)vd->vdev_guid : 0ULL,
+	    (u_longlong_t)zio->io_offset, (u_longlong_t)zio->io_size))
+		return (NULL);
+
 	zio->io_delta = 0;
 	zio->io_delay = 0;
 
@@ -5575,6 +5587,17 @@ zio_vdev_io_reissue(zio_t *zio)
 	ASSERT0(zio->io_error);
 
 	zio->io_stage >>= 1;
+}
+
+/*
+ * Run zio's current stage again from the start, from the issue taskq.  For
+ * a zio that a ZINJECT_POINT_HOLD() point at the start of the stage held.
+ */
+void
+zio_inject_resume(zio_t *zio)
+{
+	zio->io_stage >>= 1;
+	zio_taskq_dispatch(zio, ZIO_TASKQ_ISSUE, B_FALSE);
 }
 
 void

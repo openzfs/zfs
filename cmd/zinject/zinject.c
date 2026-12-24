@@ -101,6 +101,18 @@
  * or pause the thread that reaches it, to open a race window
  * deterministically.
  *
+ * HOLDING I/O
+ *
+ *      zinject -d <device> -A pause [-n <point>] [-T iotype] [-Q priority]
+ *          [-f freq] <pool>
+ *
+ * holds each I/O to the device that reaches a ZINJECT_POINT_HOLD() point,
+ * zio:vdev_io_start unless -n names another, until the handler is cleared
+ * with -c: the I/O has its block pointer, and no device has been read or
+ * written.  The thread that issued it is not blocked.  -Q, which picks the
+ * I/O by priority (sync_read, async_read, scrub, ...), also goes with the
+ * other device handlers.
+ *
  *      zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
  *          [-f freq] <pool>
  *
@@ -136,6 +148,8 @@
  * 	zinject -d <device> [-e <errno>] [-L <nvlist|uber|pad1|pad2>] [-F]
  *	    [-T <read|write|free|claim|flush|all>] [-f <freq>] <pool>
  * 	zinject -d <device> -A <degrade|fault> <pool>
+ * 	zinject -d <device> -A pause [-n <point>] [-T <iotype>]
+ *	    [-Q <priority>] [-f <freq>] <pool>
  * 	zinject -d <device> -D <latency_ms:lanes>
  *	    [-T <read|write|all>] [-f <freq>] <pool>
  * 	zinject [-q] -t <type> [-C <dvas>] [-e <errno>] [-l <level>]
@@ -345,6 +359,42 @@ iotype_to_str(zinject_iotype_t iotype)
 	return (iotypestrtable[iotype]);
 }
 
+/* zio priorities, by the names of their vdev_queue tunables */
+static const char *const prioritystrtable[ZIO_PRIORITY_NOW + 1] = {
+	[ZIO_PRIORITY_SYNC_READ]	= "sync_read",
+	[ZIO_PRIORITY_SYNC_WRITE]	= "sync_write",
+	[ZIO_PRIORITY_ASYNC_READ]	= "async_read",
+	[ZIO_PRIORITY_ASYNC_WRITE]	= "async_write",
+	[ZIO_PRIORITY_SCRUB]		= "scrub",
+	[ZIO_PRIORITY_REMOVAL]		= "removal",
+	[ZIO_PRIORITY_INITIALIZING]	= "initializing",
+	[ZIO_PRIORITY_TRIM]		= "trim",
+	[ZIO_PRIORITY_REBUILD]		= "rebuild",
+	[ZIO_PRIORITY_NOW]		= "now",
+};
+
+/* A priority by name, plus one as zi_level holds it, or 0 if unknown. */
+static uint32_t
+str_to_priority(const char *arg)
+{
+	for (uint_t p = 0; p <= ZIO_PRIORITY_NOW; p++)
+		if (prioritystrtable[p] != NULL &&
+		    strcasecmp(prioritystrtable[p], arg) == 0)
+			return (p + 1);
+	return (0);
+}
+
+/* A device handler's priority (zi_level), "all" if it picks none. */
+static const char *
+priority_to_str(uint32_t level)
+{
+	if (level == 0)
+		return ("all");
+	if (level > ZIO_PRIORITY_NOW + 1 || prioritystrtable[level - 1] == NULL)
+		return ("[unknown]");
+	return (prioritystrtable[level - 1]);
+}
+
 /*
  * Print usage message.
  */
@@ -383,7 +433,8 @@ usage(void)
 	    "\t\tspa_vdev_exit() will trigger a panic.\n"
 	    "\n"
 	    "\tzinject -d device [-e errno] [-L <nvlist|uber|pad1|pad2>] [-F]\n"
-	    "\t\t[-T <read|write|free|claim|flush|all>] [-f frequency] pool\n"
+	    "\t\t[-T <read|write|free|claim|flush|all>] [-Q priority]\n"
+	    "\t\t[-f frequency] pool\n"
 	    "\n"
 	    "\t\tInject a fault into a particular device or the device's\n"
 	    "\t\tlabel.  Label injection can either be 'nvlist', 'uber',\n"
@@ -404,7 +455,7 @@ usage(void)
 	    "\t\tSet the device to the degraded or faulted state.\n"
 	    "\n"
 	    "\tzinject -d device -D latency:lanes [-T <read|write|all>]\n"
-	    "\t\t[-f frequency] pool\n"
+	    "\t\t[-Q priority] [-f frequency] pool\n"
 	    "\n"
 	    "\t\tAdd an artificial delay to IO requests on a particular\n"
 	    "\t\tdevice, such that the requests take a minimum of 'latency'\n"
@@ -472,6 +523,16 @@ usage(void)
 	    "\t\t\tuntil the handler is cleared (-c).  Use -w to wait\n"
 	    "\t\t\tuntil a thread has reached it.  With -D, a pause\n"
 	    "\t\t\talso ends after that many milliseconds.\n"
+	    "\n"
+	    "\tzinject -d device -A pause [-n point] [-T iotype]\n"
+	    "\t\t[-Q priority] [-f freq] pool\n"
+	    "\n"
+	    "\t\tHold each I/O to the device at a hold point,\n"
+	    "\t\tzio:vdev_io_start unless -n names another, until the\n"
+	    "\t\thandler is cleared (-c).  -Q picks the I/O by priority\n"
+	    "\t\t(sync_read, sync_write, async_read, async_write, scrub,\n"
+	    "\t\tremoval, initializing, trim, rebuild or now); it also\n"
+	    "\t\tgoes with -d and -e or -D.\n"
 	    "\n"
 	    "\tzinject [-q] <-t type> [-C dvas] [-e errno] [-l level]\n"
 	    "\t\t[-r range] [-a] [-m] [-u] [-f freq] <object>\n"
@@ -706,13 +767,47 @@ print_point_handler(int id, const char *pool, zinject_record_t *record,
 }
 
 static int
+print_hold_handler(int id, const char *pool, zinject_record_t *record,
+    void *data)
+{
+	int *count = data;
+
+	if (record->zi_cmd != ZINJECT_DEVICE_HOLD)
+		return (0);
+
+	if (*count == 0) {
+		(void) printf("%3s  %-15s  %-24s  %-16s  %-5s  %-12s  %-9s  "
+		    "%6s  %s\n", "ID", "POOL", "POINT", "GUID", "TYPE",
+		    "PRIORITY", "FREQ", "MATCH", "INJECT");
+		(void) printf("---  ---------------  ------------------------"
+		    "  ----------------  -----  ------------  ---------"
+		    "  ------  ------\n");
+	}
+
+	*count += 1;
+
+	double freq = record->zi_freq == 0 ? 100.0f :
+	    (((double)record->zi_freq) / ZI_PERCENTAGE_MAX) * 100.0f;
+
+	(void) printf("%3d  %-15s  %-24s  %-16llx  %-5s  %-12s  %8.4f%%  "
+	    "%6llu  %llu\n", id, pool, record->zi_func,
+	    (u_longlong_t)record->zi_guid, iotype_to_str(record->zi_iotype),
+	    priority_to_str(record->zi_level), freq,
+	    (u_longlong_t)record->zi_match_count,
+	    (u_longlong_t)record->zi_inject_count);
+
+	return (0);
+}
+
+static int
 print_panic_handler(int id, const char *pool, zinject_record_t *record,
     void *data)
 {
 	int *count = data;
 
 	if (record->zi_func[0] == '\0' ||
-	    record->zi_cmd == ZINJECT_FUNC_FAULT)
+	    record->zi_cmd == ZINJECT_FUNC_FAULT ||
+	    record->zi_cmd == ZINJECT_DEVICE_HOLD)
 		return (0);
 
 	if (*count == 0) {
@@ -792,6 +887,13 @@ print_all_handlers(void)
 	}
 
 	(void) iter_handlers(print_point_handler, &count);
+	if (count > 0) {
+		total += count;
+		(void) printf("\n");
+		count = 0;
+	}
+
+	(void) iter_handlers(print_hold_handler, &count);
 	if (count > 0) {
 		total += count;
 		(void) printf("\n");
@@ -888,7 +990,8 @@ register_handler(const char *pool, int flags, zinject_record_t *record,
 				errmsg = "import delay injector not supported";
 			break;
 		case ENOTSUP:
-			if (record->zi_cmd == ZINJECT_FUNC_FAULT)
+			if (record->zi_cmd == ZINJECT_FUNC_FAULT ||
+			    record->zi_cmd == ZINJECT_DEVICE_HOLD)
 				errmsg = "injection points are not built into "
 				    "this ZFS module (it needs --enable-debug "
 				    "or --enable-inject-points)";
@@ -914,6 +1017,12 @@ register_handler(const char *pool, int flags, zinject_record_t *record,
 		if (record->zi_guid) {
 			(void) printf("  vdev: %llx\n",
 			    (u_longlong_t)record->zi_guid);
+			if (record->zi_cmd == ZINJECT_DEVICE_HOLD)
+				(void) printf("  hold point: %s\n",
+				    record->zi_func);
+			if (record->zi_level != 0)
+				(void) printf("  priority: %s\n",
+				    priority_to_str(record->zi_level));
 			show_iotype = B_TRUE;
 		} else if (record->zi_cmd == ZINJECT_FUNC_FAULT) {
 			(void) printf("  injection point: %s\n",
@@ -1117,6 +1226,8 @@ main(int argc, char **argv)
 	char *delay_arg = NULL;
 	int point_pause = 0;
 	int error_given = 0;
+	uint32_t priority = 0;
+	char hold_point[MAXNAMELEN] = "";
 
 	if ((g_zfs = libzfs_init()) == NULL) {
 		(void) fprintf(stderr, "%s\n", libzfs_error_init(errno));
@@ -1147,7 +1258,7 @@ main(int argc, char **argv)
 	}
 
 	while ((c = getopt(argc, argv,
-	    ":aA:b:C:d:D:E:f:Fg:qhIc:t:T:l:mn:r:s:e:uL:p:P:w:W:")) != -1) {
+	    ":aA:b:C:d:D:E:f:Fg:qhIc:t:T:l:mn:r:s:e:uL:p:P:Q:w:W:")) != -1) {
 		switch (c) {
 		case 'a':
 			flags |= ZINJECT_FLUSH_ARC;
@@ -1299,6 +1410,19 @@ main(int argc, char **argv)
 				return (1);
 			}
 			break;
+		case 'Q':
+			priority = str_to_priority(optarg);
+			if (priority == 0) {
+				(void) fprintf(stderr, "invalid priority "
+				    "'%s': must be 'sync_read', 'sync_write', "
+				    "'async_read', 'async_write', 'scrub', "
+				    "'removal', 'initializing', 'trim', "
+				    "'rebuild' or 'now'\n", optarg);
+				usage();
+				libzfs_fini(g_zfs);
+				return (1);
+			}
+			break;
 		case 'T':
 			io_type = str_to_iotype(optarg);
 			if (io_type == ZINJECT_IOTYPES) {
@@ -1400,9 +1524,51 @@ main(int argc, char **argv)
 		}
 	}
 
-	if (point_pause && record.zi_cmd != ZINJECT_FUNC_FAULT) {
+	/*
+	 * '-d device -A pause' holds I/O to the device at a hold point,
+	 * zio:vdev_io_start unless -n names another.  It is a device handler,
+	 * so take -n out of the way here.
+	 */
+	if (device != NULL && point_pause) {
+		if (error_given || delay_arg != NULL ||
+		    label != TYPE_INVAL) {
+			(void) fprintf(stderr, "action 'pause' (-A) with a "
+			    "device (-d) takes none of '-e', '-D' and '-L'\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
+		if (record.zi_cmd == ZINJECT_FUNC_FAULT) {
+			(void) strlcpy(hold_point, record.zi_func,
+			    sizeof (hold_point));
+			record.zi_func[0] = '\0';
+			record.zi_cmd = ZINJECT_UNINITIALIZED;
+		} else {
+			(void) strlcpy(hold_point, "zio:vdev_io_start",
+			    sizeof (hold_point));
+		}
+		error = 0;
+	} else if (point_pause && record.zi_cmd != ZINJECT_FUNC_FAULT) {
 		(void) fprintf(stderr, "action 'pause' (-A) requires an "
-		    "injection point (-n)\n");
+		    "injection point (-n) or a device (-d)\n");
+		usage();
+		libzfs_fini(g_zfs);
+		return (2);
+	}
+
+	if (point_pause && action != VDEV_STATE_UNKNOWN) {
+		(void) fprintf(stderr, "action 'pause' (-A) doesn't go with "
+		    "'degrade' or 'fault'\n");
+		usage();
+		libzfs_fini(g_zfs);
+		return (2);
+	}
+
+	if (priority != 0 && (device == NULL || label != TYPE_INVAL ||
+	    action != VDEV_STATE_UNKNOWN)) {
+		(void) fprintf(stderr, "priority (-Q) requires a "
+		    "device (-d), and doesn't go with '-L' or with "
+		    "'-A degrade|fault'\n");
 		usage();
 		libzfs_fini(g_zfs);
 		return (2);
@@ -1531,9 +1697,15 @@ main(int argc, char **argv)
 		}
 
 		record.zi_iotype = io_type;
+		record.zi_level = priority;
 		if (translate_device(pool, device, label, &record) != 0) {
 			libzfs_fini(g_zfs);
 			return (1);
+		}
+		if (hold_point[0] != '\0') {
+			record.zi_cmd = ZINJECT_DEVICE_HOLD;
+			(void) strlcpy(record.zi_func, hold_point,
+			    sizeof (record.zi_func));
 		}
 
 		if (record.zi_nlanes) {
@@ -1551,7 +1723,7 @@ main(int argc, char **argv)
 			}
 		}
 
-		if (!error)
+		if (!error && hold_point[0] == '\0')
 			error = ENXIO;
 
 		if (action != VDEV_STATE_UNKNOWN)
