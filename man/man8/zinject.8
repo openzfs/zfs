@@ -244,11 +244,8 @@ holds the pool namespace lock, so commands that look up any pool, such as
 .Xr zpool-list 8 ,
 wait until the handler is cleared.
 .Nm
-can still list and wait on its handlers, and clear point handlers.
-Clearing a handler bound to a pool waits as well, so
-.Nm Fl c Cm all
-waits if such a handler comes before the pause;
-clear the pause handler by its ID instead.
+can still list, wait on and clear its handlers; only adding a handler bound
+to a pool waits.
 Later in the import, only commands that look up the pool being imported wait.
 At points in threads that can be told to stop, the pause also ends when the
 thread is told to stop, and the handler stays in place: at
