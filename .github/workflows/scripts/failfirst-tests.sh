@@ -67,6 +67,7 @@ if [ "${1:-}" == "--vm-setup" ]; then
       sudo sysctl kernel.io_uring_disabled=0 > /dev/null
       ;;
   esac
+  "$(dirname "${BASH_SOURCE[0]}")/qemu-no-jobs-vm.sh" stop "vm1 ($OS)" || true
   sudo dmesg -c > /dev/null
   exit 0
 fi
