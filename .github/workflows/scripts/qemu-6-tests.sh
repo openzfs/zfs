@@ -251,6 +251,10 @@ elif [ "$BUILD_BUILTIN" == "1" ] ; then
   do_builtin_build &
 fi
 
+# Stop scheduled jobs that came with a later package, for example, and warn
+# about any that is left.  That alone doesn't fail the run.
+"$(dirname "${BASH_SOURCE[0]}")/qemu-no-jobs-vm.sh" stop "vm$NUM ($OS)" || true
+
 # run functional testings and save exitcode
 cd /var/tmp
 TAGS=$NUM/$DEN
