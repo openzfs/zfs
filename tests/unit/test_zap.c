@@ -902,9 +902,58 @@ test_tinyzap_lookup_errors(const MunitParameter params[], void *data)
 	unit_err(zap_lookup_by_dnode(dn, "k",
 	    sizeof (uint64_t), 0, &buf64), EOVERFLOW);
 
-	mock_tx_destroy((mock_dmu_tx_t *)tx);
 	unit_true(mock_zap_is_tinyzap(dn));
 	mock_zap_destroy(dn);
+
+	/* num_integers too small -> EOVERFLOW, with the integers that fit */
+	uint64_t v2[2] = { 10, 20 };
+	uint64_t buf[2] = { 0, 99 };
+	dn = (dnode_t *)mock_dnode_create(512, DMU_OT_DIRECTORY_CONTENTS);
+	mzap_create_impl(dn, 0, 0, tx);
+	unit_ok(zap_add_by_dnode(dn, "k", sizeof (uint64_t), 2, v2, tx));
+	unit_true(mock_zap_is_tinyzap(dn));
+	unit_err(zap_lookup_by_dnode(dn, "k",
+	    sizeof (uint64_t), 1, buf), EOVERFLOW);
+	unit_eq(buf[0], 10);
+	unit_eq(buf[1], 99);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+	return (MUNIT_OK);
+}
+
+/* A TinyZAP whose geometry is bad can be byteswapped, but not opened. */
+static MunitResult
+test_tinyzap_bad_geometry(const MunitParameter params[], void *data)
+{
+	(void) params; (void) data;
+
+	static const struct { uint8_t shift, ints; } bad[] = {
+		{ 0, 1 }, { 5, 1 }, { 6, 8 }, { 7, 255 }, { 8, 32 },
+		{ 9, 1 }, { 16, 1 }, { 255, 1 },
+	};
+
+	for (int i = 0; i < ARRAY_SIZE(bad); i++) {
+		dnode_t *dn = (dnode_t *)mock_dnode_create(512,
+		    DMU_OT_DIRECTORY_CONTENTS);
+		dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+		mzap_create_impl(dn, 0, 0, tx);
+		mock_tx_destroy((mock_dmu_tx_t *)tx);
+
+		mzap_phys_t *mzp =
+		    (mzap_phys_t *)mock_dnode_block_data((mock_dnode_t *)dn, 0);
+		mzp->mz_flags = MZAP_FLAG_TINY;
+		mzp->mz_chunk_shift = bad[i].shift;
+		mzp->mz_value_ints = bad[i].ints;
+
+		uint64_t count;
+		unit_err(zap_count_by_dnode(dn, &count), EIO);
+
+		mzap_byteswap(mzp, 512);
+		mzap_byteswap(mzp, 512);
+		unit_err(zap_count_by_dnode(dn, &count), EIO);
+		mock_zap_destroy(dn);
+	}
 	return (MUNIT_OK);
 }
 
@@ -1899,6 +1948,7 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("tinyzap_chunk_upgrade",	test_tinyzap_chunk_upgrade),
 	UNIT_TEST("tinyzap_to_fatzap",		test_tinyzap_to_fatzap),
 	UNIT_TEST("tinyzap_lookup_errors",	test_tinyzap_lookup_errors),
+	UNIT_TEST("tinyzap_bad_geometry",	test_tinyzap_bad_geometry),
 	UNIT_TEST("tinyzap_cursor_multi_int",	test_tinyzap_cursor_multi_int),
 
 	UNIT_TEST_ZAP_TYPES("cursor",		test_cursor),
