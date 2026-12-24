@@ -275,6 +275,8 @@ zfs_sa_set_xattr(znode_t *zp, const char *name, const void *value, size_t vsize)
 			zfs_log_setsaxattr(zilog, tx, TX_SETSAXATTR, zp, name,
 			    value, vsize);
 
+		/* Keep the timestamp and z_seq update with the SA write. */
+		mutex_enter(&zp->z_lock);
 		zfs_tstamp_update_setup(zp, STATE_CHANGED, NULL, ctime);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_DXATTR(zfsvfs),
 		    NULL, obj, size);
@@ -283,6 +285,7 @@ zfs_sa_set_xattr(znode_t *zp, const char *name, const void *value, size_t vsize)
 		ZFS_PERSIST_SEQ(zp, bulk, count);
 		ASSERT3S(count, <=, ARRAY_SIZE(bulk));
 		VERIFY0(sa_bulk_update(zp->z_sa_hdl, bulk, count, tx));
+		mutex_exit(&zp->z_lock);
 
 		dmu_tx_commit(tx);
 		if (logsaxattr && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)

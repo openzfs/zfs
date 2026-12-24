@@ -2609,7 +2609,9 @@ top:
 	}
 
 	if (mask & ATTR_ATIME) {
-		inode_timespec_t tmp_atime = zpl_inode_get_atime(ip);
+		inode_timespec_t tmp_atime =
+		    zpl_inode_timestamp_truncate(vap->va_atime, ZTOI(zp));
+		zpl_inode_set_atime_to_ts(ZTOI(zp), tmp_atime);
 		ZFS_TIME_ENCODE(&tmp_atime, atime);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_ATIME(zfsvfs), NULL,
 		    &atime, sizeof (atime));
@@ -2690,23 +2692,27 @@ top:
 
 	if (mask != 0) {
 		/*
-		 * zfs_freesp() has logged the size.  Log the mtime that
-		 * ATTR_SIZE set above as ATTR_MTIME.
-		 */
-		uint_t log_mask = mask;
-
-		if (log_mask & ATTR_SIZE)
-			log_mask = (log_mask & ~ATTR_SIZE) | ATTR_MTIME;
-		if (!(flags & ATTR_NOZIL)) {
-			zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
-			    log_mask, fuidp);
-		}
-		/*
 		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup.
 		 */
 		if (!(mask & ATTR_MODE))
 			atomic_inc_64(&zp->z_seq);
 		ZFS_PERSIST_SEQ(zp, bulk, count);
+	}
+
+	/*
+	 * Write the SA fields while z_lock still holds the timestamp and
+	 * z_seq values together.
+	 */
+	if (err == 0) {
+		if (xattr_count > 0) {
+			ASSERT3S(xattr_count, <=, bulks);
+			err2 = sa_bulk_update(attrzp->z_sa_hdl, xattr_bulk,
+			    xattr_count, tx);
+			ASSERT0(err2);
+		}
+		ASSERT3S(count, <=, bulks);
+		if (count > 0)
+			err2 = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
 	}
 
 	mutex_exit(&zp->z_lock);
@@ -2718,14 +2724,23 @@ top:
 			mutex_exit(&attrzp->z_acl_lock);
 		mutex_exit(&attrzp->z_lock);
 	}
-out:
-	if (err == 0 && xattr_count > 0) {
-		ASSERT3S(xattr_count, <=, bulks);
-		err2 = sa_bulk_update(attrzp->z_sa_hdl, xattr_bulk,
-		    xattr_count, tx);
-		ASSERT0(err2);
+
+	if (mask != 0) {
+		/*
+		 * zfs_freesp() has logged the size.  Log the mtime that
+		 * ATTR_SIZE set above as ATTR_MTIME.
+		 */
+		uint_t log_mask = mask;
+
+		if (log_mask & ATTR_SIZE)
+			log_mask = (log_mask & ~ATTR_SIZE) | ATTR_MTIME;
+		if (!(flags & ATTR_NOZIL)) {
+			zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
+			    log_mask, fuidp);
+		}
 	}
 
+out:
 	if (aclp)
 		zfs_acl_free(aclp);
 
@@ -2741,9 +2756,6 @@ out:
 		if (err == ERESTART)
 			goto top;
 	} else {
-		ASSERT3S(count, <=, bulks);
-		if (count > 0)
-			err2 = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
 		dmu_tx_commit(tx);
 		if (attrzp) {
 			if (err2 == 0 && handle_eadir)
@@ -4068,6 +4080,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	    DMU_READ_PREFETCH);
 	kunmap(pp);
 
+	mutex_enter(&zp->z_lock);
 	/* Preserve the mtime and ctime provided by the inode */
 	tmp_ts = zpl_inode_get_mtime(ip);
 	ZFS_TIME_ENCODE(&tmp_ts, mtime);
@@ -4082,6 +4095,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 
 	ASSERT3S(cnt, <=, ARRAY_SIZE(bulk));
 	err = sa_bulk_update(zp->z_sa_hdl, bulk, cnt, tx);
+	mutex_exit(&zp->z_lock);
 
 	/*
 	 * A note about for_sync vs wbc->sync_mode.

@@ -1613,6 +1613,7 @@ zfs_extend_locked(znode_t *zp, zfs_locked_range_t *lr, uint64_t end,
 	    &zp->z_size, sizeof (zp->z_size), tx));
 
 	if (log) {
+		mutex_enter(&zp->z_lock);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MTIME(zfsvfs),
 		    NULL, mtime, 16);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_CTIME(zfsvfs),
@@ -1625,6 +1626,7 @@ zfs_extend_locked(znode_t *zp, zfs_locked_range_t *lr, uint64_t end,
 		ASSERT3S(count, <=, ARRAY_SIZE(bulk));
 		VERIFY0(sa_bulk_update(zp->z_sa_hdl, bulk, count,
 		    tx));
+		mutex_exit(&zp->z_lock);
 		zfs_log_truncate(zfsvfs->z_log, tx, TX_TRUNCATE, zp,
 		    end, 0);
 	}
@@ -1946,6 +1948,7 @@ log:
 		goto out;
 	}
 
+	mutex_enter(&zp->z_lock);
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MTIME(zfsvfs), NULL, mtime, 16);
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_CTIME(zfsvfs), NULL, ctime, 16);
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs),
@@ -1955,6 +1958,7 @@ log:
 	ASSERT3S(count, <=, ARRAY_SIZE(bulk));
 	error = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
 	ASSERT0(error);
+	mutex_exit(&zp->z_lock);
 
 	zfs_log_truncate(zilog, tx, TX_TRUNCATE, zp, off, len);
 

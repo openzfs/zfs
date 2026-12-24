@@ -565,10 +565,6 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_setattr, 2,
 	vap->va_mtime = ia->ia_mtime;
 	vap->va_ctime = ia->ia_ctime;
 
-	if (vap->va_mask & ATTR_ATIME)
-		zpl_inode_set_atime_to_ts(ip,
-		    zpl_inode_timestamp_truncate(ia->ia_atime, ip));
-
 	cookie = spl_fstrans_mark();
 	error = -zfs_setattr_idmap(ITOZ(ip), vap, 0, cr, idmap);
 	if (!error && (ia->ia_valid & ATTR_MODE))
@@ -730,7 +726,6 @@ zpl_link(struct dentry *old_dentry, struct inode *dir, struct dentry *dentry)
 		return (-EMLINK);
 
 	crhold(cr);
-	zpl_inode_set_ctime_to_ts(ip, current_time(ip));
 	/* Must have an existing ref, so igrab() cannot return NULL */
 	VERIFY3P(igrab(ip), !=, NULL);
 
