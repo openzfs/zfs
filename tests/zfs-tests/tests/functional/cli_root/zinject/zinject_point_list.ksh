@@ -17,10 +17,12 @@
 #	at spa_load:trusted-config, spa_load:checkpoint or
 #	spa_load:uberblock, points that an import reaches holding the
 #	namespace lock, and 'zpool list' waits for such an import, as
-#	zinject.8 says.
+#	zinject.8 says.  Clearing a handler bound to another pool, which
+#	drops a reference on that pool, doesn't wait either.
 #
 # STRATEGY:
-#	1. Create a pool on a file and export it.
+#	1. Create a pool on a file and export it, and create a second
+#	   pool that stays imported.
 #	2. For each point, add a pause handler there and start an import
 #	   in the background; for spa_load:checkpoint and
 #	   spa_load:uberblock, take a checkpoint first and rewind to it.
@@ -28,7 +30,9 @@
 #	   reached the point.  Each listing must finish within 10 seconds.
 #	4. Check that the import stays paused there, counted once, and
 #	   that 'zpool list' is still waiting after 3 seconds.
-#	5. Clear the handler, and check that the import and 'zpool list'
+#	5. Clear a delay handler bound to the second pool, added before the
+#	   pause handler, and check that it is cleared within 10 seconds.
+#	6. Clear the handler, and check that the import and 'zpool list'
 #	   both succeed and the pool is usable.
 #
 
@@ -39,6 +43,8 @@ verify_inject_points
 
 typeset VDEV=$TEST_BASE_DIR/zinject_point_list.dat
 typeset POOL=zinject_point_list
+typeset VDEV2=$TEST_BASE_DIR/zinject_point_list2.dat
+typeset POOL2=zinject_point_list2
 typeset LISTING=$TEST_BASE_DIR/zinject_point_list.out
 typeset POINT=""
 typeset id=""
@@ -55,7 +61,8 @@ function cleanup
 	zinject -c all
 	poolexists $POOL || zpool import -d $TEST_BASE_DIR $POOL
 	destroy_pool $POOL
-	rm -f $VDEV $LISTING
+	destroy_pool $POOL2
+	rm -f $VDEV $VDEV2 $LISTING
 }
 
 #
@@ -93,10 +100,13 @@ function count_injections # id
 #
 function pause_import # point import-args...
 {
-	typeset -i pid lpid status deadline
+	typeset -i pid lpid cpid status deadline
+	typeset bid
 
 	POINT=$1
 	shift
+	bid=$(zinject -q -d $VDEV2 -T write -D 1:1 $POOL2)
+	log_must test -n "$bid"
 	id=$(zinject -q -n $POINT -A pause $POOL)
 	log_must test -n "$id"
 
@@ -129,6 +139,20 @@ function pause_import # point import-args...
 	kill -0 $lpid ||
 	    log_fail "zpool list did not wait for the import paused at $POINT"
 
+	#
+	# Clearing a handler drops its reference on the pool it is bound
+	# to without the namespace lock, so it doesn't wait for the import.
+	#
+	zinject -c $bid > /dev/null &
+	cpid=$!
+	deadline=$((SECONDS + 10))
+	while kill -0 $cpid 2>/dev/null && ((SECONDS < deadline)); do
+		sleep 0.1
+	done
+	kill -0 $cpid 2>/dev/null && log_fail "clearing a handler bound" \
+	    "to $POOL2 waited for the import paused at $POINT"
+	wait $cpid || log_fail "clearing the handler bound to $POOL2 failed"
+
 	log_must zinject -c $id
 	id=""
 	wait $pid
@@ -147,6 +171,8 @@ log_assert "zinject lists handlers while an import holds the namespace lock"
 log_must truncate -s $MINVDEVSIZE $VDEV
 log_must zpool create $POOL $VDEV
 log_must zpool export $POOL
+log_must truncate -s $MINVDEVSIZE $VDEV2
+log_must zpool create $POOL2 $VDEV2
 
 pause_import spa_load:trusted-config
 
