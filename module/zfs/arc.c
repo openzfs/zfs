@@ -6158,6 +6158,20 @@ top:
 			goto done;
 		}
 
+		/*
+		 * The LSIZE of an embedded block pointer is in bytes, but
+		 * b_lsize is in units of SPA_MINBLOCKSIZE, so a smaller LSIZE
+		 * would result in a zero-sized buffer.  Don't check this in
+		 * zfs_blkptr_verify(), since dbuf_write_ready() would then halt
+		 * on it.
+		 */
+		if (unlikely(lsize < SPA_MINBLOCKSIZE)) {
+			ASSERT(embedded_bp);
+			ASSERT0P(hash_lock);
+			rc = SET_ERROR(ECKSUM);
+			goto done;
+		}
+
 		if (hdr == NULL) {
 			/*
 			 * This block is not in the cache or it has
