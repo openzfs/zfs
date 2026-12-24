@@ -40,6 +40,7 @@
 /mmap_fdatasync_pwrite
 /mmap_ftruncate
 /mmap_libaio
+/mmap_overwrite
 /mmap_read_truncate
 /mmap_stale_check
 /mmap_seek
