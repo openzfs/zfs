@@ -852,14 +852,14 @@ zio_next_init(zio_next_t *next)
 __attribute__((always_inline))
 static inline void
 zio_notify_parent(zio_t *pio, zio_t *zio, enum zio_wait_type wait,
-    zio_next_t *nextp)
+    int error, zio_next_t *nextp)
 {
 	uint64_t *countp = &pio->io_children[zio->io_child_type][wait];
 	int *errorp = &pio->io_child_error[zio->io_child_type];
 
 	mutex_enter(&pio->io_lock);
-	if (zio->io_error && !(zio->io_flags & ZIO_FLAG_DONT_PROPAGATE))
-		*errorp = zio_worst_error(*errorp, zio->io_error);
+	if (error && !(zio->io_flags & ZIO_FLAG_DONT_PROPAGATE))
+		*errorp = zio_worst_error(*errorp, error);
 	pio->io_post |= zio->io_post;
 	ASSERT3U(*countp, >, 0);
 
@@ -5985,10 +5985,39 @@ zio_ready(zio_t *zio)
 		zio->io_bp_copy = *bp;
 #endif
 
-	if (zio->io_error != 0) {
+	/*
+	 * Report errors to our parents now, as zio_done() does (see "Errors
+	 * at READY" in zio_impl.h): our own, or else a gang, DDT or logical
+	 * child's.
+	 */
+	mutex_enter(&zio->io_lock);
+	zio->io_state[ZIO_WAIT_READY] = 1;
+	int logical_error = zio->io_child_error[ZIO_CHILD_LOGICAL];
+	int error = zio->io_error;
+	if (error == 0)
+		error = zio->io_child_error[ZIO_CHILD_GANG];
+	if (error == 0)
+		error = zio->io_child_error[ZIO_CHILD_DDT];
+	if (error == 0)
+		error = logical_error;
+	pio = zio_walk_parents(zio, &zl);
+	mutex_exit(&zio->io_lock);
+
+	/*
+	 * If we have failed, or a logical child has, our block pointer or
+	 * those in our data may be incomplete, so do no I/O.  A write that
+	 * has allocated still does its I/O: only its vdev children release
+	 * its allocation throttle accounting.  Its blocks are freed in
+	 * zio_done().  So a throttled write only gets here with an error of
+	 * its own: it failed to allocate, or gave its allocation back
+	 * (zio_ddt_child_write_reject()).
+	 */
+	if (zio->io_error != 0 ||
+	    (logical_error != 0 && !IO_IS_ALLOCATING(zio))) {
 		zio->io_pipeline = ZIO_INTERLOCK_PIPELINE;
 
 		if (zio->io_flags & ZIO_FLAG_ALLOC_THROTTLED) {
+			ASSERT(zio->io_error != 0);
 			ASSERT(IO_IS_ALLOCATING(zio));
 			ASSERT(zio->io_priority == ZIO_PRIORITY_ASYNC_WRITE);
 			ASSERT(zio->io_metaslab_class != NULL);
@@ -6007,11 +6036,6 @@ zio_ready(zio_t *zio)
 		}
 	}
 
-	mutex_enter(&zio->io_lock);
-	zio->io_state[ZIO_WAIT_READY] = 1;
-	pio = zio_walk_parents(zio, &zl);
-	mutex_exit(&zio->io_lock);
-
 	/*
 	 * As we notify zio's parents, new parents could be added.
 	 * New parents go to the head of zio's io_parent_list, however,
@@ -6023,7 +6047,7 @@ zio_ready(zio_t *zio)
 	zio_next_init(&next);
 	for (; pio != NULL; pio = pio_next) {
 		pio_next = zio_walk_parents(zio, &zl);
-		zio_notify_parent(pio, zio, ZIO_WAIT_READY, &next);
+		zio_notify_parent(pio, zio, ZIO_WAIT_READY, error, &next);
 	}
 	ASSERT3P(zio->io_exec_next, ==, NULL);
 	zio->io_exec_next = next.zn_list;
@@ -6413,7 +6437,7 @@ zio_done(zio_t *zio)
 				 * bother with the "next" list.
 				 */
 				zio_notify_parent(pio, zio, ZIO_WAIT_DONE,
-				    NULL);
+				    zio->io_error, NULL);
 			}
 		}
 
@@ -6429,7 +6453,8 @@ zio_done(zio_t *zio)
 			 * This is a rare code path, so we don't bother with
 			 * the "next" list.
 			 */
-			zio_notify_parent(pio, zio, ZIO_WAIT_DONE, NULL);
+			zio_notify_parent(pio, zio, ZIO_WAIT_DONE,
+			    zio->io_error, NULL);
 		} else if (zio->io_post & ZIO_POST_SUSPEND) {
 			/*
 			 * We'd fail again if we reexecuted now, so suspend
@@ -6506,7 +6531,8 @@ zio_done(zio_t *zio)
 		zio_link_t *remove_zl = zl;
 		pio_next = zio_walk_parents(zio, &zl);
 		zio_remove_child(pio, zio, remove_zl);
-		zio_notify_parent(pio, zio, ZIO_WAIT_DONE, &next);
+		zio_notify_parent(pio, zio, ZIO_WAIT_DONE, zio->io_error,
+		    &next);
 	}
 
 	if (zio->io_waiter != NULL) {
