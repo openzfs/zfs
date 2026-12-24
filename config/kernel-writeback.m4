@@ -48,12 +48,40 @@ AC_DEFUN([ZFS_AC_KERNEL_WRITE_CACHE_PAGES], [
 	])
 ])
 
+AC_DEFUN([ZFS_AC_KERNEL_SRC_FILEMAP_FDATAWAIT_RANGE_KEEP_ERRORS], [
+	dnl #
+	dnl # 5.3 API change
+	dnl # Added filemap_fdatawait_range_keep_errors().
+	dnl #
+	ZFS_LINUX_TEST_SRC([filemap_fdatawait_range_keep_errors], [
+		#include <linux/fs.h>
+		#include <linux/pagemap.h>
+	], [
+		(void) filemap_fdatawait_range_keep_errors(NULL, 0, 0);
+	])
+])
+
+AC_DEFUN([ZFS_AC_KERNEL_FILEMAP_FDATAWAIT_RANGE_KEEP_ERRORS], [
+	AC_MSG_CHECKING(
+	    [whether filemap_fdatawait_range_keep_errors() is available])
+	ZFS_LINUX_TEST_RESULT_SYMBOL([filemap_fdatawait_range_keep_errors],
+	    [filemap_fdatawait_range_keep_errors], [mm/filemap.c], [
+		AC_MSG_RESULT(yes)
+		AC_DEFINE(HAVE_FILEMAP_FDATAWAIT_RANGE_KEEP_ERRORS, 1,
+		    [filemap_fdatawait_range_keep_errors() is available])
+	],[
+		AC_MSG_RESULT(no)
+	])
+])
+
 AC_DEFUN([ZFS_AC_KERNEL_SRC_WRITEBACK], [
 	ZFS_AC_KERNEL_SRC_WRITEPAGE_T
 	ZFS_AC_KERNEL_SRC_WRITE_CACHE_PAGES
+	ZFS_AC_KERNEL_SRC_FILEMAP_FDATAWAIT_RANGE_KEEP_ERRORS
 ])
 
 AC_DEFUN([ZFS_AC_KERNEL_WRITEBACK], [
 	ZFS_AC_KERNEL_WRITEPAGE_T
 	ZFS_AC_KERNEL_WRITE_CACHE_PAGES
+	ZFS_AC_KERNEL_FILEMAP_FDATAWAIT_RANGE_KEEP_ERRORS
 ])

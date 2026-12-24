@@ -729,6 +729,24 @@ zpl_write_cache_pages(struct address_space *mapping,
 #endif
 
 /*
+ * Wait for the writeback under way in the range that wbc asks for, with no
+ * page locked. Any AS_EIO and AS_ENOSPC stay set for the caller's own wait.
+ */
+static void
+zpl_writepages_wait(struct address_space *mapping,
+    struct writeback_control *wbc)
+{
+#ifdef HAVE_FILEMAP_FDATAWAIT_RANGE_KEEP_ERRORS
+	if (!wbc->range_cyclic) {
+		(void) filemap_fdatawait_range_keep_errors(mapping,
+		    wbc->range_start, wbc->range_end);
+		return;
+	}
+#endif
+	(void) filemap_fdatawait_keep_errors(mapping);
+}
+
+/*
  * Commit what zpl_writepages() logged, so its syncing writebacks can end.
  */
 static int
@@ -836,7 +854,7 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 		long nr_to_write = wbc->nr_to_write, written;
 		unsigned int tagged_writepages = wbc->tagged_writepages;
 
-		(void) filemap_fdatawait_keep_errors(mapping);
+		zpl_writepages_wait(mapping, wbc);
 		zpa.zpa_keep_going = B_TRUE;
 		wbc->nr_to_write = LONG_MAX;
 		wbc->tagged_writepages = 1;
