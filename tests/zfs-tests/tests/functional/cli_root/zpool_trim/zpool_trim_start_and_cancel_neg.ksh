@@ -37,6 +37,9 @@ DISK3="$(echo $DISKS | cut -d' ' -f3)"
 
 log_must zpool list -v
 log_must zpool create -f -O recordsize=4k $TESTPOOL $DISK1 $DISK2 $DISK3
+# Let what pool creation may have started, like the TRIM of the new disks
+# (zfs_trim_on_add), complete.
+log_must zpool wait $TESTPOOL
 sync_and_rewrite_some_data_a_few_times $TESTPOOL
 
 log_must zpool trim -r 1 $TESTPOOL $DISK1

@@ -103,11 +103,23 @@ cleanup_linux_loopback() {
 }
 
 #
+# Run libtest.shlib functions as root, as a test would.
+#
+libtest() {
+	sudo -E env STF_PATH="$STF_PATH" /bin/ksh -c \
+	    ". $STF_SUITE/include/libtest.shlib; $*"
+}
+
+#
 # Attempt to remove loopback devices and files which where created earlier
 # by this script to run the test framework.  The '-k' option may be passed
 # to the script to suppress cleanup for debugging purposes.
 #
 cleanup() {
+	if [ -n "$TRIM_ON_ADD" ]; then
+		libtest set_tunable32 TRIM_ON_ADD "$TRIM_ON_ADD" >/dev/null
+	fi
+
 	if [ "$CLEANUP" = "no" ]; then
 		return 0
 	fi
@@ -880,6 +892,13 @@ if [ -e /sys/module/zfs/parameters/zfs_dbgmsg_enable ]; then
 	sudo sh -c "echo 1 >/sys/module/zfs/parameters/zfs_dbgmsg_enable"
 	sudo sh -c "echo 0 >/proc/spl/kstat/zfs/dbgmsg"
 fi
+
+#
+# Don't TRIM the new leaf vdevs in the background: many tests expect
+# the pools they create to stay idle.  The tests of this TRIM enable it.
+#
+TRIM_ON_ADD=$(libtest get_tunable TRIM_ON_ADD)
+libtest set_tunable32 TRIM_ON_ADD 0 >/dev/null || TRIM_ON_ADD=""
 
 #
 # Set TMPDIR. Some tests run mktemp, and we want those files contained to

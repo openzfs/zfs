@@ -42,6 +42,14 @@ Only leaf data or log devices may be initialized.
 By default a non-zero pattern is written; see
 .Fl z
 to write zeroes instead.
+.Pp
+Initialize can't be started on devices being trimmed by
+.Xr zpool-trim 8 .
+A TRIM started automatically for newly added devices, see
+.Sy zfs_trim_on_add
+in
+.Xr zfs 4 ,
+is canceled instead.
 .Bl -tag -width Ds
 .It Fl a , -all
 Begin, cancel, suspend initializing on

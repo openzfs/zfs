@@ -39,7 +39,12 @@ function cleanup
 {
 	poolexists $pool && destroy_pool $pool
 	rm -rf $dir
+	log_must set_tunable32 TRIM_ON_ADD $trim_on_add
 }
+
+# TRIM discards the freed blocks a rewind needs.
+typeset trim_on_add=$(get_tunable TRIM_ON_ADD)
+log_must set_tunable32 TRIM_ON_ADD 0
 
 log_onexit cleanup
 

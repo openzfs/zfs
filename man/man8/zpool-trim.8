@@ -47,6 +47,19 @@ pool property setting.
 See the documentation for the
 .Sy autotrim
 property above for the types of vdev devices which can be trimmed.
+.Pp
+TRIM can't be started on devices being initialized, see
+.Xr zpool-initialize 8 .
+Since TRIM discards the data written by a completed or canceled initialize,
+it clears the initialize state of the devices, so that the next
+.Nm zpool Cm initialize
+writes all unallocated regions again.
+A TRIM started automatically for newly added devices, see
+.Sy zfs_trim_on_add
+in
+.Xr zfs 4 ,
+is replaced by the one requested by
+.Nm zpool Cm trim .
 .Bl -tag -width Ds
 .It Fl a , -all
 Perform TRIM operation on

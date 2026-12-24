@@ -36,6 +36,9 @@ typeset -r TIMEOUT_SECS=1
 
 log_onexit cleanup
 log_must zpool create $TESTPOOL $DISK1
+# Let what pool creation may have started, like the TRIM of the new disk
+# (zfs_trim_on_add), complete.
+log_must zpool wait $TESTPOOL
 
 # Wait for each activity
 typeset activities=(free discard initialize replace remove resilver scrub)
