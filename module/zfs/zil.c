@@ -137,6 +137,9 @@ static int zil_nocacheflush = 0;
  */
 static uint64_t zil_slog_bulk = 64 * 1024 * 1024;
 
+/* Prime the ARC before ZIL replay (see zfs(4)). */
+int zil_replay_prime_arc = 0;
+
 static kmem_cache_t *zil_lwb_cache;
 static kmem_cache_t *zil_zcw_cache;
 
@@ -4783,6 +4786,11 @@ zil_resume(void *cookie)
 
 typedef struct zil_replay_arg {
 	zil_replay_func_t *const *zr_replay;
+	zil_prefetch_func_t *const *zr_prefetch;
+	boolean_t	zr_priming;	/* see zil_replay_scan_record() */
+	uint64_t	zr_primed;	/* records primed */
+	lr_write_t	*zr_prime_lr;	/* see zil_replay_prime_split() */
+	uint64_t	zr_prime_seq;	/* lrc_seq of its last piece, or 0 */
 	void		*zr_arg;
 	boolean_t	zr_byteswap;
 	char		*zr_lr;
@@ -5007,6 +5015,35 @@ zil_replay_split(zilog_t *zilog, zil_replay_arg_t *zr, const lr_t *lr)
 	return (ZR_SPLIT_HELD);
 }
 
+/*
+ * Find the n objects that a remove or rename record, whose names follow its
+ * hdrsize bytes, logs after its n names (see ZIL_LR_OBJS_MAX), and copy them
+ * to objs.  Return n, or 0 for records from older software, which have none,
+ * and for any that don't parse.  The record is not validated, so this is only
+ * good as a hint.
+ */
+int
+zil_lr_objs(const lr_t *lr, size_t hdrsize, int n, uint64_t *objs)
+{
+	const char *rec = (const char *)lr;
+	uint64_t reclen = lr->lrc_reclen;
+	uint64_t off = hdrsize;
+
+	for (int i = 0; i < n; i++) {
+		if (off >= reclen)
+			return (0);
+		size_t len = strnlen(rec + off, reclen - off);
+		if (len == reclen - off)
+			return (0);
+		off += len + 1;
+	}
+	off = P2ROUNDUP(off, sizeof (uint64_t));
+	if (off + n * sizeof (uint64_t) > reclen)
+		return (0);
+	memcpy(objs, rec + off, n * sizeof (uint64_t));
+	return (n);
+}
+
 static int
 zil_replay_scan_blk(zilog_t *zilog, const blkptr_t *bp, void *arg,
     uint64_t claim_txg)
@@ -5017,6 +5054,88 @@ zil_replay_scan_blk(zilog_t *zilog, const blkptr_t *bp, void *arg,
 }
 
 /*
+ * Prefetch the block that a TX_WRITE without data, which must be an
+ * lr_write_t, has its data in, which replay reads with zil_read_log_data().
+ */
+static void
+zil_replay_prime_log_data(zilog_t *zilog, const lr_write_t *lr)
+{
+	const blkptr_t *bp = &lr->lr_blkptr;
+	arc_flags_t aflags = ARC_FLAG_NOWAIT | ARC_FLAG_PREFETCH |
+	    ARC_FLAG_PRESCIENT_PREFETCH | ARC_FLAG_NO_BUF;
+	zbookmark_phys_t zb;
+
+	if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp) || BP_GET_LSIZE(bp) == 0)
+		return;
+	SET_BOOKMARK(&zb, dmu_objset_id(zilog->zl_os), lr->lr_foid,
+	    ZB_ZIL_LEVEL, lr->lr_offset / BP_GET_LSIZE(bp));
+	(void) arc_read(NULL, zilog->zl_spa, bp, NULL, NULL,
+	    ZIO_PRIORITY_SYNC_READ, ZIO_FLAG_CANFAIL | ZIO_FLAG_SPECULATIVE,
+	    &aflags, &zb);
+}
+
+/*
+ * Replay applies a TX_WRITE logged in pieces whole (zil_replay_split()), so
+ * prime it whole too.  Gather its consecutive pieces in zr_prime_lr, and
+ * return that with the last one, and NULL with the others.  Return other
+ * records unchanged.
+ */
+static const lr_t *
+zil_replay_prime_split(zil_replay_arg_t *zr, const lr_t *lr)
+{
+	const lr_write_t *lrw = (const lr_write_t *)lr;
+	lr_write_t *plr = zr->zr_prime_lr;
+	uint64_t pieces = LR_WRITE_MORE | LR_WRITE_CONT;
+
+	if ((lr->lrc_txtype & ~TX_CI) != TX_WRITE ||
+	    lr->lrc_reclen <= sizeof (lr_write_t) || !(lrw->lr_flags & pieces))
+		return (lr);
+	if ((lrw->lr_flags & LR_WRITE_CONT) && zr->zr_prime_seq != 0 &&
+	    lr->lrc_seq == zr->zr_prime_seq + 1 &&
+	    lrw->lr_foid == plr->lr_foid &&
+	    lrw->lr_offset == plr->lr_offset + plr->lr_length) {
+		plr->lr_length += lrw->lr_length;
+	} else {
+		/* The first piece, or the first one left to replay. */
+		memcpy(plr, lrw, sizeof (*plr));
+	}
+	zr->zr_prime_seq = lr->lrc_seq;
+	if (lrw->lr_flags & LR_WRITE_MORE)
+		return (NULL);
+	zr->zr_prime_seq = 0;
+	plr->lr_flags &= ~pieces;
+	return (&plr->lr_common);
+}
+
+/*
+ * Start reading what replaying a record will read, without waiting, so that
+ * replay finds it in the ARC.  Skip the records replay skips.  Replay reads
+ * about what was dirty when the log was written, so priming all of it is
+ * bounded as that was.
+ */
+static void
+zil_replay_prime_record(zilog_t *zilog, const lr_t *lr,
+    zil_replay_arg_t *zr, uint64_t claim_txg)
+{
+	uint64_t txtype = lr->lrc_txtype & ~TX_CI;
+
+	/* Already replayed or committed, as zil_replay_log_record() skips. */
+	if (lr->lrc_seq <= zilog->zl_header->zh_replay_seq ||
+	    lr->lrc_txg < claim_txg)
+		return;
+	if (txtype == 0 || txtype >= TX_MAX_TYPE ||
+	    zr->zr_prefetch[txtype] == NULL)
+		return;
+	lr = zil_replay_prime_split(zr, lr);
+	if (lr == NULL)
+		return;
+	zr->zr_prefetch[txtype](zr->zr_arg, lr);
+	if (txtype == TX_WRITE && lr->lrc_reclen == sizeof (lr_write_t))
+		zil_replay_prime_log_data(zilog, (const lr_write_t *)lr);
+	zr->zr_primed++;
+}
+
+/*
  * Before replay, look for a TX_WRITE2, which only older software logged.
  * Stop at the first one.  Unlike zil_replay_log_record(), this doesn't skip
  * records already replayed (lrc_seq <= zh_replay_seq): any TX_WRITE2 shows
@@ -5024,16 +5143,23 @@ zil_replay_scan_blk(zilog_t *zilog, const blkptr_t *bp, void *arg,
  * were too.
  */
 static int
-zil_replay_scan_record(zilog_t *zilog, const lr_t *lr, void *arg,
+zil_replay_scan_record(zilog_t *zilog, const lr_t *lr, void *zra,
     uint64_t claim_txg)
 {
-	(void) arg;
+	zil_replay_arg_t *zr = zra;
 
 	if ((lr->lrc_txtype & ~TX_CI) == TX_WRITE2 &&
-	    lr->lrc_txg >= claim_txg) {
+	    lr->lrc_txg >= claim_txg)
 		zilog->zl_replay_write2 = B_TRUE;
+	/*
+	 * Priming goes through the whole log.  Records primed before the first
+	 * TX_WRITE2 are primed as if replay won't write whole blocks, which at
+	 * worst reads blocks that replay won't.
+	 */
+	if (zr->zr_priming)
+		zil_replay_prime_record(zilog, lr, zr, claim_txg);
+	else if (zilog->zl_replay_write2)
 		return (SET_ERROR(EEXIST));
-	}
 	return (0);
 }
 
@@ -5182,12 +5308,14 @@ zil_incr_blks(zilog_t *zilog, const blkptr_t *bp, void *arg, uint64_t claim_txg)
  */
 boolean_t
 zil_replay(objset_t *os, void *arg,
-    zil_replay_func_t *const replay_func[TX_MAX_TYPE])
+    zil_replay_func_t *const replay_func[TX_MAX_TYPE],
+    zil_prefetch_func_t *const prefetch_func[TX_MAX_TYPE])
 {
 	zilog_t *zilog = dmu_objset_zil(os);
 	const zil_header_t *zh = zilog->zl_header;
 	zil_replay_arg_t zr;
 	lr_write_t split_lr;
+	lr_write_t prime_lr;
 	int err;
 
 	if ((zh->zh_flags & ZIL_REPLAY_NEEDED) == 0) {
@@ -5195,6 +5323,10 @@ zil_replay(objset_t *os, void *arg,
 	}
 
 	zr.zr_replay = replay_func;
+	zr.zr_prefetch = prefetch_func;
+	zr.zr_primed = 0;
+	zr.zr_prime_lr = &prime_lr;
+	zr.zr_prime_seq = 0;
 	zr.zr_arg = arg;
 	zr.zr_byteswap = BP_SHOULD_BYTESWAP(&zh->zh_log);
 	zr.zr_lr = vmem_alloc(ZIL_REPLAY_BUFSZ, KM_SLEEP);
@@ -5212,12 +5344,21 @@ zil_replay(objset_t *os, void *arg,
 	 * If the scan stops early on an error, such as a read error, we can't
 	 * tell whether the rest of the log has a TX_WRITE2, so replay whole
 	 * blocks, as older software did.  That replays any log correctly,
-	 * though without keeping write order within a block.  The scan reads
-	 * only record headers, which aren't encrypted, so it doesn't decrypt.
+	 * though without keeping write order within a block.  Finding a
+	 * TX_WRITE2 needs only record headers, which aren't encrypted, so the
+	 * scan decrypts only to prime (see zil_replay_scan_record()).  Logs of
+	 * the other byte order aren't primed, as their names would be
+	 * scrambled.
 	 */
+	zr.zr_priming = (zil_replay_prime_arc && prefetch_func != NULL &&
+	    !zr.zr_byteswap);
 	zilog->zl_replay_write2 = B_FALSE;
 	err = zil_parse(zilog, zil_replay_scan_blk, zil_replay_scan_record,
-	    NULL, zh->zh_claim_txg, B_FALSE);
+	    &zr, zh->zh_claim_txg, zr.zr_priming);
+	if (zr.zr_priming) {
+		zfs_dbgmsg("Finished zil_replay_prime_arc: %llu records",
+		    (u_longlong_t)zr.zr_primed);
+	}
 	if (err != 0)
 		zilog->zl_replay_write2 = B_TRUE;
 
@@ -5318,6 +5459,9 @@ ZFS_MODULE_PARAM(zfs_zil, zil_, maxcopied, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs, zfs_, immediate_write_sz, UINT, ZMOD_RW,
 	"Largest write size to store data into ZIL");
+
+ZFS_MODULE_PARAM(zfs_zil, zil_, replay_prime_arc, INT, ZMOD_RW,
+	"Prime the ARC before serial ZIL replay");
 
 ZFS_MODULE_PARAM(zfs_zil, zil_, special_is_slog, INT, ZMOD_RW,
 	"Treat special vdevs as SLOG");
