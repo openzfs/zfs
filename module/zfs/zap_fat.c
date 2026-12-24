@@ -447,6 +447,7 @@ zap_create_leaf(zap_t *zap, dmu_tx_t *tx)
 	dmu_buf_will_dirty(l->l_dbuf, tx);
 
 	zap_leaf_init(l, zap->zap_normflags != 0);
+	l->l_error = 0;
 
 	zap_f_phys(zap)->zap_num_leafs++;
 
@@ -475,7 +476,7 @@ zap_put_leaf(zap_leaf_t *l)
 }
 
 static zap_leaf_t *
-zap_open_leaf(uint64_t blkid, dmu_buf_t *db)
+zap_open_leaf(zap_t *zap, uint64_t blkid, dmu_buf_t *db)
 {
 	ASSERT(blkid != 0);
 
@@ -488,6 +489,14 @@ zap_open_leaf(uint64_t blkid, dmu_buf_t *db)
 
 	dmu_buf_init_user(&l->l_dbu, zap_leaf_evict_sync, NULL, &l->l_dbuf);
 	zap_leaf_t *winner = dmu_buf_set_user(db, &l->l_dbu);
+
+	/*
+	 * Validate the leaf before dropping l_rwlock, so that nobody uses it
+	 * unchecked.  If we lost the race, the winner does this, and may
+	 * already be modifying the leaf.
+	 */
+	if (winner == NULL)
+		l->l_error = zap_leaf_check(zap, l);
 
 	rw_exit(&l->l_rwlock);
 	if (winner != NULL) {
@@ -552,9 +561,15 @@ zap_get_leaf_byblk(zap_t *zap, uint64_t blkid, dmu_tx_t *tx, krw_t lt,
 	zap_leaf_t *l = dmu_buf_get_user(db);
 
 	if (l == NULL)
-		l = zap_open_leaf(blkid, db);
+		l = zap_open_leaf(zap, blkid, db);
 
 	rw_enter(&l->l_rwlock, lt);
+	if (l->l_error != 0) {
+		err = l->l_error;
+		zap_put_leaf(l);
+		return (err);
+	}
+
 	/*
 	 * Must lock before dirtying, otherwise zap_leaf_phys(l) could change,
 	 * causing ASSERT below to fail.
