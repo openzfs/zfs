@@ -42,15 +42,19 @@ purge_pid=$!
 sudo docker image prune --all --force
 sudo docker builder prune -a
 
+# Print the speed of a mirror, the time of its last update and its URL.
 probe_mirror() {
-  local url=$1 path=$2 spd
+  local url=$1 path=$2 updates=$3 spd date
   spd=$(curl -4 -fsSL -r 0-524287 --connect-timeout 2 --max-time 3 \
     -o /dev/null -w '%{speed_download}' "${url}${path}" 2>/dev/null || echo 0)
-  printf '%s %s\n' "$spd" "$url"
+  date=$(curl -4 -fsSL -r 0-1023 --connect-timeout 2 --max-time 3 \
+    "${url}${updates}" 2>/dev/null | sed -n 's/^Date: //p' || true)
+  date=$(date -d "${date:-@0}" +%s 2>/dev/null || echo 0)
+  printf '%s %s %s\n' "$spd" "$date" "$url"
 }
 
 setup_fast_apt_mirrors() {
-  local codename probe_path tmp m probes=()
+  local codename probe_path updates_path tmp m probes=()
   sudo tee /etc/apt/apt.conf.d/99-fast-mirrors >/dev/null <<'EOF'
 Acquire::Retries "2";
 Acquire::http::Timeout "10";
@@ -59,6 +63,7 @@ EOF
 
   codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")
   probe_path="dists/${codename}/main/binary-amd64/Packages.xz"
+  updates_path="dists/${codename}-updates/InRelease"
   tmp=$(mktemp)
 
   for m in $(
@@ -69,14 +74,19 @@ EOF
         "https://archive.ubuntu.com/ubuntu/"
     } | awk 'NF && !seen[$0]++'
   ); do
-    probe_mirror "$m" "$probe_path" >> "$tmp" &
+    probe_mirror "$m" "$probe_path" "$updates_path" >> "$tmp" &
     probes+=("$!")
   done
   # A bare wait would also wait for the purge, and forget its status.
   wait "${probes[@]}"
 
+  # Some mirrors are fast but stopped updating months ago.  apt keeps its
+  # newer package lists then, and the mirror has none of those packages.
+  # Leave out what is over three days behind the most recent mirror.
   {
-    awk '$1 + 0 > 0' "$tmp" | sort -rn | head -n 5 | awk '{print $2}'
+    awk 'NR == FNR {if ($2 > newest) newest = $2; next}
+      $1 + 0 > 0 && $2 >= newest - 3 * 86400' "$tmp" "$tmp" \
+      | sort -rn | head -n 5 | awk '{print $3}'
     printf '%s\n' "https://archive.ubuntu.com/ubuntu/" \
       "https://security.ubuntu.com/ubuntu/"
   } | awk 'NF && !seen[$0]++ {printf "%s\tpriority:%d\n", $0, ++p}' \
@@ -87,6 +97,34 @@ EOF
   cat /etc/apt/apt-mirrors.txt
 }
 
+# Drop the first mirror, unless it is the only one left.
+next_mirror() {
+  if [ "$(wc -l < /etc/apt/apt-mirrors.txt)" -le 1 ]; then
+    echo "No other mirror is left."
+    return 1
+  fi
+  sudo sed -i '1d' /etc/apt/apt-mirrors.txt
+  echo "Retrying with next mirror:"
+  cat /etc/apt/apt-mirrors.txt
+}
+
+# By default apt-get update succeeds when it couldn't fetch some of the
+# lists.  Make that an error, and don't wait for a mirror that hangs.
+update_package_lists() {
+  local try
+  for try in 1 2 3; do
+    if timeout -k 10s 2m sudo apt-get -y \
+        -o APT::Update::Error-Mode=any update; then
+      return 0
+    fi
+    echo "Updating the package lists failed (attempt $try)."
+    if [ "$try" -lt 3 ]; then
+      next_mirror || break
+    fi
+  done
+  return 1
+}
+
 # A slow mirror is given up after five minutes.  That limit covers only the
 # download: stopping dpkg halfway leaves it in a state that makes every later
 # apt-get install fail ("dpkg was interrupted").  For the same reason there is
@@ -95,10 +133,8 @@ EOF
 install_apt_packages() {
   local rc=0
   if ! timeout 5m sudo apt-get install -y --download-only "$@"; then
-    sudo sed -i '1d' /etc/apt/apt-mirrors.txt
-    echo "Retrying with next mirror:"
-    cat /etc/apt/apt-mirrors.txt
-    sudo apt-get -y update
+    next_mirror || true
+    update_package_lists
   fi
   timeout -k 30s 20m sudo apt-get install -y "$@" || rc=$?
   case $rc in
@@ -115,9 +151,14 @@ install_apt_packages() {
   esac
 }
 
+# Nothing below comes from Microsoft's repository, and an error there would
+# fail the update.
+sudo find /etc/apt/sources.list.d -type f \
+  -exec grep -q packages.microsoft.com {} \; -print -delete
+
 setup_fast_apt_mirrors
 
-sudo apt-get -y update
+update_package_lists
 
 install_apt_packages axel cloud-image-utils daemonize libvirt-clients \
   libvirt-daemon-system qemu-system-x86 virtinst zfsutils-linux
