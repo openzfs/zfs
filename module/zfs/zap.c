@@ -27,8 +27,6 @@
 #include <sys/zap.h>
 #include <sys/zap_impl.h>
 #include <sys/zap_leaf.h>
-#include <sys/zfeature.h>
-#include <sys/dmu_tx.h>
 
 /* zap_create */
 
@@ -202,31 +200,6 @@ zap_create_claim_norm_dnsize(objset_t *os, uint64_t obj, int normflags,
 int
 zap_destroy(objset_t *os, uint64_t zapobj, dmu_tx_t *tx)
 {
-	/*
-	 * If this is a TinyZAP object, decrement the feature refcount
-	 * before freeing.  FatZAP upgrade (mzap_upgrade) already handles
-	 * the decrement on upgrade, this covers the direct delete path.
-	 */
-	zap_t *zap;
-	if (zap_lock(os, zapobj, NULL, RW_READER, FALSE, FALSE,
-	    FTAG, &zap) == 0) {
-		if (zap->zap_ismicro && MZAP_IS_TINYZAP(zap_m_phys(zap))) {
-			spa_t *spa = dmu_objset_spa(zap->zap_objset);
-			if (dmu_tx_is_syncing(tx)) {
-				if (spa_feature_is_active(spa,
-				    SPA_FEATURE_TINYZAP))
-					spa_feature_decr(spa,
-					    SPA_FEATURE_TINYZAP, tx);
-			} else {
-				tzap_feature_arg_t *tfa =
-				    kmem_alloc(sizeof (*tfa), KM_SLEEP);
-				tfa->tfa_spa = spa;
-				dmu_tx_callback_register(tx,
-				    tzap_feature_decr_cb, tfa);
-			}
-		}
-		zap_unlock(zap, FTAG);
-	}
 	/*
 	 * dmu_object_free will free the object number and free the
 	 * data.  Freeing the data will cause our pageout function to be

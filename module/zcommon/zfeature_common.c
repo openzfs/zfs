@@ -817,13 +817,19 @@ zpool_feature_init(void)
 	    "com.klarasystems:anyraid", "anyraid", "Support for anyraid VDEV",
 	    ZFEATURE_FLAG_MOS, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
-	zfeature_register(SPA_FEATURE_TINYZAP,
-	    "com.hpe:tinyzap", "tinyzap",
-	    "Support for variable-stride, variable-chunk ZAP for "
-	    "multi-integer and long-name directory entries without "
-	    "FatZAP overhead.",
-	    ZFEATURE_FLAG_NO_UPGRADE,
-	    ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
+	{
+		static const spa_feature_t tinyzap_deps[] = {
+			SPA_FEATURE_EXTENSIBLE_DATASET,
+			SPA_FEATURE_NONE
+		};
+		zfeature_register(SPA_FEATURE_TINYZAP,
+		    "com.hpe:tinyzap", "tinyzap",
+		    "Support for variable-stride, variable-chunk ZAP for "
+		    "multi-integer and long-name directory entries without "
+		    "FatZAP overhead.",
+		    ZFEATURE_FLAG_PER_DATASET | ZFEATURE_FLAG_NO_UPGRADE,
+		    ZFEATURE_TYPE_BOOLEAN, tinyzap_deps, sfeatures);
+	}
 
 	zfs_mod_list_supported_free(sfeatures);
 }

@@ -20,72 +20,61 @@
 
 #
 # DESCRIPTION:
-# Verify the com.hpe:tinyzap pool feature transitions correctly:
-# enabled -> before any TinyZAP directory exists
-# active  -> after the first TinyZAP directory is created
-# enabled -> after every TinyZAP has been promoted to a FatZAP
+# The com.hpe:tinyzap feature stays active for as long as a dataset or a
+# snapshot may hold a TinyZAP, wherever that TinyZAP came from.
 #
 # STRATEGY:
-# 1. Assert the feature is 'enabled' (no TinyZAP directories exist).
-# 2. Create two TinyZAP directories; assert 'active'.
-# 3. Promote the first to a FatZAP (250-char name); assert still 'active'.
-# 4. Promote the second; assert 'enabled'.
-# 5. Verify all entries survived and the state persists across export/import.
+# 1. Assert the feature is 'enabled' on a new pool.
+# 2. Create a TinyZAP directory in a file system; assert 'active'.
+# 3. Snapshot it, then promote the directory to a FatZAP: only the snapshot
+#    still has a TinyZAP; assert still 'active'.
+# 4. Receive the snapshot into another file system and destroy the first one:
+#    only the received TinyZAP is left; assert still 'active'.
+# 5. Destroy the received file system; assert 'enabled'.
 #
 
 verify_runnable "global"
-TDIR1="$TESTDIR/zap-tiny-feature-a"
-TDIR2="$TESTDIR/zap-tiny-feature-b"
-FEATURE="com.hpe:tinyzap"
 
-function cleanup {
-    poolexists $TESTPOOL || zpool import $TESTPOOL 2>/dev/null
-    rm -rf "$TDIR1" "$TDIR2"
+SRC=$TESTPOOL/$TESTFS1
+DST=$TESTPOOL/$TESTFS2
+
+function cleanup
+{
+	datasetexists $SRC && destroy_dataset $SRC -r
+	datasetexists $DST && destroy_dataset $DST -r
 }
+
+log_assert "feature@tinyzap is active while a dataset may hold a TinyZAP"
 log_onexit cleanup
 
-log_assert "$FEATURE feature: enabled -> active -> enabled once all TinyZAPs are promoted to FatZAP"
-
-typeset -r NAME51=$(awk 'BEGIN { s=""; for(i=0;i<51;i++) s=s"t"; print s }')
-typeset -r NAME250=$(awk 'BEGIN { s=""; for(i=0;i<250;i++) s=s"f"; print s }')
-typeset state
+typeset -r NAME51=$(printf 't%.0s' {1..51})
+typeset -r NAME250=$(printf 'f%.0s' {1..250})
 
 # Step 1
 log_must default_cleanup_noexit
 log_must default_raidz_setup_noexit "$DISKS"
-state=$(zpool get -H -o value "feature@tinyzap" $TESTPOOL)
-[[ "$state" == "enabled" ]] || \
-    log_fail "expected 'enabled' on a new pool, got '$state'"
+zap_assert_feature $TESTPOOL enabled
 
 # Step 2
-log_must mkdir "$TDIR1" "$TDIR2"
-log_must touch "$TDIR1/$NAME51" "$TDIR2/$NAME51"
-zap_assert_type "$TDIR1" "tinyzap"
-zap_assert_chunk "$TDIR1" "128"
-zap_assert_type "$TDIR2" "tinyzap"
-log_must zap_wait_feature $TESTPOOL active
+log_must zfs create $SRC
+typeset dir=$(get_prop mountpoint $SRC)/dir
+log_must mkdir $dir
+log_must touch $dir/$NAME51
+zap_assert_feature $TESTPOOL active
 
 # Step 3
-log_must touch "$TDIR1/$NAME250"
-zap_assert_type "$TDIR1" "fatzap"
-zap_assert_type "$TDIR2" "tinyzap"
-sync_pool $TESTPOOL
-state=$(zpool get -H -o value "feature@tinyzap" $TESTPOOL)
-[[ "$state" == "active" ]] || \
-    log_fail "expected 'active' while a TinyZAP remains, got '$state'"
+log_must zfs snapshot $SRC@$TESTSNAP
+log_must touch $dir/$NAME250
+zap_assert_feature $TESTPOOL active
 
 # Step 4
-log_must touch "$TDIR2/$NAME250"
-zap_assert_type "$TDIR2" "fatzap"
-log_must zap_wait_feature $TESTPOOL enabled
+log_must eval "zfs send $SRC@$TESTSNAP | zfs receive $DST"
+log_must zfs destroy -r $SRC
+zap_assert_feature $TESTPOOL active
+log_must test -f $(get_prop mountpoint $DST)/dir/$NAME51
 
 # Step 5
-zap_assert_entries "$TDIR1" "$NAME51" "$NAME250"
-zap_assert_entries "$TDIR2" "$NAME51" "$NAME250"
-log_must zpool export $TESTPOOL
-log_must zpool import $TESTPOOL
-state=$(zpool get -H -o value "feature@tinyzap" $TESTPOOL)
-[[ "$state" == "enabled" ]] || \
-    log_fail "expected 'enabled' after export/import, got '$state'"
+log_must zfs destroy -r $DST
+zap_assert_feature $TESTPOOL enabled
 
-log_pass "$FEATURE returns to enabled once all TinyZAPs are promoted"
+log_pass "feature@tinyzap is active while a dataset may hold a TinyZAP"
