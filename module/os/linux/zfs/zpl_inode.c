@@ -781,10 +781,56 @@ zpl_get_acl(struct inode *ip, int type)
 
 #endif
 
+/*
+ * Convert the kernel update_time arguments to the ATTR_* field mask
+ * and call zfs_update_time().
+ */
+static ZPL_UPDATE_TIME_DECL(zpl_update_time)
+{
+	unsigned int vfs_flags = 0;
+	const struct timespec64 *timep = NULL;
+	fstrans_cookie_t cookie;
+	int fields;
+	int error;
+
+#if defined(HAVE_UPDATE_TIME_FS_UPDATE_TIME)
+	fields = (type == ZPL_UPDATE_TIME_TYPE_ATIME) ?
+	    ATTR_ATIME : (ATTR_MTIME | ATTR_CTIME);
+	vfs_flags = flags;
+#elif defined(HAVE_UPDATE_TIME_INT)
+	fields = 0;
+	if (flags & S_ATIME)
+		fields |= ATTR_ATIME;
+	if (flags & S_MTIME)
+		fields |= ATTR_MTIME;
+	if (flags & S_CTIME)
+		fields |= ATTR_CTIME;
+#elif defined(HAVE_UPDATE_TIME_TIMESPEC64)
+	fields = 0;
+	if (flags & S_ATIME)
+		fields |= ATTR_ATIME;
+	if (flags & S_MTIME)
+		fields |= ATTR_MTIME;
+	if (flags & S_CTIME)
+		fields |= ATTR_CTIME;
+	timep = time;
+#else
+#error "no supported i_op->update_time signature"
+#endif
+
+	/* Prevent allocations from recursing into filesystem/IO paths. */
+	cookie = spl_fstrans_mark();
+	error = zfs_update_time(ip, fields, vfs_flags, timep);
+	spl_fstrans_unmark(cookie);
+
+	return (error);
+}
+
 const struct inode_operations zpl_inode_operations = {
 	.setattr	= zpl_setattr,
 	.getattr	= zpl_getattr,
 	.listxattr	= zpl_xattr_list,
+	.update_time	= zpl_update_time,
 #if defined(CONFIG_FS_POSIX_ACL)
 	.set_acl	= zpl_set_acl,
 #if defined(HAVE_GET_INODE_ACL)
@@ -809,6 +855,7 @@ const struct inode_operations zpl_dir_inode_operations = {
 	.setattr	= zpl_setattr,
 	.getattr	= zpl_getattr,
 	.listxattr	= zpl_xattr_list,
+	.update_time	= zpl_update_time,
 #if defined(CONFIG_FS_POSIX_ACL)
 	.set_acl	= zpl_set_acl,
 #if defined(HAVE_GET_INODE_ACL)
@@ -824,12 +871,14 @@ const struct inode_operations zpl_symlink_inode_operations = {
 	.setattr	= zpl_setattr,
 	.getattr	= zpl_getattr,
 	.listxattr	= zpl_xattr_list,
+	.update_time	= zpl_update_time,
 };
 
 const struct inode_operations zpl_special_inode_operations = {
 	.setattr	= zpl_setattr,
 	.getattr	= zpl_getattr,
 	.listxattr	= zpl_xattr_list,
+	.update_time	= zpl_update_time,
 #if defined(CONFIG_FS_POSIX_ACL)
 	.set_acl	= zpl_set_acl,
 #if defined(HAVE_GET_INODE_ACL)

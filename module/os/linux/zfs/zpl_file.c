@@ -478,8 +478,8 @@ zpl_llseek(struct file *filp, loff_t offset, int whence)
  * mtime/ctime via file_update_time -> __mark_inode_dirty, but never tells the
  * filesystem that the change cookie should advance. Without this hook NFSv4
  * GETATTR between an mmap store and writeback returns a stale change_cookie
- * alongside the newer mtime, violating monotonicity. zfs_dirty_inode persists
- * the new value on the same dirty path.
+ * alongside the newer mtime, violating monotonicity. The timestamp update
+ * persists the new value on the same dirty path.
  */
 static vm_fault_t
 zpl_page_mkwrite(struct vm_fault *vmf)

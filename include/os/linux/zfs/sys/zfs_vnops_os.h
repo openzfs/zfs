@@ -70,6 +70,8 @@ extern void zfs_getpages(struct inode *ip, struct readahead_control *ractl);
 extern int zfs_putpage(struct inode *ip, struct page *pp,
     struct writeback_control *wbc, boolean_t for_sync);
 extern int zfs_dirty_inode(struct inode *ip, int flags);
+extern int zfs_update_time(struct inode *ip, int fields,
+    unsigned int vfs_flags, const struct timespec64 *timep);
 extern int zfs_map(struct inode *ip, offset_t off, caddr_t *addrp,
     size_t len, unsigned long vm_flags);
 extern void zfs_zrele_async(znode_t *zp);
