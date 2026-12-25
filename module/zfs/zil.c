@@ -5055,6 +5055,37 @@ zil_replay_whole_blocks(zilog_t *zilog)
 	return (zilog->zl_replay_write2);
 }
 
+/*
+ * Replay takes a TX_WRITE's lr_length from the log as it is, and writes
+ * that many bytes of the data that follows the record (WR_COPIED,
+ * WR_NEED_COPY) or of its block (WR_INDIRECT) to the file or volume.  A
+ * damaged length would make replay write other bytes of the replay
+ * buffer, or read or clear past its end.  So the length must fit in the
+ * record's data, or in its block from its offset on.  An old-style hole's
+ * blkptr has no block size, so a hole only has to fit in the largest
+ * block, which also fits in the replay buffer.  A TX_WRITE2 has no data,
+ * but its length sets the file's size.  The write must not wrap past the
+ * largest offset.
+ */
+static boolean_t
+zil_replay_write_valid(const lr_write_t *lr, uint64_t txtype)
+{
+	uint64_t reclen = lr->lr_common.lrc_reclen;
+	const blkptr_t *bp = &lr->lr_blkptr;
+
+	if (reclen < sizeof (*lr) ||
+	    lr->lr_offset + lr->lr_length < lr->lr_offset)
+		return (B_FALSE);
+	if (txtype == TX_WRITE2)
+		return (B_TRUE);
+	if (reclen > sizeof (*lr))
+		return (lr->lr_length <= reclen - sizeof (*lr));
+	if (BP_IS_HOLE(bp))
+		return (lr->lr_length <= SPA_MAXBLOCKSIZE);
+	return (lr->lr_length <=
+	    BP_GET_LSIZE(bp) - lr->lr_offset % BP_GET_LSIZE(bp));
+}
+
 static int
 zil_replay_log_record(zilog_t *zilog, const lr_t *lr, void *zra,
     uint64_t claim_txg)
@@ -5089,6 +5120,10 @@ zil_replay_log_record(zilog_t *zilog, const lr_t *lr, void *zra,
 		if (error == ENOENT || error == EEXIST)
 			return (0);
 	}
+
+	if ((txtype == TX_WRITE || txtype == TX_WRITE2) &&
+	    !zil_replay_write_valid((const lr_write_t *)lr, txtype))
+		return (zil_replay_error(zilog, lr, EINVAL));
 
 	/*
 	 * Make a copy of the data so we can revise and extend it.  The
