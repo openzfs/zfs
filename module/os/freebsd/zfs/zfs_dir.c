@@ -289,7 +289,7 @@ zfs_unlinked_drain(zfsvfs_t *zfsvfs)
 	 */
 	zap = zap_attribute_alloc();
 	for (zap_cursor_init(&zc, zfsvfs->z_os, zfsvfs->z_unlinkedobj);
-	    zap_cursor_retrieve(&zc, zap) == 0;
+	    !zfsvfs->z_drain_cancel && zap_cursor_retrieve(&zc, zap) == 0;
 	    zap_cursor_advance(&zc)) {
 
 		/*
@@ -342,6 +342,8 @@ zfs_unlinked_drain(zfsvfs_t *zfsvfs)
 		zp->z_unlinked = B_TRUE;
 		vput(ZTOV(zp));
 	}
+	if (zfsvfs->z_drain_cancel)
+		zfsvfs->z_drain_restart = B_TRUE;
 	zap_cursor_fini(&zc);
 	zap_attribute_free(zap);
 }
