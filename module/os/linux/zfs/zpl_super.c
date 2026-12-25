@@ -956,11 +956,23 @@ zpl_get_tree(struct fs_context *fc)
 static int
 zpl_reconfigure(struct fs_context *fc)
 {
+	struct super_block *sb = fc->root->d_sb;
 	fstrans_cookie_t cookie;
 	int error;
 
+	/*
+	 * Write out dirty pages before going read-only, as the VFS leaves it
+	 * to the filesystem.  Once SB_RDONLY is set, sync_filesystem() does
+	 * nothing, so syncfs() wouldn't write them.
+	 */
+	if ((fc->sb_flags & SB_RDONLY) && !sb_rdonly(sb)) {
+		error = sync_filesystem(sb);
+		if (error != 0)
+			return (error);
+	}
+
 	cookie = spl_fstrans_mark();
-	error = -zfs_remount(fc->root->d_sb, fc->fs_private, fc->sb_flags);
+	error = -zfs_remount(sb, fc->fs_private, fc->sb_flags);
 	spl_fstrans_unmark(cookie);
 	ASSERT3S(error, <=, 0);
 

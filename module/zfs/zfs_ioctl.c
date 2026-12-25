@@ -3126,6 +3126,7 @@ zfs_set_prop_nvlist(const char *dsname, zprop_source_t source, nvlist_t *nvl,
 	uint64_t intval;
 	const char *strval;
 	boolean_t should_update_mount_cache = B_FALSE;
+	boolean_t should_writeback_readonly = B_FALSE;
 
 	nvlist_t *genericnvl = fnvlist_alloc();
 	nvlist_t *retrynvl = fnvlist_alloc();
@@ -3226,6 +3227,8 @@ retry:
 
 		if (zfs_is_namespace_prop(prop))
 			should_update_mount_cache = B_TRUE;
+		if (prop == ZFS_PROP_READONLY)
+			should_writeback_readonly = B_TRUE;
 	}
 
 	if (nvl != retrynvl && !nvlist_empty(retrynvl)) {
@@ -3281,6 +3284,8 @@ retry:
 out:
 	if (should_update_mount_cache)
 		zfs_ioctl_update_mount_cache(dsname);
+	if (should_writeback_readonly)
+		zfs_ioctl_writeback_readonly(dsname);
 
 	nvlist_free(genericnvl);
 	nvlist_free(retrynvl);
@@ -3468,6 +3473,8 @@ zfs_ioc_inherit_prop(zfs_cmd_t *zc)
 		if (err == -1) /* property is not "special", needs handling */
 			err = dsl_prop_inherit(zc->zc_name, zc->zc_value,
 			    source);
+		if (err == 0 && prop == ZFS_PROP_READONLY)
+			zfs_ioctl_writeback_readonly(zc->zc_name);
 	}
 
 errout:
@@ -5260,6 +5267,9 @@ zfs_ioc_rename(zfs_cmd_t *zc)
 		return (error);
 	} else {
 		err = dsl_dir_rename(zc->zc_name, zc->zc_value);
+		/* It may have inherited readonly=on from its new parent. */
+		if (err == 0)
+			zfs_ioctl_writeback_readonly(zc->zc_value);
 		return (err);
 	}
 }
