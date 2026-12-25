@@ -1380,6 +1380,19 @@ dbuf_read_done(zio_t *zio, const zbookmark_phys_t *zb, const blkptr_t *bp,
 	ASSERT(zfs_refcount_count(&db->db_holds) > 0);
 	ASSERT0P(db->db_buf);
 	ASSERT0P(db->db.db_data);
+	if (buf != NULL && arc_buf_size(buf) > db->db.db_size &&
+	    !arc_is_encrypted(buf)) {
+		/*
+		 * receive_write_embedded() used to store blocks larger than
+		 * the block size of the object.  If the dbuf is dirtied, the
+		 * whole buffer is written, so only keep the first db_size
+		 * bytes.
+		 */
+		arc_buf_t *larger = buf;
+		buf = dbuf_alloc_arcbuf(db);
+		memcpy(buf->b_data, larger->b_data, db->db.db_size);
+		arc_buf_destroy(larger, db);
+	}
 	if (buf == NULL) {
 		/* i/o error */
 		ASSERT(zio == NULL || zio->io_error != 0);
