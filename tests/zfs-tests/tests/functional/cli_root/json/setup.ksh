@@ -16,26 +16,28 @@
 . $STF_SUITE/include/libtest.shlib
 
 # Sanity check that 'testpool1' or 'testpool2' don't exist
-log_mustnot zpool status -j | \
-	jq -e '.pools | has("testpool1") or has("testpool2")' &> /dev/null
+log_mustnot poolexists testpool1
+log_mustnot poolexists testpool2
 
-mkdir -p $TESTDIR
-truncate -s 80M $TESTDIR/file{1..28}
+log_must mkdir -p $TESTDIR
+log_must truncate -s 80M $TESTDIR/file{1..28}
 
 DISK=${DISKS%% *}
 
 # Create complex pool configs to exercise JSON
-zpool create -f testpool1 draid $TESTDIR/file{1..10} \
+log_must zpool create -f testpool1 draid $TESTDIR/file{1..10} \
 	special $DISK \
 	dedup $TESTDIR/file11 \
 	special $TESTDIR/file12 \
 	cache $TESTDIR/file13 \
 	log $TESTDIR/file14
 
-zpool create -f testpool2 mirror $TESTDIR/file{15,16} \
+log_must zpool create -f testpool2 mirror $TESTDIR/file{15,16} \
 	raidz1 $TESTDIR/file{17,18,19} \
 	cache $TESTDIR/file20 \
 	log $TESTDIR/file21 \
 	special mirror $TESTDIR/file{22,23} \
 	dedup mirror $TESTDIR/file{24,25} \
 	spare $TESTDIR/file{26,27,28}
+
+log_pass

@@ -89,11 +89,15 @@ log_note "sequentially exported 4 pools in $sequential_time seconds"
 #
 # Export half of the pools in parallel
 #
+set -A pids
 SECONDS=0
 for i in {4..7}; do
-	log_must zpool export $POOLNAME-$i &
+	zpool export $POOLNAME-$i &
+	pids+=($!)
 done
-wait
+for pid in "${pids[@]}"; do
+	log_must wait $pid
+done
 parallel_time=$SECONDS
 log_note "asyncronously exported 4 pools in $parallel_time seconds"
 

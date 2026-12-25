@@ -32,7 +32,7 @@
 # 5. Compare real file and extracted file.
 
 DATA=/$TESTPOOL1/random.bin
-BLOCKS=$(( $RANDOM % 16 ))
+BLOCKS=$(( $RANDOM % 15 + 1 ))
 COMPARE=/tmp/compare.$$
 
 function cleanup
