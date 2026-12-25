@@ -505,11 +505,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	 * default z_seq; FreeBSD's va_filerev never folded ctime in, so no
 	 * seed is needed across the upgrade.
 	 */
-	if (zp->z_is_sa && sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0)
-		zp->z_has_seq = B_TRUE;
-	else
-		zp->z_has_seq = B_FALSE;
+	zfs_sa_get_seq(zfsvfs, zp);
 
 	zp->z_projid = projid;
 	zp->z_mode = mode;
@@ -1212,9 +1208,7 @@ zfs_rezget(znode_t *zp)
 	 * make ZFS_SEQ_MAY_GROW() skip the grow reservation while SA_ZPL_SEQ
 	 * is gone on disk.
 	 */
-	zp->z_has_seq = (zp->z_is_sa &&
-	    sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0);
+	zfs_sa_get_seq(zfsvfs, zp);
 
 	zp->z_mode = mode;
 

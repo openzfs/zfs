@@ -592,13 +592,9 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	 * ((ctime << 32) | low) so it stays monotonic across the upgrade; the
 	 * first modify migrates the file.
 	 */
-	if (zp->z_is_sa && sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0) {
-		zp->z_has_seq = B_TRUE;
-	} else {
-		zp->z_has_seq = B_FALSE;
+	zfs_sa_get_seq(zfsvfs, zp);
+	if (!zp->z_has_seq)
 		zp->z_seq = (ctime[0] + 1) << 32;
-	}
 
 	zp->z_projid = projid;
 	zp->z_mode = ip->i_mode = mode;
@@ -1322,9 +1318,7 @@ zfs_rezget(znode_t *zp)
 	 * make ZFS_SEQ_MAY_GROW() skip the grow reservation while SA_ZPL_SEQ
 	 * is gone on disk.
 	 */
-	zp->z_has_seq = (zp->z_is_sa &&
-	    sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0);
+	zfs_sa_get_seq(zfsvfs, zp);
 
 	zp->z_mode = ZTOI(zp)->i_mode = mode;
 	zfs_uid_write(ZTOI(zp), z_uid);

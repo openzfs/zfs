@@ -654,7 +654,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	    &zp->z_size, 8);
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL,
 	    &zp->z_pflags, 8);
-	if (zp->z_is_sa)
+	if (ZFS_CAN_PERSIST_SEQ(zp))
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_SEQ(zfsvfs), NULL,
 		    &zp->z_seq, 8);
 
@@ -1027,7 +1027,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		    &clear_setid_bits_txg, tx);
 
 		zfs_tstamp_update_setup(zp, CONTENT_MODIFIED, mtime, ctime);
-		if (zp->z_is_sa)
+		if (ZFS_CAN_PERSIST_SEQ(zp))
 			zp->z_has_seq = B_TRUE;
 
 		/*
@@ -1839,7 +1839,7 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 		    &outzp->z_size, 8);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(outzfsvfs), NULL,
 		    &outzp->z_pflags, 8);
-		if (outzp->z_is_sa)
+		if (ZFS_CAN_PERSIST_SEQ(outzp))
 			SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_SEQ(outzfsvfs),
 			    NULL, &outzp->z_seq, 8);
 	}
@@ -2024,7 +2024,7 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 			zfs_tstamp_update_setup(outzp, CONTENT_MODIFIED, mtime,
 			    ctime);
 
-			if (outzp->z_is_sa)
+			if (ZFS_CAN_PERSIST_SEQ(outzp))
 				outzp->z_has_seq = B_TRUE;
 
 			/*
