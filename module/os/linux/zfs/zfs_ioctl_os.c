@@ -49,7 +49,12 @@
 #include <sys/zfs_onexit.h>
 #include <sys/zvol.h>
 #include <sys/fm/util.h>
+#include <sys/dmu_objset.h>
 #include <sys/dsl_crypt.h>
+#include <sys/dsl_dataset.h>
+#include <sys/dsl_dir.h>
+#include <sys/dsl_pool.h>
+#include <sys/dsl_prop.h>
 #include <sys/crypto/icp.h>
 #include <sys/zstd/zstd.h>
 
@@ -201,6 +206,104 @@ zfs_max_nvlist_src_size_os(void)
 void
 zfs_ioctl_update_mount_cache(const char *dsname)
 {
+}
+
+typedef struct zfs_readonly_fs {
+	list_node_t	zrf_node;
+	char		zrf_name[ZFS_MAX_DATASET_NAME_LEN];
+} zfs_readonly_fs_t;
+
+typedef struct zfs_find_readonly_arg {
+	kmutex_t	zfra_lock;
+	list_t		zfra_list;	/* of zfs_readonly_fs_t */
+} zfs_find_readonly_arg_t;
+
+/*
+ * Add the dataset to the list if it is mounted read-only.  An objset that
+ * isn't open can't be mounted, so don't open it: that would be slow with
+ * many unmounted datasets.
+ */
+static int
+zfs_find_readonly_cb(dsl_pool_t *dp, dsl_dataset_t *ds, void *arg)
+{
+	(void) dp;
+	zfs_find_readonly_arg_t *zfra = arg;
+	boolean_t found = B_FALSE;
+
+	mutex_enter(&ds->ds_opening_lock);
+	objset_t *os = ds->ds_objset;
+	mutex_exit(&ds->ds_opening_lock);
+
+	if (os == NULL || dmu_objset_type(os) != DMU_OST_ZFS)
+		return (0);
+
+	/* zfs_umount() clears the pointer before it frees the zfsvfs. */
+	mutex_enter(&os->os_user_ptr_lock);
+	zfsvfs_t *zfsvfs = dmu_objset_get_user(os);
+	if (zfsvfs != NULL && zfsvfs->z_sb != NULL)
+		found = sb_rdonly(zfsvfs->z_sb);
+	mutex_exit(&os->os_user_ptr_lock);
+
+	if (found) {
+		zfs_readonly_fs_t *zrf = kmem_alloc(sizeof (*zrf), KM_SLEEP);
+		dsl_dataset_name(ds, zrf->zrf_name);
+		mutex_enter(&zfra->zfra_lock);
+		list_insert_tail(&zfra->zfra_list, zrf);
+		mutex_exit(&zfra->zfra_lock);
+	}
+	return (0);
+}
+
+/*
+ * The readonly property of this dataset may have changed.  If it is now on,
+ * write out the dirty pages of the mounted filesystems it applies to.  The
+ * property callback sets SB_RDONLY from syncing context, where it can't wait
+ * for writeback.
+ *
+ * Writeback needs a tx, and can't be waited for with the pool's config lock
+ * held, so find the filesystems first.  One that is mounted after that has
+ * been read-only from the start; one that is unmounted meanwhile is written
+ * out by zfs_preumount().
+ */
+void
+zfs_ioctl_writeback_readonly(const char *dsname)
+{
+	zfs_find_readonly_arg_t zfra;
+	zfs_readonly_fs_t *zrf;
+	uint64_t readonly;
+	dsl_pool_t *dp;
+	dsl_dir_t *dd;
+
+	if (dsl_prop_get_integer(dsname, zfs_prop_to_name(ZFS_PROP_READONLY),
+	    &readonly, NULL) != 0 || readonly == 0)
+		return;
+
+	if (dsl_pool_hold(dsname, FTAG, &dp) != 0)
+		return;
+
+	mutex_init(&zfra.zfra_lock, NULL, MUTEX_DEFAULT, NULL);
+	list_create(&zfra.zfra_list, sizeof (zfs_readonly_fs_t),
+	    offsetof(zfs_readonly_fs_t, zrf_node));
+
+	if (dsl_dir_hold(dp, dsname, FTAG, &dd, NULL) == 0) {
+		(void) dmu_objset_find_dp(dp, dd->dd_object,
+		    zfs_find_readonly_cb, &zfra, DS_FIND_CHILDREN);
+		dsl_dir_rele(dd, FTAG);
+	}
+	dsl_pool_rele(dp, FTAG);
+
+	while ((zrf = list_remove_head(&zfra.zfra_list)) != NULL) {
+		zfsvfs_t *zfsvfs;
+
+		if (getzfsvfs(zrf->zrf_name, &zfsvfs) == 0) {
+			if (sb_rdonly(zfsvfs->z_sb))
+				zfs_writeback_dirty_files(zfsvfs);
+			zfs_vfs_rele(zfsvfs);
+		}
+		kmem_free(zrf, sizeof (*zrf));
+	}
+	list_destroy(&zfra.zfra_list);
+	mutex_destroy(&zfra.zfra_lock);
 }
 
 void
