@@ -234,6 +234,13 @@ traverse_visitbp(traverse_data_t *td, const dnode_phys_t *dnp,
 	case RESUME_SKIP_ALL:
 		return (0);
 	case RESUME_SKIP_CHILDREN:
+		/*
+		 * After a read error, the resume point is a block that we
+		 * haven't visited, and which can be too old to be visited.
+		 */
+		if (BP_GET_LOGICAL_BIRTH(bp) != 0 &&
+		    get_birth_time(td, bp) <= td->td_min_txg)
+			return (0);
 		goto post;
 	case RESUME_SKIP_NONE:
 		break;
