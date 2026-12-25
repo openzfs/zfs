@@ -511,6 +511,17 @@ post:
 			td->td_resume->zb_blkid <<= zb->zb_level *
 			    (dnp->dn_indblkshift - SPA_BLKPTRSHIFT);
 		}
+		/*
+		 * Resuming from a dnode block skips its dnodes, see
+		 * resume_skip_check().  If they haven't been visited, resume
+		 * from the first one.  Object 0 is never allocated, and has
+		 * the same bookmark as the first dnode block.
+		 */
+		if (!children_done && zb->zb_object == DMU_META_DNODE_OBJECT) {
+			td->td_resume->zb_object = MAX(1,
+			    td->td_resume->zb_blkid * DNODES_PER_BLOCK);
+			td->td_resume->zb_blkid = 0;
+		}
 	}
 
 	return (err);
