@@ -326,6 +326,16 @@ EOF
 esac
 echo "##[endgroup]"
 
+# Don't run any scheduled jobs in the test VMs, nothing here needs them.
+# They can break tests.  On FreeBSD, cron runs "periodic daily" at 03:01,
+# whose security checks run find(1) with every mounted ufs and zfs file
+# system as a root.  On FreeBSD 16, find opens all its root directories at
+# the start, so the test pools stay busy for the whole run (half a minute
+# or more) and "zpool export" fails.
+echo "##[group]Disable scheduled jobs"
+"$(dirname "${BASH_SOURCE[0]}")/qemu-no-jobs-vm.sh" disable
+echo "##[endgroup]"
+
 # Setup Kernel cmdline
 CMDLINE="console=tty0 console=ttyS0,115200n8"
 CMDLINE="$CMDLINE selinux=0"

@@ -232,7 +232,6 @@ maybe = {
 if sys.platform.startswith('freebsd'):
     maybe.update({
         'pool_checkpoint/checkpoint_big_rewind': ['FAIL', 12622],
-        'pool_checkpoint/checkpoint_indirect': ['FAIL', 12623],
         'resilver/resilver_restart_001': ['FAIL', known_reason],
         'bclone/bclone_crossfs_corner_cases': ['SKIP', cfr_cross_reason],
         'bclone/bclone_crossfs_corner_cases_limited':
