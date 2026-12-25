@@ -14,3 +14,5 @@
 /test_indirect_mapping
 /test_nvpair_stress
 /test_fmd_timer
+/test_lz4_header
+/test_zstd_header
