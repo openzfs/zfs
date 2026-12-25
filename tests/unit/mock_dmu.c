@@ -363,7 +363,22 @@ spa_maxblocksize(spa_t *spa)
 	return (SPA_OLD_MAXBLOCKSIZE);
 }
 
+/* Only the entries that tests consult, as in dmu.c. */
 const dmu_object_type_info_t dmu_ot[DMU_OT_NUMTYPES] = {
+	[DMU_OT_INTENT_LOG] = {
+		.ot_byteswap = DMU_BSWAP_UINT64,
+		.ot_metadata = B_TRUE,
+		.ot_dbuf_metadata_cache = B_FALSE,
+		.ot_encrypt = B_TRUE,
+		.ot_name = "ZIL intent log",
+	},
+	[DMU_OT_DNODE] = {
+		.ot_byteswap = DMU_BSWAP_DNODE,
+		.ot_metadata = B_TRUE,
+		.ot_dbuf_metadata_cache = B_FALSE,
+		.ot_encrypt = B_TRUE,
+		.ot_name = "DMU dnode",
+	},
 	[DMU_OT_DIRECTORY_CONTENTS] = {
 		.ot_byteswap = DMU_BSWAP_ZAP,
 		.ot_metadata = B_TRUE,
