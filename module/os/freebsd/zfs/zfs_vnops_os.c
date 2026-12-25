@@ -712,6 +712,14 @@ zfs_lookup_lock(vnode_t *dvp, vnode_t *vp, const char *name, int lkflags)
 		error = vn_vget_ino_gen(dvp, zfs_dd_callback, vp, lkflags, &vp);
 		return (error);
 	} else {
+		/*
+		 * No entry may refer to the directory itself.  The VFS would
+		 * treat vp as "." and drop only one of the two locks.
+		 */
+		if (vp == dvp) {
+			vrele(vp);
+			return (SET_ERROR(EIO));
+		}
 		error = vn_lock(vp, lkflags);
 		if (error != 0)
 			vrele(vp);
