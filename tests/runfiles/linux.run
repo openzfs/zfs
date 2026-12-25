@@ -37,7 +37,8 @@ tests = ['anyraid_create_child_fails']
 tags = ['functional', 'anyraid']
 
 [tests/functional/atime:Linux]
-tests = ['lazytime_001_pos']
+tests = ['lazytime_001_pos', 'lazytime_002_pos',
+    'update_time_001_pos', 'update_time_002_pos']
 tags = ['functional', 'atime']
 
 [tests/functional/block_cloning:Linux]
