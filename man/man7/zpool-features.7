@@ -17,7 +17,7 @@
 .\" Copyright (c) 2021, Colm Buckley <colm@tuatha.org>
 .\" Copyright (c) 2026, Hewlett Packard Enterprise Development LP.
 .\"
-.Dd July 23, 2025
+.Dd December 26, 2026
 .Dt ZPOOL-FEATURES 7
 .Os
 .
@@ -345,6 +345,23 @@ is created with the
 With device removal, it can be returned to the
 .Sy enabled
 state if all the dedicated allocation class vdevs are removed.
+.
+.feature com.klarasystems anyraid no
+This feature enables use of the
+.Sy anymirror
+vdev types, which provide mirror redundancy on devices of different sizes.
+See
+.Xr zpoolconcepts 7 .
+.Pp
+This feature becomes
+.Sy active
+when creating a pool which uses an
+.Sy anymirror
+vdev, or when adding one to an existing pool.
+Once
+.Sy active ,
+it remains
+.Sy active .
 .
 .feature com.delphix async_destroy yes
 Destroying a file system requires traversing all of its data in order to
