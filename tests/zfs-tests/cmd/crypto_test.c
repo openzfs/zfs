@@ -550,6 +550,8 @@ static const char *aes_gcm_impl[][2] = {
 	{ "aesni",   "avx" },
 	{ "x86_64",  "avx2-vaes" },
 	{ "aesni",   "avx2-vaes" },
+	{ "x86_64",  "avx512-vaes" },
+	{ "aesni",   "avx512-vaes" },
 };
 
 /* signature of function to call after setting implementation params */
