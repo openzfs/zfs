@@ -268,6 +268,7 @@ typedef struct brt_stats {
 	kstat_named_t brt_decref_entry_read_lost_race;
 	kstat_named_t brt_decref_entry_still_referenced;
 	kstat_named_t brt_decref_entry_unreadable;
+	kstat_named_t brt_decref_entry_retry;
 	kstat_named_t brt_decref_free_data_later;
 	kstat_named_t brt_decref_free_data_now;
 	kstat_named_t brt_decref_no_entry;
@@ -283,6 +284,7 @@ static brt_stats_t brt_stats = {
 	{ "decref_entry_read_lost_race",	KSTAT_DATA_UINT64 },
 	{ "decref_entry_still_referenced",	KSTAT_DATA_UINT64 },
 	{ "decref_entry_unreadable",		KSTAT_DATA_UINT64 },
+	{ "decref_entry_retry",		KSTAT_DATA_UINT64 },
 	{ "decref_free_data_later",		KSTAT_DATA_UINT64 },
 	{ "decref_free_data_now",		KSTAT_DATA_UINT64 },
 	{ "decref_no_entry",			KSTAT_DATA_UINT64 }
@@ -298,6 +300,7 @@ struct {
 	wmsum_t brt_decref_entry_read_lost_race;
 	wmsum_t brt_decref_entry_still_referenced;
 	wmsum_t brt_decref_entry_unreadable;
+	wmsum_t brt_decref_entry_retry;
 	wmsum_t brt_decref_free_data_later;
 	wmsum_t brt_decref_free_data_now;
 	wmsum_t brt_decref_no_entry;
@@ -1113,6 +1116,8 @@ brt_kstats_update(kstat_t *ksp, int rw)
 	    wmsum_value(&brt_sums.brt_decref_entry_still_referenced);
 	bs->brt_decref_entry_unreadable.value.ui64 =
 	    wmsum_value(&brt_sums.brt_decref_entry_unreadable);
+	bs->brt_decref_entry_retry.value.ui64 =
+	    wmsum_value(&brt_sums.brt_decref_entry_retry);
 	bs->brt_decref_free_data_later.value.ui64 =
 	    wmsum_value(&brt_sums.brt_decref_free_data_later);
 	bs->brt_decref_free_data_now.value.ui64 =
@@ -1136,6 +1141,7 @@ brt_stat_init(void)
 	wmsum_init(&brt_sums.brt_decref_entry_read_lost_race, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_still_referenced, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_unreadable, 0);
+	wmsum_init(&brt_sums.brt_decref_entry_retry, 0);
 	wmsum_init(&brt_sums.brt_decref_free_data_later, 0);
 	wmsum_init(&brt_sums.brt_decref_free_data_now, 0);
 	wmsum_init(&brt_sums.brt_decref_no_entry, 0);
@@ -1166,6 +1172,7 @@ brt_stat_fini(void)
 	wmsum_fini(&brt_sums.brt_decref_entry_read_lost_race);
 	wmsum_fini(&brt_sums.brt_decref_entry_still_referenced);
 	wmsum_fini(&brt_sums.brt_decref_entry_unreadable);
+	wmsum_fini(&brt_sums.brt_decref_entry_retry);
 	wmsum_fini(&brt_sums.brt_decref_free_data_later);
 	wmsum_fini(&brt_sums.brt_decref_free_data_now);
 	wmsum_fini(&brt_sums.brt_decref_no_entry);
@@ -1292,10 +1299,12 @@ brt_free_last(spa_t *spa, brt_vdev_t *brtvd, const blkptr_t *bp)
  * block should be freed immediately.
  *
  * If its entry can't be read, we don't know if other files still use the block.
- * Then leak it rather than free it.
+ * Then leak it rather than free it.  But if retry is set, first put the free
+ * aside.  spa_sync() stores it with the deferred frees, and it is tried again
+ * in the next TXG, so that an error that passes doesn't leak space.
  */
 boolean_t
-brt_entry_decref(spa_t *spa, const blkptr_t *bp)
+brt_entry_decref(spa_t *spa, const blkptr_t *bp, boolean_t retry)
 {
 	brt_entry_t *bre, *racebre;
 	brt_entry_t bre_search;
@@ -1328,6 +1337,12 @@ brt_entry_decref(spa_t *spa, const blkptr_t *bp)
 	if (error == ENOENT) {
 		BRTSTAT_BUMP(brt_decref_no_entry);
 		return (brt_free_last(spa, brtvd, bp));
+	}
+	if (error != 0 && retry) {
+		BRTSTAT_BUMP(brt_decref_entry_retry);
+		brt_unreadable(spa, brtvd, bp, error, "will retry to free");
+		bplist_append(&spa->spa_brt_deferred, bp);
+		return (B_FALSE);
 	}
 	if (error != 0) {
 		BRTSTAT_BUMP(brt_decref_entry_unreadable);

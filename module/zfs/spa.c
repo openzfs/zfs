@@ -10808,8 +10808,12 @@ spa_sync_deferred_frees(spa_t *spa, dmu_tx_t *tx)
 	 * immediately) for the edge-case scenario where we just
 	 * activated the log space map feature in this TXG but we have
 	 * deferred frees from the previous TXG.
+	 *
+	 * With or without that feature, there can be frees that are here
+	 * because their BRT entry could not be read in the previous TXG.
+	 * ZIO_FLAG_TRYHARD tells zio_brt_free() not to defer them again.
 	 */
-	zio_t *zio = zio_root(spa, NULL, NULL, 0);
+	zio_t *zio = zio_root(spa, NULL, NULL, ZIO_FLAG_TRYHARD);
 	VERIFY3U(bpobj_iterate(&spa->spa_deferred_bpobj,
 	    bpobj_spa_free_sync_cb, zio, tx), ==, 0);
 	VERIFY0(zio_wait(zio));
@@ -11499,6 +11503,14 @@ spa_sync_iterate_to_convergence(spa_t *spa, dmu_tx_t *tx)
 
 		spa_sync_deferred_frees(spa, tx);
 		brt_sync_leaked(spa, tx);
+
+		/*
+		 * Keep the frees whose BRT entry could not be read for the
+		 * next TXG.  This is after spa_sync_deferred_frees(), so that
+		 * they are not retried in this one.
+		 */
+		bplist_iterate(&spa->spa_brt_deferred, bpobj_enqueue_alloc_cb,
+		    &spa->spa_deferred_bpobj, tx);
 	} while (dmu_objset_is_dirty(mos, txg));
 }
 

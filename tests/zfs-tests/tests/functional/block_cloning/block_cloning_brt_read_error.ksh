@@ -30,7 +30,9 @@
 #	3. Clone the file, and delete the older clones.
 #	4. The same, but the error starts after the file was cloned, and before
 #	   the clone is synced.
-#	5. Clone a file with no cloned blocks near it, and delete it.  The error
+#	5. Delete a clone, and clear the error before the next txg.  The frees
+#	   that failed are retried, and nothing leaks.
+#	6. Clone a file with no cloned blocks near it, and delete it.  The error
 #	   starts before that is synced, and passes while it is.  Then clone
 #	   the clone, before it was synced.
 #	After each, the space that is free is overwritten, the remaining files
@@ -139,6 +141,21 @@ brt_sync_frees
 brt_reuse_space
 brt_reimport
 brt_check_files src c3
+delete_all 0
+
+setup_case "free, the error passes"
+brt_inject $obj
+log_must rm $BRT_MNT/c1
+brt_sync_one
+brt_check_injected
+log_must zinject -c all
+brt_sync_frees
+brt_check_zdb 0 0
+brt_reuse_space
+brt_reimport
+brt_check_files src c2
+log_must test "$(get_pool_prop bclonesaved $TESTPOOL)" -eq \
+    $((BRT_BS * BRT_BLOCKS))
 delete_all 0
 
 #

@@ -3825,10 +3825,12 @@ zio_brt_free(zio_t *zio)
 		return (zio);
 	}
 
-	if (!brt_entry_decref(zio->io_spa, bp)) {
+	/* spa_sync_deferred_frees() sets ZIO_FLAG_TRYHARD. */
+	if (!brt_entry_decref(zio->io_spa, bp,
+	    !(zio->io_flags & ZIO_FLAG_TRYHARD))) {
 		/*
 		 * This isn't the last reference, or we can't tell, so we
-		 * cannot free the data.
+		 * cannot free the data now.
 		 */
 		zio->io_pipeline = ZIO_INTERLOCK_PIPELINE;
 	}
