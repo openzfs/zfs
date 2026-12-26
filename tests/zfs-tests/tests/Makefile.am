@@ -391,6 +391,7 @@ ZTS_DATA_FILES = \
 	functional/l2arc/l2arc.cfg \
 	functional/l2arc/l2arc.kshlib \
 	functional/largest_pool/largest_pool.cfg \
+	functional/lease/lease_hold.py \
 	functional/migration/migration.cfg \
 	functional/migration/migration.kshlib \
 	functional/mmap/mmap.cfg \
@@ -2000,6 +2001,7 @@ ZTS_SCRIPT_FILES = \
 	functional/io/setup.ksh \
 	functional/io/sync.ksh \
 	functional/lease/cleanup.ksh \
+	functional/lease/lease_recall.ksh \
 	functional/lease/lease_setlease.ksh \
 	functional/lease/setup.ksh \
 	functional/l2arc/cleanup.ksh \
@@ -2114,6 +2116,7 @@ ZTS_SCRIPT_FILES = \
 	functional/nestedfs/setup.ksh \
 	functional/nfs/nfs_change_high.ksh \
 	functional/nfs/nfs_change_unique.ksh \
+	functional/nfs/nfs_delegation_recall.ksh \
 	functional/nopwrite/cleanup.ksh \
 	functional/nopwrite/nopwrite_copies.ksh \
 	functional/nopwrite/nopwrite_mtime.ksh \
