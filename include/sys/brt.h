@@ -30,7 +30,8 @@ extern boolean_t brt_entry_decref(spa_t *spa, const blkptr_t *bp,
     boolean_t retry);
 extern boolean_t brt_clone_uncounted(spa_t *spa, const blkptr_t *bp,
     uint64_t txg);
-extern uint64_t brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp);
+extern int brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp,
+    uint64_t *refcnt);
 
 extern uint64_t brt_get_dspace(spa_t *spa);
 extern uint64_t brt_get_used(spa_t *spa);

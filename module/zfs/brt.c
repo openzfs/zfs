@@ -1388,12 +1388,16 @@ out:
 	return (B_FALSE);
 }
 
-uint64_t
-brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp)
+/*
+ * Get the number of additional references to the block, 0 if it has no entry.
+ * Return an error if the entry can't be read.
+ */
+int
+brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp, uint64_t *refcnt)
 {
 	brt_entry_t bre_search, *bre;
-	uint64_t vdevid, refcnt;
-	int error;
+	uint64_t vdevid;
+	int error = 0;
 
 	brt_entry_fill(bp, &bre_search, &vdevid);
 
@@ -1407,17 +1411,17 @@ brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp)
 		rw_exit(&brtvd->bv_lock);
 		error = brt_entry_lookup(spa, brtvd, &bre_search);
 		if (error == ENOENT) {
-			refcnt = 0;
-		} else {
-			ASSERT0(error);
-			refcnt = bre_search.bre_count;
+			*refcnt = 0;
+			error = 0;
+		} else if (error == 0) {
+			*refcnt = bre_search.bre_count;
 		}
 	} else {
-		refcnt = bre->bre_count;
+		*refcnt = bre->bre_count;
 		rw_exit(&brtvd->bv_lock);
 	}
 
-	return (refcnt);
+	return (error);
 }
 
 /*
