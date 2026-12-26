@@ -55,6 +55,9 @@
 #include <sys/zpl.h>
 #include <linux/vfs_compat.h>
 #include <linux/fs.h>
+#ifdef HAVE_FILELOCK_HEADER
+#include <linux/filelock.h>
+#endif
 #ifdef HAVE_QUOTACTL_OPS
 #include <linux/quota.h>
 #endif
@@ -697,6 +700,7 @@ zfsvfs_create_impl(zfsvfs_t **zfvp, zfsvfs_t *zfsvfs, objset_t *os)
 	    offsetof(znode_t, z_link_node));
 	ZFS_TEARDOWN_INIT(zfsvfs);
 	rw_init(&zfsvfs->z_teardown_inactive_lock, NULL, RW_DEFAULT, NULL);
+	rw_init(&zfsvfs->z_lease_lock, NULL, RW_DEFAULT, NULL);
 	rw_init(&zfsvfs->z_fuid_lock, NULL, RW_DEFAULT, NULL);
 
 	int size = MIN(1 << (highbit64(zfs_object_mutex_size) - 1),
@@ -843,6 +847,7 @@ zfsvfs_free(zfsvfs_t *zfsvfs)
 	list_destroy(&zfsvfs->z_all_znodes);
 	ZFS_TEARDOWN_DESTROY(zfsvfs);
 	rw_destroy(&zfsvfs->z_teardown_inactive_lock);
+	rw_destroy(&zfsvfs->z_lease_lock);
 	rw_destroy(&zfsvfs->z_fuid_lock);
 	for (i = 0; i != size; i++) {
 		avl_destroy(&zfsvfs->z_hold_trees[i]);
@@ -1826,6 +1831,140 @@ zfs_vget(struct super_block *sb, struct inode **ipp, fid_t *fidp)
 }
 
 /*
+ * How long to wait for leases to be given up, in seconds.  The kernel takes a
+ * local lease away after fs.lease-break-time, 45 seconds by default, and the
+ * NFS server takes a delegation away after its lease time, 90 seconds.
+ */
+#define	ZFS_LEASE_WAIT	120
+
+typedef struct leased_znode {
+	list_node_t	lz_node;
+	znode_t		*lz_zp;
+} leased_znode_t;
+
+/* Tell the holders of leases on a file; true if there are none (left). */
+static boolean_t
+zfs_break_lease(znode_t *zp)
+{
+	if (break_lease(ZTOI(zp), O_WRONLY | O_NONBLOCK) != 0)
+		return (B_FALSE);
+	zp->z_leased = B_FALSE;
+	return (B_TRUE);
+}
+
+/*
+ * Call this before zfs_suspend_fs() if the contents of the file system are
+ * going to be replaced.  That happens below the VFS, so nothing else tells the
+ * holders of leases, and an NFS client with a delegation would go on using the
+ * old contents from its cache.
+ *
+ * It has to be done, and waited for, before the contents change: a client that
+ * returns a delegation asks for the attributes first, and takes new ones for
+ * the result of its own changes.  It can't be done while the file system is
+ * suspended, because that request would block.
+ *
+ * No new leases are given until zfs_allow_leases(), unless this fails.
+ */
+int
+zfs_recall_leases(zfsvfs_t *zfsvfs)
+{
+	clock_t deadline = ddi_get_lbolt() + SEC_TO_TICK(ZFS_LEASE_WAIT);
+	clock_t ticks = 1;
+	leased_znode_t *lz, *next;
+	boolean_t leased;
+	znode_t *zp;
+	list_t held;
+	int error = 0;
+
+	/* Wait for those who are getting a lease. */
+	rw_enter(&zfsvfs->z_lease_lock, RW_WRITER);
+	zfsvfs->z_lease_refuse++;
+	leased = zfsvfs->z_leased;
+	rw_exit(&zfsvfs->z_lease_lock);
+	if (!leased)
+		return (0);
+
+	/*
+	 * Tell all of them first, so that they are waited for at the same
+	 * time.  break_lease() may sleep, so drop the lock and hold the inode.
+	 */
+	list_create(&held, sizeof (leased_znode_t),
+	    offsetof(leased_znode_t, lz_node));
+	mutex_enter(&zfsvfs->z_znodes_lock);
+	zp = list_head(&zfsvfs->z_all_znodes);
+	while (zp != NULL) {
+		if (!zp->z_leased || igrab(ZTOI(zp)) == NULL) {
+			zp = list_next(&zfsvfs->z_all_znodes, zp);
+			continue;
+		}
+		mutex_exit(&zfsvfs->z_znodes_lock);
+
+		lz = NULL;
+		if (!zfs_break_lease(zp)) {
+			lz = kmem_alloc(sizeof (leased_znode_t), KM_SLEEP);
+			lz->lz_zp = zp;
+			list_insert_tail(&held, lz);
+		}
+
+		mutex_enter(&zfsvfs->z_znodes_lock);
+		znode_t *zn = list_next(&zfsvfs->z_all_znodes, zp);
+		if (lz == NULL)
+			zfs_zrele_async(zp);
+		zp = zn;
+	}
+	mutex_exit(&zfsvfs->z_znodes_lock);
+
+	for (;;) {
+		for (lz = list_head(&held); lz != NULL; lz = next) {
+			next = list_next(&held, lz);
+			if (zfs_break_lease(lz->lz_zp)) {
+				list_remove(&held, lz);
+				zfs_zrele_async(lz->lz_zp);
+				kmem_free(lz, sizeof (leased_znode_t));
+			}
+		}
+		if (list_is_empty(&held))
+			break;
+		if (issig()) {
+			error = SET_ERROR(EINTR);
+			break;
+		}
+		if (ddi_get_lbolt() >= deadline) {
+			cmn_err(CE_NOTE, "A lease or an NFS delegation wasn't "
+			    "given up in %d seconds. Its holder may go on "
+			    "using old file contents.", ZFS_LEASE_WAIT);
+			break;
+		}
+		delay(ticks);
+		ticks = MIN(ticks * 2, MAX(hz / 10, 1));
+	}
+
+	rw_enter(&zfsvfs->z_lease_lock, RW_WRITER);
+	if (list_is_empty(&held) && zfsvfs->z_lease_refuse == 1)
+		zfsvfs->z_leased = B_FALSE;
+	if (error != 0)
+		zfsvfs->z_lease_refuse--;
+	rw_exit(&zfsvfs->z_lease_lock);
+
+	while ((lz = list_remove_head(&held)) != NULL) {
+		zfs_zrele_async(lz->lz_zp);
+		kmem_free(lz, sizeof (leased_znode_t));
+	}
+	list_destroy(&held);
+
+	return (error);
+}
+
+void
+zfs_allow_leases(zfsvfs_t *zfsvfs)
+{
+	rw_enter(&zfsvfs->z_lease_lock, RW_WRITER);
+	ASSERT3U(zfsvfs->z_lease_refuse, >, 0);
+	zfsvfs->z_lease_refuse--;
+	rw_exit(&zfsvfs->z_lease_lock);
+}
+
+/*
  * Block out VFS ops and close zfsvfs_t
  *
  * Note, if successful, then we return with the 'z_teardown_lock' and
@@ -2223,6 +2362,8 @@ zfs_fini(void)
 	zfs_znode_fini();
 }
 
+EXPORT_SYMBOL(zfs_recall_leases);
+EXPORT_SYMBOL(zfs_allow_leases);
 EXPORT_SYMBOL(zfs_suspend_fs);
 EXPORT_SYMBOL(zfs_resume_fs);
 EXPORT_SYMBOL(zfs_set_version);

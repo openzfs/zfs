@@ -5132,6 +5132,12 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	if (getzfsvfs(fsname, &zfsvfs) == 0) {
 		dsl_dataset_t *ds;
 
+		error = zfs_recall_leases(zfsvfs);
+		if (error != 0) {
+			zfs_vfs_rele(zfsvfs);
+			return (error);
+		}
+
 		ds = dmu_objset_ds(zfsvfs->z_os);
 		error = zfs_suspend_fs(zfsvfs);
 		if (error == 0) {
@@ -5142,6 +5148,7 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 			resume_err = zfs_resume_fs(zfsvfs, ds);
 			error = error ? error : resume_err;
 		}
+		zfs_allow_leases(zfsvfs);
 		zfs_vfs_rele(zfsvfs);
 	} else if (zvol_suspend(fsname, &zv) == 0) {
 		int resume_err;
@@ -5890,8 +5897,13 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	if (error == 0) {
 		zfsvfs_t *zfsvfs = NULL;
 		zvol_state_handle_t *zv = NULL;
+		boolean_t mounted = getzfsvfs(tofs, &zfsvfs) == 0;
 
-		if (getzfsvfs(tofs, &zfsvfs) == 0) {
+		if (mounted && (error = zfs_recall_leases(zfsvfs)) != 0) {
+			/* interrupted while it waited for them */
+			dmu_recv_abort(&drc);
+			zfs_vfs_rele(zfsvfs);
+		} else if (mounted) {
 			/* online recv */
 			dsl_dataset_t *ds;
 			int end_err;
@@ -5918,6 +5930,7 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 				error = zfs_resume_fs(zfsvfs, ds);
 			}
 			error = error ? error : end_err;
+			zfs_allow_leases(zfsvfs);
 			zfs_vfs_rele(zfsvfs);
 		} else if (zvol_suspend(tofs, &zv) == 0) {
 			int resume_err;

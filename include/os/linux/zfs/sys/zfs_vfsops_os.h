@@ -94,6 +94,9 @@ struct zfsvfs {
 	boolean_t	z_use_hold;	/* held via dmu_objset_hold */
 	rrmlock_t	z_teardown_lock;
 	krwlock_t	z_teardown_inactive_lock;
+	krwlock_t	z_lease_lock;	/* protects the lease fields */
+	uint_t		z_lease_refuse;	/* don't give leases if > 0 */
+	boolean_t	z_leased;	/* a file may have a lease */
 	list_t		z_all_znodes;	/* all znodes in the fs */
 	unsigned long	z_rollback_time; /* last online rollback time */
 	uint64_t	z_snap_atime;	/* last snapshot access time */
@@ -223,6 +226,8 @@ typedef struct zfid_long {
 extern void zfs_init(void);
 extern void zfs_fini(void);
 
+extern int zfs_recall_leases(zfsvfs_t *zfsvfs);
+extern void zfs_allow_leases(zfsvfs_t *zfsvfs);
 extern int zfs_suspend_fs(zfsvfs_t *zfsvfs);
 extern int zfs_resume_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);
 extern int zfs_end_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);

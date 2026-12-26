@@ -36,6 +36,7 @@ extern "C" {
 
 #define	ZNODE_OS_FIELDS			\
 	inode_timespec_t z_btime; /* creation/birth time (cached) */ \
+	boolean_t	z_leased; /* may have a lease */ \
 	struct inode	z_inode;
 
 /*

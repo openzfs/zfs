@@ -5952,6 +5952,19 @@ dmu_recv_new_end(dmu_recv_cookie_t *drc)
 	    dmu_recv_end_modified_blocks, ZFS_SPACE_CHECK_NORMAL));
 }
 
+/*
+ * Give up a receive after a successful dmu_recv_stream(), instead of calling
+ * dmu_recv_end().  A resumable receive can be resumed.
+ */
+void
+dmu_recv_abort(dmu_recv_cookie_t *drc)
+{
+	dmu_recv_cleanup_ds(drc);
+	nvlist_free(drc->drc_keynvl);
+	crfree(drc->drc_cred);
+	drc->drc_cred = NULL;
+}
+
 int
 dmu_recv_end(dmu_recv_cookie_t *drc, void *owner)
 {
