@@ -1916,6 +1916,7 @@ ZTS_SCRIPT_FILES = \
 	functional/fault/auto_offline_001_pos.ksh \
 	functional/fault/auto_online_001_pos.ksh \
 	functional/fault/auto_online_002_pos.ksh \
+	functional/fault/auto_online_during_removal.ksh \
 	functional/fault/auto_replace_001_pos.ksh \
 	functional/fault/auto_replace_002_pos.ksh \
 	functional/fault/auto_spare_001_pos.ksh \
@@ -2342,6 +2343,10 @@ ZTS_SCRIPT_FILES = \
 	functional/removal/removal_scrub_after_replace.ksh \
 	functional/removal/removal_spare_damage.ksh \
 	functional/removal/removal_split_resilver.ksh \
+	functional/removal/removal_stale_child_cancel.ksh \
+	functional/removal/removal_stale_child_clear.ksh \
+	functional/removal/removal_stale_child_import.ksh \
+	functional/removal/removal_stale_child_online.ksh \
 	functional/removal/removal_suspend_next.ksh \
 	functional/removal/removal_with_add.ksh \
 	functional/removal/removal_with_create_fs.ksh \

@@ -363,3 +363,214 @@ function check_split_pool
 		log_fail "$TESTPOOL has data errors"
 	fi
 }
+
+#
+# Helpers for the removal_stale_child_* tests: a child of the vdev being
+# removed is away, misses writes, and comes back while its data is copied.
+#
+# STALE_VDEV is the vdev to remove and STALE_CHILD the child that goes away.
+# The scan is held with a tunable and the removal with an injection point, so
+# the child is stale for the whole copy, however fast the machine is.  The
+# tests need verify_inject_points.
+#
+STALE_DIR=$TEST_BASE_DIR/removal_stale_child
+STALE_CHILD=$STALE_DIR/a
+STALE_MAX_SEGMENT=$(get_tunable REMOVE_MAX_SEGMENT)
+
+function stale_child_cleanup
+{
+	zinject -c all
+	set_tunable32 SCAN_SUSPEND_PROGRESS 0
+	set_tunable32 REMOVE_MAX_SEGMENT $STALE_MAX_SEGMENT
+	# If a test fails, the pool may be too damaged to be destroyed.
+	if poolexists $TESTPOOL; then
+		zpool destroy -f $TESTPOOL || zpool export -f $TESTPOOL
+	fi
+	rm -f $STALE_DIR/*
+	[[ -d $STALE_DIR ]] && rmdir $STALE_DIR
+}
+
+#
+# $1: mirror, mirror3 (three-way), spare (a disk with an active hot spare),
+#     special (a special mirror) or tomirror (a mirror onto a mirror)
+#
+function stale_child_create # layout
+{
+	typeset layout=$1
+	typeset a=$STALE_DIR/a b=$STALE_DIR/b e=$STALE_DIR/e
+
+	log_note "Layout: $layout"
+	log_must mkdir -p $STALE_DIR
+	log_must rm -f $STALE_DIR/a $STALE_DIR/b $STALE_DIR/c $STALE_DIR/d \
+	    $STALE_DIR/e
+	log_must truncate -s 512M $STALE_DIR/a $STALE_DIR/b $STALE_DIR/c \
+	    $STALE_DIR/d $STALE_DIR/e
+
+	STALE_VDEV=mirror-0
+	case $layout in
+	mirror|tomirror)
+		log_must zpool create -f -O compression=off $TESTPOOL \
+		    mirror $a $b
+		;;
+	mirror3)
+		log_must zpool create -f -O compression=off $TESTPOOL \
+		    mirror $a $b $e
+		;;
+	spare)
+		log_must zpool create -f -O compression=off $TESTPOOL \
+		    $a spare $b
+		log_must zpool replace -w $TESTPOOL $a $b
+		STALE_VDEV=spare-0
+		;;
+	special)
+		log_must zpool create -f -O compression=off \
+		    -O special_small_blocks=128k $TESTPOOL $STALE_DIR/c \
+		    special mirror $a $b
+		STALE_VDEV=mirror-1
+		;;
+	*)
+		log_fail "Unknown layout $layout"
+		;;
+	esac
+
+	STALE_FILE=$(get_prop mountpoint $TESTPOOL)
+	log_must dd if=/dev/urandom of=$STALE_FILE/old bs=1M count=32
+	sync_pool $TESTPOOL
+	STALE_OLD=$(xxh128digest $STALE_FILE/old)
+	stale_child_add $layout
+}
+
+#
+# Give the pool a vdev to move the data to.  Do it before STALE_CHILD misses
+# anything: metadata written from now on has its copies on both vdevs, so a
+# removal that copies stale data damages files, but not the whole pool.
+#
+function stale_child_add # layout
+{
+	case $1 in
+	special)
+		;;
+	tomirror)
+		log_must zpool add -f $TESTPOOL mirror $STALE_DIR/c \
+		    $STALE_DIR/d
+		;;
+	*)
+		log_must zpool add -f $TESTPOOL $STALE_DIR/c
+		;;
+	esac
+}
+
+# Write a file.  The caller has taken STALE_CHILD away, so that it misses it.
+function stale_child_write
+{
+	log_must dd if=/dev/urandom of=$STALE_FILE/new bs=1M count=64
+	sync_pool $TESTPOOL
+	STALE_NEW=$(xxh128digest $STALE_FILE/new)
+}
+
+#
+# Start the removal and hold it before it copies the data.  With small segments
+# there are many reads, which would not all go to the good child by chance.
+#
+# The handler STALE_HOLD doesn't keep the pool from being exported.  It stays in
+# place meanwhile, and holds the removal again after the import.
+#
+function stale_child_remove
+{
+	log_must set_tunable32 REMOVE_MAX_SEGMENT 131072
+	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 1
+	STALE_HOLD=$(zinject -q -n vdev_removal:copy -A pause $TESTPOOL)
+	log_must zpool remove $TESTPOOL $STALE_VDEV
+	log_must wait_inject_point $STALE_HOLD
+	log_must is_pool_removing $TESTPOOL
+}
+
+# Let the removal finish, with the scan still held.
+function stale_child_finish_removal
+{
+	log_must zinject -c $STALE_HOLD
+	wait_for_removal $TESTPOOL
+	log_mustnot vdevs_in_pool $TESTPOOL $STALE_VDEV
+}
+
+function stale_child_import
+{
+	log_must zpool export $TESTPOOL
+	log_must zpool import -d $STALE_DIR $TESTPOOL
+}
+
+# After an import, the resilver starts a few seconds later.
+function stale_child_wait_resilvering
+{
+	typeset -i i
+
+	for ((i = 0; i < 30; i++)); do
+		is_pool_resilvering $TESTPOOL && return 0
+		sleep 1
+	done
+	zpool status $TESTPOOL
+	log_fail "The stale child is not being resilvered"
+}
+
+#
+# Run a command that is refused while a device needs to be resilvered.  After
+# "zpool online" the resilver starts a moment later, so "zpool wait" may return
+# before it.
+#
+function stale_child_retry # command
+{
+	typeset -i i
+
+	for ((i = 0; i < 30; i++)); do
+		"$@" && return 0
+		sleep 1
+	done
+	return 1
+}
+
+# Compare the files with what was written, reading from the disks.
+function stale_child_check_files # description
+{
+	typeset old new
+
+	stale_child_import
+	old=$(xxh128digest $STALE_FILE/old)
+	new=$(xxh128digest $STALE_FILE/new)
+	[[ "$old" == "$STALE_OLD" ]] || log_fail "$1: 'old' is damaged"
+	[[ "$new" == "$STALE_NEW" ]] || log_fail "$1: 'new' is damaged"
+}
+
+#
+# Check the files, that a scrub finds nothing to repair, and that zdb finds
+# neither a bad block, leaked space nor a leaked MOS object.
+#
+function stale_child_check # layout
+{
+	typeset side out=$STALE_DIR/zdb.out
+
+	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 0
+	stale_child_check_files "$1"
+	verify_pool $TESTPOOL
+	if ! check_pool_status $TESTPOOL "errors" "No known data errors"; then
+		zpool status -v $TESTPOOL
+		log_fail "$1: $TESTPOOL has data errors"
+	fi
+
+	if [[ $1 == tomirror ]]; then
+		# Each side of the new mirror must have the data on its own.
+		for side in d c; do
+			log_must stale_child_retry \
+			    zpool offline $TESTPOOL $STALE_DIR/$side
+			stale_child_check_files "$1 without $side"
+			log_must zpool online $TESTPOOL $STALE_DIR/$side
+		done
+	fi
+
+	log_must zpool export $TESTPOOL
+	if ! zdb -e -p $STALE_DIR -bccd $TESTPOOL >$out 2>&1; then
+		grep -iE "error|leak" $out | head -20
+		log_fail "$1: zdb found damage or leaks"
+	fi
+	log_must zpool import -d $STALE_DIR $TESTPOOL
+	log_must zpool destroy $TESTPOOL
+}
