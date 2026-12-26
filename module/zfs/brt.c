@@ -1396,6 +1396,69 @@ brt_pending_remove(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx)
 		kmem_cache_free(brt_entry_cache, bre);
 }
 
+/*
+ * Set *cloned if the block is cloned, from open context.  A clone
+ * leaves its pending tree only when brt_pending_apply_vdev() moves
+ * it into bv_tree with its count, under bv_lock and bv_pending_lock,
+ * and it leaves bv_tree for the ZAP only under bv_lock in
+ * brt_sync_table().  So a miss in the pending trees followed by the
+ * search of bv_tree and the ZAP finds every clone.  Clones of blocks
+ * with the DEDUP bit wait in the dedup shards, which are not
+ * searched here.
+ */
+int
+brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
+{
+	brt_entry_t bre_search, *bre;
+	uint64_t vdevid;
+	int error = 0;
+
+	*cloned = B_FALSE;
+
+	if (spa->spa_brt_nvdevs == 0)
+		return (0);
+
+	brt_entry_fill(bp, &bre_search, &vdevid);
+	brt_vdev_t *brtvd = brt_vdev(spa, vdevid, B_FALSE);
+	if (brtvd == NULL)
+		return (0);
+
+	mutex_enter(&brtvd->bv_pending_lock);
+	for (int i = 0; i < TXG_SIZE; i++) {
+		if (avl_find(&brtvd->bv_pending_tree[i], &bre_search,
+		    NULL) != NULL) {
+			*cloned = B_TRUE;
+			break;
+		}
+	}
+	mutex_exit(&brtvd->bv_pending_lock);
+	if (*cloned)
+		return (0);
+
+	rw_enter(&brtvd->bv_lock, RW_READER);
+	if (!brtvd->bv_initiated ||
+	    !brt_vdev_lookup(spa, brtvd, BRE_OFFSET(&bre_search))) {
+		rw_exit(&brtvd->bv_lock);
+		return (0);
+	}
+
+	bre = avl_find(&brtvd->bv_tree, &bre_search, NULL);
+	if (bre != NULL) {
+		*cloned = (bre->bre_count > 0);
+	} else {
+		rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
+		error = brt_entry_lookup(spa, brtvd, &bre_search);
+		rw_exit(&brtvd->bv_mos_entries_lock);
+		if (error == 0)
+			*cloned = B_TRUE;
+		else if (error == ENOENT)
+			error = 0;
+	}
+	rw_exit(&brtvd->bv_lock);
+
+	return (error);
+}
+
 typedef struct brt_pending_vdev_arg {
 	spa_t		*bpva_spa;
 	brt_vdev_t	*bpva_brtvd;
@@ -1409,17 +1472,19 @@ brt_pending_apply_vdev(void *arg)
 	spa_t *spa = bpva->bpva_spa;
 	brt_vdev_t *brtvd = bpva->bpva_brtvd;
 	uint64_t txg = bpva->bpva_txg;
+	avl_tree_t *pending = &brtvd->bv_pending_tree[txg & TXG_MASK];
 	brt_entry_t *bre, *nbre;
 
 	/*
-	 * We are in syncing context, so no other bv_pending_tree accesses
-	 * are possible for the TXG.  So we don't need bv_pending_lock.
+	 * We are in syncing context, so open context only adds to
+	 * and removes from the pending trees of later TXGs.  The
+	 * loops below change only the counts in this one, which
+	 * brt_exists_open() does not read, so they need no lock.
 	 */
 	ASSERT(avl_is_empty(&brtvd->bv_tree));
-	avl_swap(&brtvd->bv_tree, &brtvd->bv_pending_tree[txg & TXG_MASK]);
 
-	for (bre = avl_first(&brtvd->bv_tree); bre; bre = nbre) {
-		nbre = AVL_NEXT(&brtvd->bv_tree, bre);
+	for (bre = avl_first(pending); bre; bre = nbre) {
+		nbre = AVL_NEXT(pending, bre);
 
 		/*
 		 * Unless we know that the block is definitely not in ZAP,
@@ -1450,7 +1515,7 @@ brt_pending_apply_vdev(void *arg)
 	}
 
 	/* If we had no new clones for this vdev, we don't need to initiate. */
-	if (avl_is_empty(&brtvd->bv_tree))
+	if (avl_is_empty(pending))
 		return;
 
 	if (!brtvd->bv_initiated) {
@@ -1465,8 +1530,8 @@ brt_pending_apply_vdev(void *arg)
 	 * positives for brt_vdev_lookup() on following iterations.
 	 */
 	uint64_t unborn = 0;
-	for (bre = avl_first(&brtvd->bv_tree); bre;
-	    bre = AVL_NEXT(&brtvd->bv_tree, bre)) {
+	for (bre = avl_first(pending); bre;
+	    bre = AVL_NEXT(pending, bre)) {
 		uint64_t dsize = bp_get_dsize(spa, &bre->bre_bp);
 		brt_vdev_addref(spa, brtvd, bre, dsize, bre->bre_pcount);
 		bre->bre_count += bre->bre_pcount;
@@ -1481,6 +1546,17 @@ brt_pending_apply_vdev(void *arg)
 	}
 	if (unborn != 0)
 		atomic_add_64(&spa->spa_brt_unborn, unborn);
+
+	/*
+	 * brt_exists_open() searches the pending trees before
+	 * bv_tree, so the entries move, with their counts, under
+	 * both locks.
+	 */
+	rw_enter(&brtvd->bv_lock, RW_WRITER);
+	mutex_enter(&brtvd->bv_pending_lock);
+	avl_swap(&brtvd->bv_tree, pending);
+	mutex_exit(&brtvd->bv_pending_lock);
+	rw_exit(&brtvd->bv_lock);
 }
 
 typedef struct brt_pending_dedup_arg {
@@ -1519,7 +1595,10 @@ brt_pending_apply(spa_t *spa, uint64_t txg)
 
 	/*
 	 * We are in syncing context, so no open context accesses to the
-	 * pending trees of this TXG are possible and we need no locks.
+	 * dedup pending trees of this TXG are possible and we need no
+	 * locks for them.  brt_exists_open() does search the vdev
+	 * pending trees, so adding entries to them or moving them
+	 * out takes bv_pending_lock.
 	 *
 	 * Reference the dedup'd blocks in the DDT.  Process the shards in
 	 * parallel, since random DDT ZAP lookups are CPU-expensive due to
@@ -1553,7 +1632,9 @@ brt_pending_apply(spa_t *spa, uint64_t txg)
 		while ((bre = avl_destroy_nodes(tree, &cookie)) != NULL) {
 			uint64_t vdevid = DVA_GET_VDEV(&bre->bre_bp.blk_dva[0]);
 			brt_vdev_t *brtvd = brt_vdev(spa, vdevid, B_TRUE);
+			mutex_enter(&brtvd->bv_pending_lock);
 			avl_add(&brtvd->bv_pending_tree[txg & TXG_MASK], bre);
+			mutex_exit(&brtvd->bv_pending_lock);
 		}
 	}
 
@@ -1639,11 +1720,13 @@ brt_sync_table(spa_t *spa, dmu_tx_t *tx)
 			brt_vdev_create(spa, brtvd, tx);
 
 		void *c = NULL;
+		rw_enter(&brtvd->bv_lock, RW_WRITER);
 		while ((bre = avl_destroy_nodes(&brtvd->bv_tree, &c)) != NULL) {
 			brt_sync_entry(spa, brtvd->bv_mos_entries_dnode, bre,
 			    tx);
 			kmem_cache_free(brt_entry_cache, bre);
 		}
+		rw_exit(&brtvd->bv_lock);
 
 #ifdef ZFS_DEBUG
 		if (zfs_flags & ZFS_DEBUG_BRT)

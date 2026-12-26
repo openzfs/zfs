@@ -176,6 +176,16 @@ tags = ['functional', 'fault']
 tests = ['large_dnode_006_pos', 'large_dnode_008_pos']
 tags = ['functional', 'features', 'large_dnode']
 
+[tests/functional/fiemap:Linux]
+tests = ['fiemap_sanity', 'fiemap_holes', 'fiemap_holes_indirect',
+    'fiemap_shared', 'fiemap_clone_pending', 'fiemap_dedup',
+    'fiemap_compress', 'fiemap_encrypt', 'fiemap_copies',
+    'fiemap_nomerge', 'fiemap_merge', 'fiemap_mmap', 'fiemap_fault',
+    'fiemap_count', 'fiemap_count_exact', 'fiemap_range',
+    'fiemap_errors', 'fiemap_stress', 'fiemap_removal',
+    'fiemap_concurrent', 'fiemap_xattr_dir', 'fiemap_xattr_sa']
+tags = ['functional', 'fiemap']
+
 [tests/functional/getfsuuid:Linux]
 tests = ['getfsuuid_001_pos', 'getfsuuid_002_pos', 'getfsuuid_003_pos']
 tags = ['functional', 'getfsuuid']
