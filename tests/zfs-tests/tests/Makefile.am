@@ -2860,6 +2860,7 @@ ZTS_SCRIPT_FILES = \
 	functional/zvol/zvol_misc/zvol_misc_006_pos.ksh \
 	functional/zvol/zvol_misc/zvol_misc_fua.ksh \
 	functional/zvol/zvol_misc/zvol_misc_hierarchy.ksh \
+	functional/zvol/zvol_misc/zvol_misc_readonly_dev.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_inuse.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_open.ksh \
 	functional/zvol/zvol_misc/zvol_misc_rename_write.ksh \
