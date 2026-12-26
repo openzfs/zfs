@@ -128,7 +128,7 @@ function verify_hold
 
 	# This works whether or not the hold was recursive
 	for ds in $(zfs list -r -Ho name -t snapshot $dsname | \
-	    grep "@$snapname"); do
+	    awk -F@ -v snap="$snapname" '$2 == snap'); do
 		if ! grep -q "$subcmd $ds ([0-9]*) tag=$tag" $NEW_HISTORY; then
 			log_note "Didn't find hold on $ds with $tag"
 			return 1
@@ -370,7 +370,7 @@ function verify_snapshot
 
 	# This works whether or not the snapshot was recursive
 	for ds in $(zfs list -r -Ho name -t snapshot $dsname | \
-	    grep "@$snapname"); do
+	    awk -F@ -v snap="$snapname" '$2 == snap'); do
 		if ! grep -q "^[ ]* $ds$" $NEW_HISTORY; then
 			log_note "Didn't find \"ioctl snapshot\" for $ds"
 			return 1
