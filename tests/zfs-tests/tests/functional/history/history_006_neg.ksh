@@ -39,6 +39,9 @@ verify_runnable "global"
 function cleanup
 {
 	rm -f $OLD_HISTORY $TMP_HISTORY $NEW_HISTORY
+	if [[ -n "$(zfs holds -H $snap1 2>/dev/null)" ]]; then
+		log_must zfs release tag $snap1
+	fi
 	datasetexists $fs && destroy_dataset $fs -rf
 	log_must zfs create $fs
 }
