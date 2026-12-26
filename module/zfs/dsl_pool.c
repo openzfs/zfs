@@ -575,6 +575,34 @@ dsl_pool_mos_diduse_space(dsl_pool_t *dp,
 	wmsum_add(&dp->dp_mos_uncompressed_delta, uncomp);
 }
 
+/*
+ * Charge space that is allocated, but that nothing refers to any more, to the
+ * $LEAK directory, which is created on demand.
+ */
+void
+dsl_pool_leak_space(dsl_pool_t *dp, int64_t used, int64_t comp, int64_t uncomp,
+    dmu_tx_t *tx)
+{
+	ASSERT(dmu_tx_is_syncing(tx));
+
+	if (dp->dp_leak_dir == NULL) {
+		rrw_enter(&dp->dp_config_rwlock, RW_WRITER, FTAG);
+		(void) dsl_dir_create_sync(dp, dp->dp_root_dir,
+		    LEAK_DIR_NAME, tx);
+		VERIFY0(dsl_pool_open_special_dir(dp,
+		    LEAK_DIR_NAME, &dp->dp_leak_dir));
+		/*
+		 * It stays open until the pool is unloaded, as if it had been
+		 * opened at import, so raise spa_minref by the references it
+		 * holds.  Otherwise the pool can't be exported.
+		 */
+		dp->dp_spa->spa_minref += 3;
+		rrw_exit(&dp->dp_config_rwlock, FTAG);
+	}
+	dsl_dir_diduse_space(dp->dp_leak_dir, DD_USED_HEAD, used, comp, uncomp,
+	    tx);
+}
+
 static void
 dsl_pool_sync_mos(dsl_pool_t *dp, dmu_tx_t *tx)
 {

@@ -672,6 +672,31 @@ zil_claim_clone_range(zilog_t *zilog, const lr_t *lrc, void *tx,
 	ASSERT3U(lrc->lrc_reclen, >=, offsetof(lr_clone_range_t,
 	    lr_bps[lr->lr_nbps]));
 
+	/*
+	 * The clones in a log that isn't claimed yet (first_txg is -1 if it is)
+	 * are not counted in the block cloning table.  If it can't be read,
+	 * they can't be, and their blocks may be freed.  tx == NULL is a check
+	 * during import, so fail that.  Nothing is lost if the error passes.
+	 * With zfs_recover, let the import go on, and end the log here.
+	 */
+	if ((tx == NULL || zfs_recover) && first_txg != -1ULL &&
+	    brt_check_readable(spa, lr->lr_bps, lr->lr_nbps) != 0) {
+		if (tx == NULL && !zfs_recover) {
+			cmn_err(CE_WARN, "Pool '%s' has an intent log with a "
+			    "cloned file, but its block cloning table can't be "
+			    "read. Import it read-only, or set zfs_recover=1 "
+			    "to drop the rest of that log.", spa_name(spa));
+			return (SET_ERROR(EIO));
+		}
+		if (tx != NULL) {
+			cmn_err(CE_WARN, "Pool '%s': dropping the rest of an "
+			    "intent log with a cloned file, since the block "
+			    "cloning table can't be read and zfs_recover is "
+			    "set.", spa_name(spa));
+			return (SET_ERROR(EIO));
+		}
+	}
+
 	if (tx == NULL) {
 		return (0);
 	}

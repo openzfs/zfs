@@ -278,6 +278,14 @@ int zap_prefetch_uint64_by_dnode(dnode_t *dn, const uint64_t *key,
     int key_numints);
 
 /*
+ * Read the leaves that have, or would get, the entries with these keys, of one
+ * uint64_t each, all at once if prefetch is set.  Return an error if one of
+ * them can't be read.
+ */
+int zap_read_leaves_uint64_by_dnode(dnode_t *dn, const uint64_t *keys,
+    uint_t nkeys, boolean_t prefetch);
+
+/*
  * Prefetch the entire ZAP object. Unlike zap_prefetch(), will block until
  * the entire object is loaded into the ARC.
  */

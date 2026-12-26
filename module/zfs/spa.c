@@ -11498,6 +11498,7 @@ spa_sync_iterate_to_convergence(spa_t *spa, dmu_tx_t *tx)
 		}
 
 		spa_sync_deferred_frees(spa, tx);
+		brt_sync_leaked(spa, tx);
 	} while (dmu_objset_is_dirty(mos, txg));
 }
 

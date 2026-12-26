@@ -1048,6 +1048,54 @@ fzap_prefetch(zap_name_t *zn)
 	    ZIO_PRIORITY_SYNC_READ);
 }
 
+int
+fzap_read_leaves(zap_t *zap, const uint64_t *keys, uint_t nkeys,
+    boolean_t prefetch)
+{
+	int bs = FZAP_BLOCK_SHIFT(zap);
+	int err = 0;
+
+	/* A hash set of the blocks, as keys may share a leaf. */
+	uint_t slots = 1U << highbit64(2 * (uint64_t)nkeys);
+	uint64_t *seen = vmem_zalloc(slots * sizeof (uint64_t), KM_SLEEP);
+
+	for (uint_t i = 0; i < nkeys; i++) {
+		uint64_t blk;
+
+		zap_name_t *zn = zap_name_alloc_uint64(zap, &keys[i], 1);
+		err = zap_idx_to_blk(zap, ZAP_HASH_IDX(zn->zn_hash,
+		    zap_f_phys(zap)->zap_ptrtbl.zt_shift), &blk);
+		zap_name_free(zn);
+		if (err != 0)
+			break;
+
+		uint_t s = blk & (slots - 1);
+		while (seen[s] != 0 && seen[s] != blk)
+			s = (s + 1) & (slots - 1);
+		if (seen[s] == 0) {
+			seen[s] = blk;
+			if (prefetch) {
+				dmu_prefetch_by_dnode(zap->zap_dnode, 0,
+				    blk << bs, 1 << bs, ZIO_PRIORITY_SYNC_READ);
+			}
+		}
+	}
+
+	/* Wait for the reads. */
+	for (uint_t s = 0; s < slots && err == 0; s++) {
+		dmu_buf_t *db;
+
+		if (seen[s] == 0)
+			continue;
+		err = dmu_buf_hold_by_dnode(zap->zap_dnode, seen[s] << bs, FTAG,
+		    &db, DMU_READ_NO_PREFETCH);
+		if (err == 0)
+			dmu_buf_rele(db, FTAG);
+	}
+	vmem_free(seen, slots * sizeof (uint64_t));
+	return (err);
+}
+
 /*
  * Routines for iterating over the attributes.
  */
