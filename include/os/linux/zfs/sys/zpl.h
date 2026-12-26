@@ -228,4 +228,38 @@ extern int zpl_dedupe_file_range(struct file *src_file, loff_t src_off,
 #define	zpl_inode_set_mtime_to_ts(ip, ts)	(ip->i_mtime = ts)
 #endif
 
+/*
+ * i_op->update_time has three signatures in supported kernels.  The
+ * configure probes select one and the matching timestamp helper.
+ */
+#if defined(HAVE_UPDATE_TIME_FS_UPDATE_TIME)
+#define	ZPL_UPDATE_TIME_DECL(name) \
+	int name(struct inode *ip, enum fs_update_time type, unsigned int flags)
+#define	ZPL_UPDATE_TIME_TYPE_ATIME	FS_UPD_ATIME
+#define	ZPL_UPDATE_TIME_TYPE_CMTIME	FS_UPD_CMTIME
+#elif defined(HAVE_UPDATE_TIME_INT)
+#define	ZPL_UPDATE_TIME_DECL(name)	int name(struct inode *ip, int flags)
+#elif defined(HAVE_UPDATE_TIME_TIMESPEC64)
+#define	ZPL_UPDATE_TIME_DECL(name) \
+	int name(struct inode *ip, struct timespec64 *time, int flags)
+#else
+#error "no supported i_op->update_time signature"
+#endif
+
+/* The selected update_time signature and helper must agree. */
+#if defined(HAVE_UPDATE_TIME_FS_UPDATE_TIME) && \
+	!defined(HAVE_INODE_UPDATE_TIME_FS_UPDATE_TIME)
+#error "update_time requires inode_update_time"
+#endif
+#if defined(HAVE_UPDATE_TIME_INT) && !defined(HAVE_INODE_UPDATE_TIMESTAMPS)
+#error "update_time requires inode_update_timestamps"
+#endif
+#if defined(HAVE_INODE_UPDATE_TIMESTAMPS) && !defined(HAVE_UPDATE_TIME_INT)
+#error "inode_update_timestamps requires the matching update_time"
+#endif
+#if defined(HAVE_INODE_UPDATE_TIME_FS_UPDATE_TIME) && \
+	!defined(HAVE_UPDATE_TIME_FS_UPDATE_TIME)
+#error "inode_update_time requires the matching update_time"
+#endif
+
 #endif	/* _SYS_ZPL_H */
