@@ -868,7 +868,7 @@ tests = ['gang_blocks_001_pos', 'gang_blocks_redundant',
     'gang_blocks_dyn_header_neg', 'gang_blocks_dyn_header_import',
     'gang_blocks_dyn_multi', 'gang_blocks_min_alloc',
     'gang_blocks_special_fallback',
-    'gang_blocks_scrub_copies',
+    'gang_blocks_scrub_copies', 'gang_blocks_copies_asize',
     'gang_blocks_degraded_vdev']
 tags = ['functional', 'gang_blocks']
 

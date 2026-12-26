@@ -5912,7 +5912,8 @@ metaslab_unalloc_dva(spa_t *spa, const dva_t *dva, uint64_t txg)
  * so that it can be allocated again in that txg.  Unlike
  * metaslab_unalloc_dva(), this may be called in open context, while the
  * syncing txg condenses the metaslab with ms_lock dropped; then the range
- * is left allocated, B_FALSE is returned, and the caller must free it.
+ * is left allocated, B_FALSE is returned, and the caller must free it or
+ * keep it allocated.
  */
 boolean_t
 metaslab_unalloc_range(vdev_t *vd, uint64_t offset, uint64_t size,
@@ -6241,8 +6242,29 @@ metaslab_alloc_range(spa_t *spa, metaslab_class_t *mc, uint64_t psize,
 	}
 	ASSERT0(error);
 	ASSERT(BP_GET_NDVAS(bp) == ndvas);
-	if (actual_psize)
+	if (actual_psize) {
+		/*
+		 * The block is only as large as its smallest DVA, so give
+		 * back the tail of any DVA allocated larger than that.  If
+		 * its metaslab is condensing, the DVA keeps its tail.  The
+		 * last DVA was capped at the others' size, so it has no tail.
+		 */
+		for (int d = 0; d < ndvas - 1; d++) {
+			vdev_t *vd = vdev_lookup_top(spa,
+			    DVA_GET_VDEV(&dva[d]));
+			uint64_t offset = DVA_GET_OFFSET(&dva[d]);
+			uint64_t asize = DVA_GET_ASIZE(&dva[d]);
+			uint64_t needed = vdev_psize_to_asize_txg(vd,
+			    smallest_psize, txg);
+			if (asize <= needed)
+				continue;
+			ASSERT(!DVA_GET_GANG(&dva[d]));
+			if (metaslab_unalloc_range(vd, offset + needed,
+			    asize - needed, txg))
+				DVA_SET_ASIZE(&dva[d], needed);
+		}
 		*actual_psize = smallest_psize;
+	}
 
 	spa_config_exit(spa, SCL_ALLOC, FTAG);
 
