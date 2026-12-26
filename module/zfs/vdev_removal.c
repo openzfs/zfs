@@ -399,6 +399,7 @@ spa_vdev_removal_create(vdev_t *vd)
 	svr->svr_vdev_id = vd->vdev_id;
 	svr->svr_copy_failed = B_FALSE;
 	svr->svr_canceling = B_FALSE;
+	svr->svr_removed_vd = NULL;
 
 	for (int i = 0; i < TXG_SIZE; i++) {
 		svr->svr_frees[i] = zfs_range_tree_create_flags(
@@ -1127,6 +1128,17 @@ spa_vdev_copy_segment_read_done(zio_t *zio)
  * writes complete. (Note that we can't grab the config lock for each read,
  * because it is not reentrant - we could deadlock with a thread waiting
  * for a write lock.)
+ *
+ * A child of the old vdev that is missing data, e.g. one that was offline and
+ * came back during the removal, is not read until it has been resilvered,
+ * since the copy can't tell stale data from good data.  The choice is made for
+ * each segment, with SCL_STATE held as reader until its I/Os are done.  A child
+ * can only be brought back with SCL_STATE held as writer, so it can't come back
+ * between the check of its DTL and the read.  Nothing is allocated on the vdev
+ * any more, so no write to it can fail and make a DTL grow for data that the
+ * copy has yet to read; the entries for older writes were added before the txg
+ * of the write synced, and only synced allocations are copied.  If no child is
+ * left to read from, the removal is canceled like for a read error.
  */
 static void
 spa_vdev_copy_one_child(vdev_copy_arg_t *vca, zio_t *nzio,
@@ -1142,37 +1154,48 @@ spa_vdev_copy_one_child(vdev_copy_arg_t *vca, zio_t *nzio,
 	if (!vdev_writeable(dest_child_vd))
 		return;
 
-	mutex_enter(&vca->vca_lock);
-	vca->vca_outstanding_bytes += size;
-	mutex_exit(&vca->vca_lock);
-
-	abd_t *abd = abd_alloc_for_io(size, B_FALSE);
-
 	vdev_t *source_child_vd = NULL;
 	if (source_vd->vdev_ops == &vdev_mirror_ops && dest_id != -1) {
 		/*
 		 * Source and dest are both mirrors.  Copy from the same
 		 * child id as we are copying to (wrapping around if there
 		 * are more dest children than source children).  If the
-		 * preferred source child is unreadable select another.
+		 * preferred source child is unreadable or missing data
+		 * select another.
 		 */
 		for (int i = 0; i < source_vd->vdev_children; i++) {
-			source_child_vd = source_vd->vdev_child[
+			vdev_t *cvd = source_vd->vdev_child[
 			    (dest_id + i) % source_vd->vdev_children];
-			if (vdev_readable(source_child_vd))
+			if (vdev_readable(cvd) &&
+			    vdev_dtl_empty(cvd, DTL_MISSING)) {
+				source_child_vd = cvd;
 				break;
+			}
 		}
 	} else {
+		/*
+		 * If the source has children, vdev_mirror_child_select()
+		 * applies the same rule.
+		 */
 		source_child_vd = source_vd;
 	}
 
-	/*
-	 * There should always be at least one readable source child or
-	 * the pool would be in a suspended state.  Somehow selecting an
-	 * unreadable child would result in IO errors, the removal process
-	 * being cancelled, and the pool reverting to its pre-removal state.
-	 */
-	ASSERT3P(source_child_vd, !=, NULL);
+	mutex_enter(&vca->vca_lock);
+	if (source_child_vd == NULL) {
+		/*
+		 * No child is known to have the data.  Count it as a read
+		 * error, so that the removal process is cancelled and the
+		 * pool reverts to its pre-removal state.
+		 */
+		vca->vca_read_error_bytes += size;
+		nzio->io_spa->spa_vdev_removal->svr_copy_failed = B_TRUE;
+		mutex_exit(&vca->vca_lock);
+		return;
+	}
+	vca->vca_outstanding_bytes += size;
+	mutex_exit(&vca->vca_lock);
+
+	abd_t *abd = abd_alloc_for_io(size, B_FALSE);
 
 	zio_t *write_zio = zio_vdev_child_io(nzio, NULL,
 	    dest_child_vd, dest_offset, abd, size,
@@ -1327,6 +1350,32 @@ spa_vdev_copy_segment(vdev_t *vd, zfs_range_tree_t *segs,
 }
 
 /*
+ * Free the DTL objects of a removed vdev's leaves, which are no longer in the
+ * vdev tree.  Their DTLs may still be on the dirty list that the indirect vdev
+ * took over; they must not be written any more.
+ */
+static void
+vdev_remove_free_dtls(vdev_t *vd, vdev_t *ivd, dmu_tx_t *tx)
+{
+	for (uint64_t c = 0; c < vd->vdev_children; c++)
+		vdev_remove_free_dtls(vd->vdev_child[c], ivd, tx);
+
+	if (!vd->vdev_ops->vdev_op_leaf)
+		return;
+
+	for (int t = 0; t < TXG_SIZE; t++)
+		(void) txg_list_remove_this(&ivd->vdev_dtl_list, vd, t);
+
+	mutex_enter(&vd->vdev_dtl_lock);
+	if (vd->vdev_dtl_sm != NULL) {
+		space_map_free(vd->vdev_dtl_sm, tx);
+		space_map_close(vd->vdev_dtl_sm);
+		vd->vdev_dtl_sm = NULL;
+	}
+	mutex_exit(&vd->vdev_dtl_lock);
+}
+
+/*
  * Complete the removal of a toplevel vdev. This is called as a
  * synctask in the same txg that we will sync out the new config (to the
  * MOS object) which indicates that this vdev is indirect.
@@ -1357,6 +1406,9 @@ vdev_remove_complete_sync(void *arg, dmu_tx_t *tx)
 		vdev_destroy_unlink_zap(vd, fnvpair_value_uint64(pair), tx);
 	}
 	fnvlist_free(svr->svr_zaplist);
+
+	/* vdev_remove_complete() keeps the old vdev until this txg is synced */
+	vdev_remove_free_dtls(svr->svr_removed_vd, vd, tx);
 
 	/*
 	 * This may have been the last special or dedup vdev.  Checking on
@@ -1412,6 +1464,7 @@ vdev_remove_replace_with_indirect(vdev_t *vd, uint64_t txg)
 
 	vdev_remove_child(ivd, vd);
 	vdev_compact_children(ivd);
+	svr->svr_removed_vd = vd;
 
 	ASSERT(!list_link_active(&vd->vdev_state_dirty_node));
 
@@ -2440,13 +2493,13 @@ spa_vdev_remove_top_check(vdev_t *vd)
 	/*
 	 * DTL_MISSING of a mirror only records ranges missing from every
 	 * child, so it is empty while a single child is still being
-	 * resilvered or rebuilt.  The removal copy neither consults the
-	 * children's DTLs nor verifies checksums, so it may read stale data
-	 * from such a child.  Wait until no child's DTL_MISSING needs to be
-	 * resilvered; a sequential rebuild keeps it until it completes.
-	 * Children that can't be written (e.g. offline or faulted) are not
-	 * counted: the copy doesn't read them either, and a degraded mirror
-	 * can still be removed.  DTL_PARTIAL of the mirror would also
+	 * resilvered or rebuilt.  The removal copy doesn't read from such a
+	 * child, so it would depend on the others alone.  Wait until no
+	 * child's DTL_MISSING needs to be resilvered; a sequential rebuild
+	 * keeps it until it completes.  Children that can't be written (e.g.
+	 * offline or faulted) are not counted, so a degraded mirror can still
+	 * be removed.  If one comes back during the removal, it isn't read
+	 * until it has been resilvered.  DTL_PARTIAL of the mirror would also
 	 * include the txgs only those children are missing.
 	 */
 	if (vdev_resilver_needed(vd, NULL, NULL))
@@ -2583,7 +2636,6 @@ spa_vdev_remove_top(vdev_t *vd, uint64_t *txg)
 
 	vd->vdev_removing = B_TRUE;
 
-	vdev_dirty_leaves(vd, VDD_DTL, *txg);
 	vdev_config_dirty(vd);
 	dmu_tx_t *tx = dmu_tx_create_assigned(spa->spa_dsl_pool, *txg);
 	dsl_sync_task_nowait(spa->spa_dsl_pool,

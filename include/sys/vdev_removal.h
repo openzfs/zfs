@@ -72,6 +72,9 @@ typedef struct spa_vdev_removal {
 
 	/* List of leaf zap objects to be unlinked */
 	nvlist_t	*svr_zaplist;
+
+	/* The removed vdev, whose leaves' DTL objects are to be freed */
+	vdev_t		*svr_removed_vd;
 } spa_vdev_removal_t;
 
 typedef struct spa_condensing_indirect {
