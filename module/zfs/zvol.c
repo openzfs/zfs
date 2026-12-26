@@ -86,6 +86,7 @@
 #include <sys/zap.h>
 #include <sys/zfeature.h>
 #include <sys/zil_impl.h>
+#include <sys/brt.h>
 #include <sys/dmu_tx.h>
 #include <sys/zio.h>
 #include <sys/zfs_rlock.h>
@@ -870,6 +871,13 @@ zvol_clone_range(zvol_state_t *zv_src, uint64_t inoff, zvol_state_t *zv_dst,
 				    (zv_src->zv_objset), last_synced_txg + 1);
 					continue;
 			}
+			break;
+		}
+
+		/* As in zfs_clone_range_locked(). */
+		if (brt_check_readable(dmu_objset_spa(zv_src->zv_objset), bps,
+		    nbps) != 0) {
+			error = SET_ERROR(EXDEV);
 			break;
 		}
 

@@ -27,12 +27,19 @@
 #	   "leaked" property and zdb agree on how many.  Deleting the other
 #	   files frees the rest.
 #	2. The same with blocks that have the dedup bit, but no DDT entry.
-#	3. Clone the file, and delete the older clones.
+#	3. Clone the file, and delete the older clones.  FICLONE fails, and
+#	   copy_file_range() copies the data.
 #	4. The same, but the error starts after the file was cloned, and before
 #	   the clone is synced.
 #	5. Delete a clone, and clear the error before the next txg.  The frees
 #	   that failed are retried, and nothing leaks.
-#	6. Clone a file with no cloned blocks near it, and delete it.  The error
+#	6. As 3, with blocks that have the dedup bit, but no DDT entry.  The
+#	   first clone is accepted, since no error was seen yet, and becomes a
+#	   copy.  After that, FICLONE fails.
+#	7. Clone a file whose blocks are in the DDT.  That doesn't read the BRT.
+#	   After an error, it still works, also if a part of the DDT that is
+#	   searched after the entries can't be read.
+#	8. Clone a file with no cloned blocks near it, and delete it.  The error
 #	   starts before that is synced, and passes while it is.  Then clone
 #	   the clone, before it was synced.
 #	After each, the space that is free is overwritten, the remaining files
@@ -105,6 +112,9 @@ test_free
 
 setup_case "clone"
 brt_inject $obj
+if is_linux; then
+	log_mustnot clonefile -c $BRT_MNT/src $BRT_MNT/c3
+fi
 log_must clonefile -f $BRT_MNT/src $BRT_MNT/c3
 brt_sync_one
 brt_check_injected
@@ -156,6 +166,72 @@ brt_reimport
 brt_check_files src c2
 log_must test "$(get_pool_prop bclonesaved $TESTPOOL)" -eq \
     $((BRT_BS * BRT_BLOCKS))
+delete_all 0
+
+setup_case "clone, dedup" dedup
+brt_inject $obj
+if is_linux; then
+	log_must clonefile -c $BRT_MNT/src $BRT_MNT/c3
+else
+	log_must clonefile -f $BRT_MNT/src $BRT_MNT/c3
+fi
+log_must test $(brt_inject_count) -eq 0
+brt_sync_one
+brt_check_injected
+# The blocks of c3 that could not be counted were copied.
+saved=$(get_pool_prop bclonesaved $TESTPOOL)
+log_must test $saved -gt $((2 * BRT_BS * BRT_BLOCKS))
+log_must test $saved -lt $((3 * BRT_BS * BRT_BLOCKS))
+if is_linux; then
+	log_mustnot clonefile -c $BRT_MNT/src $BRT_MNT/c4
+fi
+log_must clonefile -f $BRT_MNT/src $BRT_MNT/c4
+brt_sync_one
+log_must zinject -c all
+sync_pool $TESTPOOL
+brt_check_files src c1 c2 c3 c4
+# Nothing of c4 is a clone.
+log_must test "$(get_pool_prop bclonesaved $TESTPOOL)" -eq $saved
+brt_check_zdb 0 0
+log_must rm $BRT_MNT/c4
+# The last free of each block that could not be counted leaks.
+delete_all $((3 * BRT_BLOCKS - saved / BRT_BS))
+
+setup_case "clone, in the DDT"
+log_must zfs set dedup=on $TESTPOOL/$TESTFS
+log_must dd if=$BRT_SEED of=$BRT_MNT/d1 bs=$BRT_BS
+log_must dd if=/dev/urandom of=$BRT_MNT/unique bs=$BRT_BS count=4
+sync_pool $TESTPOOL
+# Written, not cloned, so this moves the entries to the duplicate class.
+log_must dd if=$BRT_SEED of=$BRT_MNT/d2 bs=$BRT_BS
+sync_pool $TESTPOOL
+sync_pool $TESTPOOL
+log_must zfs set dedup=off $TESTPOOL/$TESTFS
+log_must eval "zdb -D $TESTPOOL | \
+    grep -q 'DDT-sha256-zap-duplicate:.*entries=$BRT_BLOCKS'"
+log_must eval "zdb -D $TESTPOOL | grep -q 'DDT-sha256-zap-unique:.*entries=4'"
+ddt=$(brt_ddt_object unique)
+log_must test $ddt -gt 0
+brt_reimport
+brt_inject $obj
+log_must clonefile -f $BRT_MNT/d1 $BRT_MNT/c3
+log_must test $(brt_inject_count) -eq 0
+# These blocks do need the BRT, so this is the first error.
+log_must clonefile -f $BRT_MNT/src $BRT_MNT/c4
+brt_check_injected
+# Block 1 is the only leaf of this ZAP.
+log_must zinject -b "$(printf '0:%x:0:1' $ddt)" -e io $TESTPOOL
+log_must clonefile -f $BRT_MNT/d1 $BRT_MNT/c5
+brt_sync_one
+log_must zinject -c all
+sync_pool $TESTPOOL
+for f in c3 c5; do
+	log_must test "$(get_same_blocks $TESTPOOL/$TESTFS d1 \
+	    $TESTPOOL/$TESTFS $f | wc -w)" -eq $BRT_BLOCKS
+done
+brt_check_files src c1 c2 d1 d2 c3 c4 c5
+brt_check_zdb 0 0
+log_must rm $BRT_MNT/d1 $BRT_MNT/d2 $BRT_MNT/unique $BRT_MNT/c4 $BRT_MNT/c5
 delete_all 0
 
 #

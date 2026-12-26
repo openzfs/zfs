@@ -1953,6 +1953,15 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 		}
 
 		/*
+		 * If the block cloning table can't be read, these blocks can't
+		 * be cloned.  The caller can still copy the data.
+		 */
+		if (brt_check_readable(dmu_objset_spa(inos), bps, nbps) != 0) {
+			error = SET_ERROR(EXDEV);
+			break;
+		}
+
+		/*
 		 * Start a transaction.
 		 */
 		tx = dmu_tx_create(outos);
