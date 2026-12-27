@@ -1445,16 +1445,24 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 	bre = avl_find(&brtvd->bv_tree, &bre_search, NULL);
 	if (bre != NULL) {
 		*cloned = (bre->bre_count > 0);
-	} else {
-		rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
-		error = brt_entry_lookup(spa, brtvd, &bre_search);
-		rw_exit(&brtvd->bv_mos_entries_lock);
-		if (error == 0)
-			*cloned = B_TRUE;
-		else if (error == ENOENT)
-			error = 0;
+		rw_exit(&brtvd->bv_lock);
+		return (0);
 	}
 	rw_exit(&brtvd->bv_lock);
+
+	/*
+	 * The ZAP lookup may read from disk, and frees and spa_sync() need
+	 * bv_lock as writer, so do it without bv_lock.  An entry that was
+	 * not in bv_tree is in the ZAP already, if the block is cloned, and
+	 * stays there until brt_sync_table() removes it with its last clone.
+	 */
+	rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
+	error = brt_entry_lookup(spa, brtvd, &bre_search);
+	rw_exit(&brtvd->bv_mos_entries_lock);
+	if (error == 0)
+		*cloned = B_TRUE;
+	else if (error == ENOENT)
+		error = 0;
 
 	return (error);
 }
