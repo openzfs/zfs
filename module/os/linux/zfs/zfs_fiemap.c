@@ -214,6 +214,31 @@ zfs_fiemap_shared(spa_t *spa, const blkptr_t *bp, boolean_t *shared)
 	return (brt_exists_open(spa, bp, shared));
 }
 
+typedef struct zfs_fiemap_remap {
+	uint64_t fr_asize;
+	uint64_t fr_vdev;
+	uint64_t fr_offset;
+	boolean_t fr_found;
+} zfs_fiemap_remap_t;
+
+/*
+ * Called for each segment at each level of indirection.  A segment
+ * smaller than the block means that the block was split.
+ */
+static void
+zfs_fiemap_remap_cb(uint64_t inner_offset, vdev_t *vd, uint64_t offset,
+    uint64_t size, void *arg)
+{
+	(void) inner_offset;
+	zfs_fiemap_remap_t *fr = arg;
+
+	if (size != fr->fr_asize || vd->vdev_ops == &vdev_indirect_ops)
+		return;
+	fr->fr_vdev = vd->vdev_id;
+	fr->fr_offset = offset;
+	fr->fr_found = B_TRUE;
+}
+
 static int
 zfs_fiemap_block(zfs_fiemap_t *fm, spa_t *spa, const blkptr_t *bp,
     uint64_t blkid)
@@ -252,40 +277,43 @@ zfs_fiemap_block(zfs_fiemap_t *fm, spa_t *spa, const blkptr_t *bp,
 
 	/*
 	 * After a device removal, report where a block lives now.  A
-	 * DVA left on the indirect vdev, which is not a device, is
-	 * UNKNOWN.  spa_remap_blkptr() remaps only DVA[0].  It leaves
-	 * split and gang blocks alone, and dedup and possibly cloned
-	 * blocks too, since the DDT and the BRT key on DVA[0].
+	 * split block has no single address and is UNKNOWN, like a gang
+	 * block.  spa_remap_blkptr() is no use here: it leaves cloned
+	 * and dedup blocks, and any block near a clone, as they are,
+	 * since the BRT and the DDT key on DVA[0].  Nothing is looked
+	 * up by the address reported here.
 	 */
-	boolean_t indirect[SPA_DVAS_PER_BP] = { B_FALSE };
-	blkptr_t rbp;
-
-	if (spa_feature_is_active(spa, SPA_FEATURE_DEVICE_REMOVAL)) {
-		rbp = *bp;
-		spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
-		if (spa_remap_blkptr(spa, &rbp, NULL, NULL))
-			bp = &rbp;
-		for (int d = 0; d < BP_GET_NDVAS(bp); d++) {
-			vdev_t *vd = vdev_lookup_top(spa,
-			    DVA_GET_VDEV(&bp->blk_dva[d]));
-			indirect[d] = (vd != NULL &&
-			    vd->vdev_ops == &vdev_indirect_ops);
-		}
-		spa_config_exit(spa, SCL_VDEV, FTAG);
-	}
-
+	boolean_t removal =
+	    spa_feature_is_active(spa, SPA_FEATURE_DEVICE_REMOVAL);
 	int ncopies = MIN(fm->fm_copies, BP_GET_NDVAS(bp));
 
 	for (int d = 0; d < ncopies; d++) {
 		const dva_t *dva = &bp->blk_dva[d];
 		zfs_fiemap_entry_t c = e;
+		zfs_fiemap_remap_t fr = {
+			.fr_asize = DVA_GET_ASIZE(dva),
+			.fr_vdev = DVA_GET_VDEV(dva),
+			.fr_offset = DVA_GET_OFFSET(dva),
+			.fr_found = !BP_IS_GANG(bp),
+		};
 
-		if (BP_IS_GANG(bp) || indirect[d]) {
-			c.fe_flags |= FIEMAP_EXTENT_UNKNOWN;
+		if (removal && fr.fr_found) {
+			spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+			vdev_t *vd = vdev_lookup_top(spa, fr.fr_vdev);
+			if (vd != NULL && vd->vdev_ops == &vdev_indirect_ops) {
+				fr.fr_found = B_FALSE;
+				vd->vdev_ops->vdev_op_remap(vd, fr.fr_offset,
+				    fr.fr_asize, zfs_fiemap_remap_cb, &fr);
+			}
+			spa_config_exit(spa, SCL_VDEV, FTAG);
+		}
+
+		if (fr.fr_found) {
+			c.fe_vdev = fr.fr_vdev;
+			c.fe_physical = fr.fr_offset;
+			c.fe_physical_len = fr.fr_asize;
 		} else {
-			c.fe_vdev = DVA_GET_VDEV(dva);
-			c.fe_physical = DVA_GET_OFFSET(dva);
-			c.fe_physical_len = DVA_GET_ASIZE(dva);
+			c.fe_flags |= FIEMAP_EXTENT_UNKNOWN;
 		}
 		zfs_fiemap_add(fm, d, &c);
 	}
