@@ -5787,6 +5787,194 @@ zpool_get_bootenv(zpool_handle_t *zhp, nvlist_t **nvlp)
 }
 
 /*
+ * Append a sanitized copy of src (up to maxword bytes) to dst, separated by
+ * a single space if dst is non-empty. Non-printable ASCII bytes are replaced
+ * with '?'.
+ */
+static void
+zpool_compat_append_sanitized(char *dst, size_t dstlen, const char *src,
+    size_t maxword)
+{
+	size_t dlen, i;
+
+	if (dst == NULL || dstlen == 0 || src[0] == '\0')
+		return;
+
+	dlen = strlen(dst);
+	if (dlen + 1 >= dstlen)
+		return;
+
+	if (dlen > 0) {
+		if (dlen + 2 >= dstlen)
+			return;
+		dst[dlen++] = ' ';
+	}
+
+	for (i = 0; src[i] != '\0' && i < maxword && dlen + 1 < dstlen; i++) {
+		unsigned char c = (unsigned char)src[i];
+		dst[dlen++] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+	}
+	dst[dlen] = '\0';
+}
+
+/*
+ * Check that a relative compatibility filename is non-empty and does not
+ * contain ".." path components that could escape the compatibility directory.
+ */
+static boolean_t
+zpool_compat_relpath_safe(const char *path)
+{
+	const char *p = path;
+
+	if (path[0] == '\0')
+		return (B_FALSE);
+
+	while (*p != '\0') {
+		const char *slash = strchr(p, '/');
+		size_t len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
+
+		if (len == 2 && p[0] == '.' && p[1] == '.')
+			return (B_FALSE);
+
+		if (slash == NULL)
+			break;
+		p = slash + 1;
+	}
+
+	return (B_TRUE);
+}
+
+/*
+ * Open a compatibility file, returning a file descriptor or -1 on error.
+ * Sets *is_data to B_TRUE if the file resides under ZPOOL_DATA_COMPAT_D.
+ */
+static int
+zpool_compat_open(int sdirfd, int sdir_err, int ddirfd, const char *file,
+    boolean_t *is_data)
+{
+	int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
+	int fd;
+
+	if (file[0] == '/') {
+		size_t dlen = strlen(ZPOOL_DATA_COMPAT_D);
+
+		*is_data = (strncmp(file, ZPOOL_DATA_COMPAT_D, dlen) == 0 &&
+		    file[dlen] == '/' &&
+		    zpool_compat_relpath_safe(file + dlen + 1));
+		return (open(file, flags));
+	}
+
+	if (!zpool_compat_relpath_safe(file))
+		return (-1);
+
+	if (sdirfd >= 0) {
+		fd = openat(sdirfd, file, flags);
+		if (fd >= 0) {
+			*is_data = B_FALSE;
+			return (fd);
+		}
+		/*
+		 * Only fall back to ZPOOL_DATA_COMPAT_D if the file does not
+		 * exist in ZPOOL_SYSCONF_COMPAT_D; surface errors such as
+		 * EACCES or ELOOP rather than bypassing a local override.
+		 */
+		if (errno != ENOENT)
+			return (-1);
+	} else if (sdir_err != ENOENT) {
+		return (-1);
+	}
+
+	if (ddirfd < 0)
+		return (-1);
+
+	*is_data = B_TRUE;
+	return (openat(ddirfd, file, flags));
+}
+
+/*
+ * Read a compatibility file into buf (which must be at least maxsize + 1
+ * bytes), validating that it is a regular file between 1 and maxsize bytes,
+ * contains no embedded NULs, and ends with a newline.
+ */
+static ssize_t
+zpool_compat_read_file(int fd, char *buf, size_t maxsize)
+{
+	struct stat fs;
+	size_t total = 0;
+
+	if (fstat(fd, &fs) < 0 || !S_ISREG(fs.st_mode) ||
+	    fs.st_size < 1 || fs.st_size > (off_t)maxsize)
+		return (-1);
+
+	while (total <= maxsize) {
+		ssize_t n = read(fd, buf + total, (maxsize + 1) - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return (-1);
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+
+	if (total < 1 || total > maxsize)
+		return (-1);
+	if (buf[total - 1] != '\n')
+		return (-1);
+	if (memchr(buf, '\0', total) != NULL)
+		return (-1);
+
+	buf[total] = '\0';
+	return ((ssize_t)total);
+}
+
+/*
+ * Parse NUL-terminated compatibility file contents into l_features[].
+ * Unrecognized feature names are appended (sanitized) to err_tok and set
+ * *had_bad_tok to B_TRUE.
+ */
+static void
+zpool_compat_parse_buf(char *buf, boolean_t *l_features, char *err_tok,
+    size_t err_tok_len, boolean_t *had_bad_tok)
+{
+	char *ls, *ws;
+	char *line, *word;
+
+	for (uint_t i = 0; i < SPA_FEATURES; i++)
+		l_features[i] = B_FALSE;
+
+	for (line = strtok_r(buf, "\r\n", &ls);
+	    line != NULL;
+	    line = strtok_r(NULL, "\r\n", &ls)) {
+		/* discard comments */
+		char *r = strchr(line, '#');
+		if (r != NULL)
+			*r = '\0';
+
+		for (word = strtok_r(line, ", \t\v\f", &ws);
+		    word != NULL;
+		    word = strtok_r(NULL, ", \t\v\f", &ws)) {
+			uint_t f;
+
+			for (f = 0; f < SPA_FEATURES; f++) {
+				zfeature_info_t *fi = &spa_feature_table[f];
+				if (strcmp(word, fi->fi_uname) == 0) {
+					l_features[f] = B_TRUE;
+					break;
+				}
+			}
+			if (f < SPA_FEATURES)
+				continue;
+
+			*had_bad_tok = B_TRUE;
+			zpool_compat_append_sanitized(err_tok, err_tok_len,
+			    word, 32);
+		}
+	}
+}
+
+/*
  * Attempt to read and parse feature file(s) (from "compatibility" property).
  * Files contain zpool feature names, comma or whitespace-separated.
  * Comments (# character to next newline) are discarded.
@@ -5808,13 +5996,14 @@ zpool_get_bootenv(zpool_handle_t *zhp, nvlist_t **nvlp)
  * Any feature names read from files which match unames in spa_feature_table
  * will have the corresponding boolean set in the features array (if non-NULL).
  * If more than one feature set specified, only features present in *all* of
- * them will be set.
+ * them will be set. On error (BADFILE, BADTOKEN, NOFILES), features (if
+ * non-NULL) is cleared to B_FALSE.
  *
  * "report" if not NULL will be populated with a suitable status message.
  *
  * Return values:
  *   ZPOOL_COMPATIBILITY_OK : files read and parsed ok
- *   ZPOOL_COMPATIBILITY_BADFILE : file too big or not a text file
+ *   ZPOOL_COMPATIBILITY_BADFILE : file unreadable, too big, or not a text file
  *   ZPOOL_COMPATIBILITY_BADTOKEN : SYSCONF file contains invalid feature name
  *   ZPOOL_COMPATIBILITY_WARNTOKEN : DATA file contains invalid feature name
  *   ZPOOL_COMPATIBILITY_NOFILES : no feature files found
@@ -5823,18 +6012,21 @@ zpool_compat_status_t
 zpool_load_compat(const char *compat, boolean_t *features, char *report,
     size_t rlen)
 {
-	int sdirfd, ddirfd, featfd;
-	struct stat fs;
-	char *fc;
-	char *ps, *ls, *ws;
-	char *file, *line, *word;
-
-	char l_compat[ZFS_MAXPROPLEN];
-
-	boolean_t ret_nofiles = B_TRUE;
+	int sdirfd, sdir_err, ddirfd;
+	char *l_compat = NULL;
+	char *buf = NULL;
+	char *p, *file;
+	size_t clen;
+	boolean_t acc_features[SPA_FEATURES];
+	boolean_t any_nonempty = B_FALSE;
+	boolean_t has_empty = B_FALSE;
 	boolean_t ret_badfile = B_FALSE;
 	boolean_t ret_badtoken = B_FALSE;
 	boolean_t ret_warntoken = B_FALSE;
+	char err_badfile[ERRBUFLEN] = "";
+	char err_badtoken[ERRBUFLEN] = "";
+	char err_warntoken[ERRBUFLEN] = "";
+	zpool_compat_status_t ret;
 
 	/* special cases (unset), "" and "off" => enable all features */
 	if (compat == NULL || compat[0] == '\0' ||
@@ -5844,187 +6036,165 @@ zpool_load_compat(const char *compat, boolean_t *features, char *report,
 				features[i] = B_TRUE;
 		}
 		if (report != NULL)
-			strlcpy(report, "all features enabled", rlen);
+			(void) strlcpy(report, "all features enabled", rlen);
 		return (ZPOOL_COMPATIBILITY_OK);
 	}
 
 	/* Final special case "legacy" => disable all features */
 	if (strcmp(compat, ZPOOL_COMPAT_LEGACY) == 0) {
-		if (features != NULL)
+		if (features != NULL) {
 			for (uint_t i = 0; i < SPA_FEATURES; i++)
 				features[i] = B_FALSE;
+		}
 		if (report != NULL)
-			strlcpy(report, "all features disabled", rlen);
+			(void) strlcpy(report, "all features disabled", rlen);
 		return (ZPOOL_COMPATIBILITY_OK);
 	}
 
-	/*
-	 * Start with all true; will be ANDed with results from each file
-	 */
-	if (features != NULL)
+	/* Fail closed on error */
+	if (features != NULL) {
 		for (uint_t i = 0; i < SPA_FEATURES; i++)
-			features[i] = B_TRUE;
-
-	char err_badfile[ZFS_MAXPROPLEN] = "";
-	char err_badtoken[ZFS_MAXPROPLEN] = "";
-
-	/*
-	 * We ignore errors from the directory open()
-	 * as they're only needed if the filename is relative
-	 * which will be checked during the openat().
-	 */
-
-/* O_PATH safer than O_RDONLY if system allows it */
-#if defined(O_PATH)
-#define	ZC_DIR_FLAGS (O_DIRECTORY | O_CLOEXEC | O_PATH)
-#else
-#define	ZC_DIR_FLAGS (O_DIRECTORY | O_CLOEXEC | O_RDONLY)
-#endif
-
-	sdirfd = open(ZPOOL_SYSCONF_COMPAT_D, ZC_DIR_FLAGS);
-	ddirfd = open(ZPOOL_DATA_COMPAT_D, ZC_DIR_FLAGS);
-
-	(void) strlcpy(l_compat, compat, ZFS_MAXPROPLEN);
-
-	for (file = strtok_r(l_compat, ",", &ps);
-	    file != NULL;
-	    file = strtok_r(NULL, ",", &ps)) {
-
-		boolean_t l_features[SPA_FEATURES];
-
-		enum { Z_SYSCONF, Z_DATA } source;
-
-		/* try sysconfdir first, then datadir */
-		source = Z_SYSCONF;
-		if ((featfd = openat(sdirfd, file, O_RDONLY | O_CLOEXEC)) < 0) {
-			featfd = openat(ddirfd, file, O_RDONLY | O_CLOEXEC);
-			source = Z_DATA;
-		}
-
-		/* File readable and correct size? */
-		if (featfd < 0 ||
-		    fstat(featfd, &fs) < 0 ||
-		    fs.st_size < 1 ||
-		    fs.st_size > ZPOOL_COMPAT_MAXSIZE) {
-			(void) close(featfd);
-			strlcat(err_badfile, file, ZFS_MAXPROPLEN);
-			strlcat(err_badfile, " ", ZFS_MAXPROPLEN);
-			ret_badfile = B_TRUE;
-			continue;
-		}
-
-/* Prefault the file if system allows */
-#if defined(MAP_POPULATE)
-#define	ZC_MMAP_FLAGS (MAP_PRIVATE | MAP_POPULATE)
-#elif defined(MAP_PREFAULT_READ)
-#define	ZC_MMAP_FLAGS (MAP_PRIVATE | MAP_PREFAULT_READ)
-#else
-#define	ZC_MMAP_FLAGS (MAP_PRIVATE)
-#endif
-
-		/* private mmap() so we can strtok safely */
-		fc = (char *)mmap(NULL, fs.st_size, PROT_READ | PROT_WRITE,
-		    ZC_MMAP_FLAGS, featfd, 0);
-		(void) close(featfd);
-
-		/* need map ok, and last character == newline */
-		if (fc == MAP_FAILED || fc[fs.st_size - 1] != '\n') {
-			if (fc != MAP_FAILED)
-				(void) munmap((void *) fc, fs.st_size);
-			strlcat(err_badfile, file, ZFS_MAXPROPLEN);
-			strlcat(err_badfile, " ", ZFS_MAXPROPLEN);
-			ret_badfile = B_TRUE;
-			continue;
-		}
-
-		ret_nofiles = B_FALSE;
-
-		for (uint_t i = 0; i < SPA_FEATURES; i++)
-			l_features[i] = B_FALSE;
-
-		/* replace final newline with NULL to ensure string ends */
-		fc[fs.st_size - 1] = '\0';
-
-		for (line = strtok_r(fc, "\n", &ls);
-		    line != NULL;
-		    line = strtok_r(NULL, "\n", &ls)) {
-			/* discard comments */
-			char *r = strchr(line, '#');
-			if (r != NULL)
-				*r = '\0';
-
-			for (word = strtok_r(line, ", \t", &ws);
-			    word != NULL;
-			    word = strtok_r(NULL, ", \t", &ws)) {
-				/* Find matching feature name */
-				uint_t f;
-				for (f = 0; f < SPA_FEATURES; f++) {
-					zfeature_info_t *fi =
-					    &spa_feature_table[f];
-					if (strcmp(word, fi->fi_uname) == 0) {
-						l_features[f] = B_TRUE;
-						break;
-					}
-				}
-				if (f < SPA_FEATURES)
-					continue;
-
-				/* found an unrecognized word */
-				/* lightly sanitize it */
-				if (strlen(word) > 32)
-					word[32] = '\0';
-				for (char *c = word; *c != '\0'; c++)
-					if (!isprint(*c))
-						*c = '?';
-
-				strlcat(err_badtoken, word, ZFS_MAXPROPLEN);
-				strlcat(err_badtoken, " ", ZFS_MAXPROPLEN);
-				if (source == Z_SYSCONF)
-					ret_badtoken = B_TRUE;
-				else
-					ret_warntoken = B_TRUE;
-			}
-		}
-		(void) munmap((void *) fc, fs.st_size);
-
-		if (features != NULL)
-			for (uint_t i = 0; i < SPA_FEATURES; i++)
-				features[i] &= l_features[i];
+			features[i] = B_FALSE;
 	}
-	(void) close(sdirfd);
-	(void) close(ddirfd);
+
+	clen = strnlen(compat, ZFS_MAXPROPLEN);
+	if (clen >= ZFS_MAXPROPLEN) {
+		if (report != NULL) {
+			(void) strlcpy(report, "compatibility property "
+			    "exceeds maximum length", rlen);
+		}
+		return (ZPOOL_COMPATIBILITY_BADFILE);
+	}
+
+	l_compat = malloc(clen + 1);
+	buf = malloc(ZPOOL_COMPAT_MAXSIZE + 1);
+	if (l_compat == NULL || buf == NULL) {
+		free(l_compat);
+		free(buf);
+		if (report != NULL)
+			(void) strlcpy(report, "out of memory", rlen);
+		return (ZPOOL_COMPATIBILITY_BADFILE);
+	}
+	memcpy(l_compat, compat, clen + 1);
+
+	/*
+	 * Start with all true; will be ANDed with results from each file.
+	 * Only copied to caller's features[] on success (OK or WARNTOKEN).
+	 */
+	for (uint_t i = 0; i < SPA_FEATURES; i++)
+		acc_features[i] = B_TRUE;
+
+	/*
+	 * Errors from directory open() are handled per-file in
+	 * zpool_compat_open(), as they only affect relative filenames.
+	 */
+#if defined(O_PATH)
+#define	ZC_DIR_FLAGS	(O_DIRECTORY | O_CLOEXEC | O_PATH)
+#else
+#define	ZC_DIR_FLAGS	(O_DIRECTORY | O_CLOEXEC | O_RDONLY)
+#endif
+	sdirfd = open(ZPOOL_SYSCONF_COMPAT_D, ZC_DIR_FLAGS);
+	sdir_err = (sdirfd < 0) ? errno : 0;
+	ddirfd = open(ZPOOL_DATA_COMPAT_D, ZC_DIR_FLAGS);
+#undef ZC_DIR_FLAGS
+
+	p = l_compat;
+	while ((file = strsep(&p, ",")) != NULL) {
+		boolean_t l_features[SPA_FEATURES];
+		boolean_t is_data = B_FALSE;
+		int featfd;
+		ssize_t nread;
+
+		if (file[0] == '\0') {
+			has_empty = B_TRUE;
+			continue;
+		}
+		any_nonempty = B_TRUE;
+
+		featfd = zpool_compat_open(sdirfd, sdir_err, ddirfd, file,
+		    &is_data);
+		if (featfd < 0) {
+			zpool_compat_append_sanitized(err_badfile,
+			    sizeof (err_badfile), file, sizeof (err_badfile));
+			ret_badfile = B_TRUE;
+			continue;
+		}
+
+		nread = zpool_compat_read_file(featfd, buf,
+		    ZPOOL_COMPAT_MAXSIZE);
+		(void) close(featfd);
+		if (nread < 0) {
+			zpool_compat_append_sanitized(err_badfile,
+			    sizeof (err_badfile), file, sizeof (err_badfile));
+			ret_badfile = B_TRUE;
+			continue;
+		}
+
+		if (is_data) {
+			zpool_compat_parse_buf(buf, l_features, err_warntoken,
+			    sizeof (err_warntoken), &ret_warntoken);
+		} else {
+			zpool_compat_parse_buf(buf, l_features, err_badtoken,
+			    sizeof (err_badtoken), &ret_badtoken);
+		}
+
+		for (uint_t i = 0; i < SPA_FEATURES; i++)
+			acc_features[i] &= l_features[i];
+	}
+
+	if (sdirfd >= 0)
+		(void) close(sdirfd);
+	if (ddirfd >= 0)
+		(void) close(ddirfd);
+	free(l_compat);
+	free(buf);
+
+	if (!any_nonempty) {
+		if (report != NULL) {
+			(void) strlcpy(report,
+			    "no valid compatibility files specified", rlen);
+		}
+		return (ZPOOL_COMPATIBILITY_NOFILES);
+	}
+
+	if (has_empty) {
+		zpool_compat_append_sanitized(err_badfile,
+		    sizeof (err_badfile), "(empty)", sizeof (err_badfile));
+		ret_badfile = B_TRUE;
+	}
 
 	/* Return the most serious error */
 	if (ret_badfile) {
-		if (report != NULL)
-			snprintf(report, rlen, "could not read/"
+		if (report != NULL) {
+			(void) snprintf(report, rlen, "could not read/"
 			    "parse feature file(s): %s", err_badfile);
-		return (ZPOOL_COMPATIBILITY_BADFILE);
-	}
-	if (ret_nofiles) {
-		if (report != NULL)
-			strlcpy(report,
-			    "no valid compatibility files specified",
-			    rlen);
-		return (ZPOOL_COMPATIBILITY_NOFILES);
-	}
-	if (ret_badtoken) {
-		if (report != NULL)
-			snprintf(report, rlen, "invalid feature "
+		}
+		ret = ZPOOL_COMPATIBILITY_BADFILE;
+	} else if (ret_badtoken) {
+		if (report != NULL) {
+			(void) snprintf(report, rlen, "invalid feature "
 			    "name(s) in local compatibility files: %s",
 			    err_badtoken);
-		return (ZPOOL_COMPATIBILITY_BADTOKEN);
-	}
-	if (ret_warntoken) {
-		if (report != NULL)
-			snprintf(report, rlen, "unrecognized feature "
+		}
+		ret = ZPOOL_COMPATIBILITY_BADTOKEN;
+	} else if (ret_warntoken) {
+		if (report != NULL) {
+			(void) snprintf(report, rlen, "unrecognized feature "
 			    "name(s) in distribution compatibility files: %s",
-			    err_badtoken);
-		return (ZPOOL_COMPATIBILITY_WARNTOKEN);
+			    err_warntoken);
+		}
+		if (features != NULL)
+			memcpy(features, acc_features, sizeof (acc_features));
+		ret = ZPOOL_COMPATIBILITY_WARNTOKEN;
+	} else {
+		if (report != NULL)
+			(void) strlcpy(report, "compatibility set ok", rlen);
+		if (features != NULL)
+			memcpy(features, acc_features, sizeof (acc_features));
+		ret = ZPOOL_COMPATIBILITY_OK;
 	}
-	if (report != NULL)
-		strlcpy(report, "compatibility set ok", rlen);
-	return (ZPOOL_COMPATIBILITY_OK);
+
+	return (ret);
 }
 
 static int
