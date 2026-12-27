@@ -4503,10 +4503,16 @@ dmu_buf_replace_user(dmu_buf_t *db_fake, dmu_buf_user_t *old_user,
 
 	mutex_enter(&db->db_mtx);
 	dbuf_verify_user(db, DBVU_NOT_EVICTING);
-	if (db->db_user == old_user)
+	if (db->db_user == old_user) {
+		/*
+		 * dmu_buf_get_user() callers don't take db_mtx, so make sure
+		 * they can't see the new user before its initialization.
+		 */
+		membar_producer();
 		db->db_user = new_user;
-	else
+	} else {
 		old_user = db->db_user;
+	}
 	dbuf_verify_user(db, DBVU_NOT_EVICTING);
 	mutex_exit(&db->db_mtx);
 
