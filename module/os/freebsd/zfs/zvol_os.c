@@ -1222,6 +1222,8 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 		error = dmu_offset_next(zv->zv_objset, ZVOL_OBJ, hole, &noff);
 		zfs_rangelock_exit(lr);
 		rw_exit(&zv->zv_suspend_lock);
+		if (error == ESRCH)
+			error = SET_ERROR(ENXIO);
 		*off = noff;
 		break;
 	}
