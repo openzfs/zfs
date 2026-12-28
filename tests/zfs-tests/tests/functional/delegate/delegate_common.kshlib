@@ -1305,7 +1305,11 @@ function verify_fs_aedsx
 	user_run $user zfs set $perm=${modes[$n]} $fs
 	ret=$?
 	[[ $remount == true ]] && log_must zfs mount "$fs"
-	if [[ $ret -ne 0 || ${modes[$n]} != $(get_prop $perm $fs) ]]; then
+	# FreeBSD can set the property and still fail the remount.
+	# Keep the historical property check there. On Linux the
+	# unprivileged set must also succeed after the unmount.
+	if [[ $remount == true && $ret -ne 0 ]] ||
+	    [[ ${modes[$n]} != $(get_prop $perm $fs) ]]; then
 		return 1
 	fi
 
