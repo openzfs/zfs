@@ -1217,6 +1217,11 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 			error = SET_ERROR(EIO);
 			break;
 		}
+		if (noff >= zv->zv_volsize) {
+			rw_exit(&zv->zv_suspend_lock);
+			error = SET_ERROR(ENXIO);
+			break;
+		}
 		lr = zfs_rangelock_enter(&zv->zv_rangelock, 0, UINT64_MAX,
 		    RL_READER);
 		error = dmu_offset_next(zv->zv_objset, ZVOL_OBJ, hole, &noff);
