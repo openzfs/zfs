@@ -2354,6 +2354,48 @@ zil_itx_full_size(itx_t *itx)
 }
 
 /*
+ * Small sequential writes defer their data copy until commit.  When
+ * several fit in this log block, one read can supply the entire range.
+ * Take only complete records from the head of the commit list.  In
+ * particular, never cross a waiter or turn a write into a split record.
+ */
+static uint64_t
+zil_lwb_merge_writes(zilog_t *zilog, itx_t *itx, uint64_t space)
+{
+	lr_write_t *lr = (lr_write_t *)&itx->itx_lr;
+	list_t *list = &zilog->zl_itx_commit_list;
+	itx_t *next;
+	uint64_t dlen = zil_itx_data_size(itx);
+
+	ASSERT(MUTEX_HELD(&zilog->zl_issuer_lock));
+	while (dlen < space && (next = list_head(list)) != NULL) {
+		lr_write_t *n = (lr_write_t *)&next->itx_lr;
+		if (next->itx_lr.lrc_txtype != TX_WRITE ||
+		    next->itx_wr_state != WR_NEED_COPY || next->itx_sync ||
+		    next->itx_callback != NULL ||
+		    next->itx_lr.lrc_txg != itx->itx_lr.lrc_txg ||
+		    next->itx_private != itx->itx_private ||
+		    next->itx_gen != itx->itx_gen ||
+		    n->lr_foid != lr->lr_foid || n->lr_flags != 0 ||
+		    n->lr_offset != lr->lr_offset + lr->lr_length ||
+		    n->lr_length > space - lr->lr_length)
+			break;
+
+		/* The burst estimate included both headers and padding. */
+		lr->lr_length += n->lr_length;
+		uint64_t size = zil_itx_data_size(itx);
+		uint64_t saved = zil_itx_full_size(next) - (size - dlen);
+		zilog->zl_cur_left -= saved;
+		zilog->zl_cur_size -= saved;
+		dlen = size;
+		list_remove(list, next);
+		zil_itx_destroy(next, 0);
+	}
+
+	return (dlen);
+}
+
+/*
  * Estimate space needed in the lwb for the itx.  Allocate more lwbs or
  * split the itx as needed, but don't touch the actual transaction data.
  * Has to be called under zl_issuer_lock to call zil_lwb_write_close()
@@ -2427,6 +2469,11 @@ cont:
 	 * size (no data).
 	 */
 	ASSERT3U(reclen + MIN(dlen, sizeof (uint64_t)), <=, lwb_sp);
+
+	if (dlen != 0 && dlen < lwb_sp - reclen && !itx->itx_sync &&
+	    itx->itx_callback == NULL && lrw->lr_flags == 0 &&
+	    dmu_objset_type(zilog->zl_os) == DMU_OST_ZFS)
+		dlen = zil_lwb_merge_writes(zilog, itx, lwb_sp - reclen);
 
 	dnow = MIN(dlen, lwb_sp - reclen);
 	if (dlen > dnow) {
