@@ -44,12 +44,12 @@ log_assert "zfs unshare returns an error when run as a user"
 
 #  verify that the filesystem was shared initially
 log_must user_run root \
-    '. "$STF_SUITE/include/libtest.shlib"; is_shared "$TESTDIR/shared"'
+    '. "$STF_SUITE/include/libtest.shlib" && is_shared "$TESTDIR/shared"'
 
 log_mustnot zfs unshare $TESTPOOL/$TESTFS/shared
 
 # now verify that the above command didn't do anything
 log_must user_run root \
-    '. "$STF_SUITE/include/libtest.shlib"; is_shared "$TESTDIR/shared"'
+    '. "$STF_SUITE/include/libtest.shlib" && is_shared "$TESTDIR/shared"'
 
 log_pass "zfs unshare returns an error when run as a user"

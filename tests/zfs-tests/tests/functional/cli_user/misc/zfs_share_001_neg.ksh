@@ -42,12 +42,12 @@ fi
 log_assert "zfs share returns an error when run as a user"
 
 log_must user_run root \
-    '. "$STF_SUITE/include/libtest.shlib"; not_shared "$TESTDIR/unshared"'
+    '. "$STF_SUITE/include/libtest.shlib" && not_shared "$TESTDIR/unshared"'
 
 log_mustnot zfs share $TESTPOOL/$TESTFS/unshared
 
 # Now verify that the above command didn't actually do anything
 log_must user_run root \
-    '. "$STF_SUITE/include/libtest.shlib"; not_shared "$TESTDIR/unshared"'
+    '. "$STF_SUITE/include/libtest.shlib" && not_shared "$TESTDIR/unshared"'
 
 log_pass "zfs share returns an error when run as a user"
