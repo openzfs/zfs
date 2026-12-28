@@ -4891,9 +4891,10 @@ spa_ld_select_uberblock_done(spa_t *spa, uberblock_t *ub)
 	    spa->spa_last_ubsync_txg : spa_last_synced_txg(spa) + 1;
 	/*
 	 * ZIL claims stay relative to the loaded txg: log blocks born after
-	 * it were never committed, even if newer uberblocks are on disk.
+	 * it were never committed, even if newer uberblocks are on disk or
+	 * a rewind retry left spa_last_ubsync_txg above the loaded txg.
 	 */
-	spa->spa_claim_min_txg = spa->spa_first_txg;
+	spa->spa_claim_min_txg = spa_last_synced_txg(spa) + 1;
 	/*
 	 * An explicitly requested txg can be older than uberblocks still on
 	 * disk.  Those belong to the timeline this load discards, so the new

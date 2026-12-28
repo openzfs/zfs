@@ -1238,7 +1238,13 @@ zil_claim(dsl_pool_t *dp, dsl_dataset_t *ds, void *txarg)
 		    BP_GET_BIRTH(&zh->zh_log) < first_txg) {
 			(void) zil_parse(zilog, zil_clear_log_block,
 			    zil_noop_log_record, tx, first_txg, B_FALSE);
-		} else {
+		} else if (zh->zh_claim_txg != 0 ||
+		    BP_GET_BIRTH(&zh->zh_log) < first_txg) {
+			/*
+			 * zil_sync() can record a head block allocated after
+			 * the txg it syncs.  That block is free in the loaded
+			 * state, unless an earlier import claimed it.
+			 */
 			zio_free(zilog->zl_spa, tx->tx_txg, &zh->zh_log);
 		}
 		memset(zh, 0, sizeof (zil_header_t));

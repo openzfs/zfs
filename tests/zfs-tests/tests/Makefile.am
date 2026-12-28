@@ -1413,6 +1413,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_import/import_rewind_device_replaced.ksh \
 	functional/cli_root/zpool_import/import_rewind_dryrun_no_writes.ksh \
 	functional/cli_root/zpool_import/import_rewind_zil_claim.ksh \
+	functional/cli_root/zpool_import/import_rewind_zil_clear.ksh \
 	functional/cli_root/zpool_import/import_rewind_metadata_damaged.ksh \
 	functional/cli_root/zpool_import/import_stale_top_label.ksh \
 	functional/cli_root/zpool_import/setup.ksh \
