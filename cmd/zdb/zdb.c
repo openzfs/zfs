@@ -6470,6 +6470,7 @@ typedef struct zdb_cb {
 	hrtime_t	zcb_lastprint;
 	uint64_t	zcb_totalasize;
 	uint64_t	zcb_errors[256];
+	uint64_t	zcb_ddt_unreadable;
 	int		zcb_readfails;
 	int		zcb_haderrors;
 	spa_t		*zcb_spa;
@@ -6724,9 +6725,17 @@ zdb_count_block(zdb_cb_t *zcb, const blkptr_t *bp, dmu_object_type_t type)
 
 		/*
 		 * ddt_lookup() can fail when unique entries are pruned from
-		 * the DDT, or when the entry could not be read.
+		 * the DDT, or when the entry could not be read. In the second
+		 * case we can't know if we've seen this block before, so it is
+		 * counted as if it had no other references. Record that, since
+		 * the totals are then wrong.
 		 */
 		if (error != 0) {
+			if (error != ENOENT) {
+				zcb->zcb_haderrors = 1;
+				zcb->zcb_errors[error]++;
+				zcb->zcb_ddt_unreadable++;
+			}
 			ddt_exit(ddt);
 			goto ddt_done;
 		}
@@ -8233,6 +8242,14 @@ dump_block_stats(spa_t *spa)
 				    e, (u_longlong_t)zcb->zcb_errors[e]);
 			}
 		}
+	}
+
+	if (zcb->zcb_ddt_unreadable != 0) {
+		(void) fprintf(stderr, "\nzdb: the dedup table entry could not "
+		    "be read for %llu block pointers; they are counted as not "
+		    "deduplicated%s\n",
+		    (u_longlong_t)zcb->zcb_ddt_unreadable, dump_opt['L'] ? "" :
+		    ", and can be reported as claim errors or leaks");
 	}
 
 	/*
