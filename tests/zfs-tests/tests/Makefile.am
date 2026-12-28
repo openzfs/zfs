@@ -1960,6 +1960,7 @@ ZTS_SCRIPT_FILES = \
 	functional/fiemap/fiemap_nomerge.ksh \
 	functional/fiemap/fiemap_range.ksh \
 	functional/fiemap/fiemap_removal.ksh \
+	functional/fiemap/fiemap_removal_clone.ksh \
 	functional/fiemap/fiemap_sanity.ksh \
 	functional/fiemap/fiemap_shared.ksh \
 	functional/fiemap/fiemap_stress.ksh \
