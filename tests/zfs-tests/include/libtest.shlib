@@ -3026,6 +3026,29 @@ function get_num_cpus
 	fi
 }
 
+# Restrict a single-threaded process to the first CPU in its allowed list.
+function pin_to_single_cpu # pid
+{
+	typeset pid=$1 mask cpu
+	[[ $pid == [1-9]*([0-9]) ]] || return 1
+
+	if is_linux; then
+		mask=$(LC_ALL=C taskset -pc "$pid") || return 1
+	elif is_freebsd; then
+		mask=$(cpuset -g -p "$pid") || return 1
+	else
+		return 1
+	fi
+
+	cpu=$(echo "$mask" | awk -F '[:,-] *' 'NR == 1 {print $2}')
+	[[ $cpu == +([0-9]) ]] || return 1
+	if is_linux; then
+		taskset -pc "$cpu" "$pid"
+	else
+		cpuset -l "$cpu" -p "$pid"
+	fi
+}
+
 # Utility function to determine if a system has multiple cpus.
 function is_mp
 {
