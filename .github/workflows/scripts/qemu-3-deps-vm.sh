@@ -22,28 +22,28 @@ function alpine() {
 
   echo "##[group]Install Development Tools"
   sudo apk add \
-    acl alpine-sdk attr autoconf automake bash build-base clang22 coreutils \
-    cpio cryptsetup curl curl-dev dhcpcd diffutils eudev eudev-dev eudev-libs \
+    acl alpine-sdk attr autoconf automake bash build-base coreutils cpio \
+    cryptsetup curl curl-dev dhcpcd diffutils eudev eudev-dev eudev-libs \
     findutils fio gawk gdb gettext-dev git grep jq libaio libaio-dev \
     libcap-utils libcurl libtirpc-dev libtool libunwind libunwind-dev \
-    linux-headers linux-pam-dev linux-tools linux-stable linux-stable-dev \
-    lsscsi m4 make \
-    nfs-utils openssl-dev parted pax procps py3-cffi py3-distlib py3-packaging \
-    py3-setuptools python3 python3-dev qemu-guest-agent quota-tools rng-tools \
-    rsync samba samba-server sed strace sysstat tzdata util-linux \
-    util-linux-dev wget wipefs words xfsprogs xxhash zlib-dev pamtester@testing
+    linux-headers linux-pam-dev linux-tools linux-lts linux-lts-dev lsscsi \
+    m4 make nfs-utils openssl-dev parted pax procps py3-cffi py3-distlib \
+    py3-packaging py3-setuptools python3 python3-dev qemu-guest-agent \
+    quota-tools rng-tools rsync samba samba-server sed strace sysstat tzdata \
+    util-linux util-linux-dev wget wipefs words xfsprogs xxhash zlib-dev \
+    pamtester@testing
   echo "##[endgroup]"
 
   echo "##[group]Switch to eudev"
   sudo setup-devd udev
   echo "##[endgroup]"
 
-  echo "##[group]Boot the -stable kernel instead of -virt"
+  echo "##[group]Boot the -lts kernel instead of -virt"
   # -virt lacks CONFIG_SCSI_DEBUG, which several ZTS tests need.  Takes
   # effect on the next boot, after this step powers off.  Limine has a
   # static entry and no kernel hooks, so edit it.
-  sudo sed -i -e 's#/vmlinuz-virt#/vmlinuz-stable#' \
-    -e 's#/initramfs-virt#/initramfs-stable#' /boot/limine/limine.conf
+  sudo sed -i -e 's#/vmlinuz-virt#/vmlinuz-lts#' \
+    -e 's#/initramfs-virt#/initramfs-lts#' /boot/limine/limine.conf
   echo "##[endgroup]"
 
   echo "##[group]Install ksh93 from Source"
