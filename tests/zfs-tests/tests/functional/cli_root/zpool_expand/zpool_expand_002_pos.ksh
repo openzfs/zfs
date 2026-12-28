@@ -37,6 +37,11 @@
 # 4) Use zpool reopen to check the expandsize
 # 5) Use zpool online -e to online the vdevs
 # 6) Check that the pool size was expanded
+# 7) Create an anyraid pool, attach a file to it, and replace another file
+#    with a larger one
+# 8) Check that the pool size is unchanged and the new space is reported by
+#    expandsize, after zpool reopen and after an export and import
+# 9) Use zpool online -e and check that the pool size was expanded
 #
 
 verify_runnable "global"
@@ -45,16 +50,38 @@ function cleanup
 {
 	poolexists $TESTPOOL1 && destroy_pool $TESTPOOL1
 
-	for i in 1 2 3; do
+	for i in 1 2 3 4; do
 		[ -e ${TEMPFILE}.$i ] && log_must rm ${TEMPFILE}.$i
 	done
+}
+
+# Check that the size of $TESTPOOL1 is $1 and its expandsize is $2
+function check_sizes
+{
+	typeset size=$(get_pool_prop size $TESTPOOL1)
+	typeset expandsize=$(get_pool_prop expandsize $TESTPOOL1)
+
+	if [[ "$size" != "$1" || "$expandsize" != "$2" ]]; then
+		log_fail "pool $TESTPOOL1 has size $size and expandsize" \
+		    "$expandsize, expected $1 and $2"
+	fi
+}
+
+# Wait for the size of $TESTPOOL1 to grow past $1
+function wait_for_growth
+{
+	for i in {1..30}; do
+		[[ $(get_pool_prop size $TESTPOOL1) -gt $1 ]] && return
+		sleep 1
+	done
+	log_fail "pool $TESTPOOL1 did not grow past $1"
 }
 
 log_onexit cleanup
 
 log_assert "zpool can expand after zpool online -e zvol vdevs on vdev expansion"
 
-for type in " " mirror raidz draid:1s; do
+for type in " " mirror raidz draid:1s anymirror1; do
 	# Initialize the file devices and the pool
 	for i in 1 2 3; do
 		log_must truncate -s $org_size ${TEMPFILE}.$i
@@ -85,6 +112,10 @@ for type in " " mirror raidz draid:1s; do
 		typeset expected_zpool_expandsize=$(($exp_size-$org_size))
 	elif [[ $type == "draid:1s" ]]; then
 		typeset expected_zpool_expandsize=$((2*($exp_size-$org_size)))
+	elif [[ $type == "anymirror1" ]]; then
+		# Each file grows from 11 to 27 tiles, after its tile map,
+		# so the pool grows from 16 to 40 mirrored tiles.
+		typeset expected_zpool_expandsize=$((24*anyraid_tile_size))
 	else
 		typeset expected_zpool_expandsize=$((3*($exp_size-$org_size)))
 	fi
@@ -145,6 +176,19 @@ for type in " " mirror raidz draid:1s; do
 			    grep -q "(+${expansion_size})"  ||
 					log_fail "pool $TESTPOOL1 has not expanded " \
 					    "after zpool online -e"
+		elif [[ $type == "anymirror1" ]]; then
+			# How many tiles a file adds depends on where the
+			# ones in use are, but each file adds some.
+			typeset size_addition=$(zpool history -il $TESTPOOL1 \
+			    | grep "pool '$TESTPOOL1' size:" | \
+			    grep -c "vdev online")
+
+			if [[ $size_addition -ne 3 ]]; then
+				log_fail "pool $TESTPOOL1 has not expanded " \
+				    "after zpool online -e, " \
+				    "$size_addition/3 vdevs expanded"
+			fi
+			check_sizes $((prev_size+expected_zpool_expandsize)) "-"
 		else
 			typeset expansion_size=$((3*($exp_size-$org_size)))
 			zpool history -il $TESTPOOL1 | \
@@ -168,4 +212,39 @@ for type in " " mirror raidz draid:1s; do
 
 	log_must zpool destroy $TESTPOOL1
 done
+
+# Attaching a device to an anyraid vdev expands it even if autoexpand is off.
+# A device which is larger than the one it replaces must not expand it after
+# that, until it is onlined with -e.
+for i in 1 2 3; do
+	log_must truncate -s $org_size ${TEMPFILE}.$i
+done
+log_must truncate -s $exp_size ${TEMPFILE}.4
+
+log_must zpool create -o autoexpand=off $TESTPOOL1 anymirror1 \
+    $TEMPFILE.1 $TEMPFILE.2
+prev_size=$(get_pool_prop size $TESTPOOL1)
+log_must zpool attach -w $TESTPOOL1 anymirror1-0 $TEMPFILE.3
+wait_for_growth $prev_size
+prev_size=$(get_pool_prop size $TESTPOOL1)
+
+log_must zpool replace -w $TESTPOOL1 $TEMPFILE.1 $TEMPFILE.4
+log_must zpool reopen $TESTPOOL1
+expandsize=$(get_pool_prop expandsize $TESTPOOL1)
+if [[ "$expandsize" == "-" ]]; then
+	log_fail "pool $TESTPOOL1 did not detect any expandsize after an" \
+	    "attach, a replace with a larger file and a reopen"
+fi
+check_sizes $prev_size $expandsize
+
+log_must zpool export $TESTPOOL1
+log_must zpool import -d $(dirname $TEMPFILE) $TESTPOOL1
+check_sizes $prev_size $expandsize
+
+log_must zpool online -e $TESTPOOL1 $TEMPFILE.4
+wait_for_growth $prev_size
+check_sizes $((prev_size+expandsize)) "-"
+
+log_must zpool destroy $TESTPOOL1
+
 log_pass "zpool can expand after zpool online -e"

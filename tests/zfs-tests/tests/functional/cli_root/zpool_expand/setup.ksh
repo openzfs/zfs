@@ -17,6 +17,7 @@
 #
 
 . $STF_SUITE/include/libtest.shlib
+. $STF_SUITE/tests/functional/cli_root/zpool_expand/zpool_expand.cfg
 
 verify_runnable "global"
 
@@ -28,6 +29,11 @@ verify_runnable "global"
 if [[ $(linux_version) -lt $(linux_version "2.6.38") ]]; then
 	log_unsupported "Requires block device udev change events"
 fi
+
+# AnyRAID tiles are at least 16G by default.  Use smaller ones, so that
+# vdevs the size of the other types' can be used.
+log_must save_tunable ANYRAID_MIN_TILE_SIZE
+log_must set_tunable64 ANYRAID_MIN_TILE_SIZE $anyraid_tile_size
 
 zed_setup
 zed_start

@@ -23,4 +23,6 @@ verify_runnable "global"
 zed_stop
 zed_cleanup
 
+log_must restore_tunable ANYRAID_MIN_TILE_SIZE
+
 default_cleanup

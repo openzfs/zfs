@@ -96,7 +96,7 @@ log_onexit cleanup
 
 log_assert "zpool can be autoexpanded after set autoexpand=on on vdev expansion"
 
-for type in " " mirror raidz draid:1s; do
+for type in " " mirror raidz draid:1s anymirror1; do
 	log_note "Setting up loopback, scsi_debug, and file vdevs"
 	log_must truncate -s $org_size $FILE_LO
 	DEV1=$(losetup -f)
@@ -152,6 +152,12 @@ for type in " " mirror raidz draid:1s; do
 		exp_new_free=3977637338
 	elif [[ "$type" == "draid:1s" ]] then
 		exp_new_free=1946000384
+	elif [[ "$type" == "anymirror1" ]] ; then
+		# The 260M tile map of each device is not usable, so the
+		# usable part grows by more than the device does: from 11
+		# to 27 64M tiles per device, or 16 to 40 mirrored tiles.
+		exp_new_size=$(($prev_size * 40 / 16))
+		exp_new_free=2550003200
 	fi
 
 	wait_for_autoexpand $exp_new_size $exp_new_free
