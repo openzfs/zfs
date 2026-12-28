@@ -4453,10 +4453,6 @@ raidz_reflow_complete_sync(void *arg, dmu_tx_t *tx)
 	spa->spa_raidz_expand = NULL;
 	raidvd->vdev_rz_expanding = B_FALSE;
 
-	spa_async_request(spa, SPA_ASYNC_INITIALIZE_RESTART);
-	spa_async_request(spa, SPA_ASYNC_TRIM_RESTART);
-	spa_async_request(spa, SPA_ASYNC_AUTOTRIM_RESTART);
-
 	spa_notify_waiters(spa);
 
 	/*
@@ -5397,6 +5393,14 @@ spa_raidz_expand_thread(void *arg, zthr_t *zthr)
 		    raidz_reflow_complete_sync, spa,
 		    0, ZFS_SPACE_CHECK_NONE));
 		(void) vdev_online(spa, guid, ZFS_ONLINE_EXPAND, NULL);
+
+		/*
+		 * Restart what the expansion has stopped only now, since
+		 * the vdev_reopen() above makes the leaves look unwritable.
+		 */
+		spa_async_request(spa, SPA_ASYNC_INITIALIZE_RESTART);
+		spa_async_request(spa, SPA_ASYNC_TRIM_RESTART);
+		spa_async_request(spa, SPA_ASYNC_AUTOTRIM_RESTART);
 	} else {
 		/*
 		 * Wait for all copy zio's to complete and for all the
