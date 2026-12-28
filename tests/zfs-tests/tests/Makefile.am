@@ -2240,6 +2240,19 @@ ZTS_SCRIPT_FILES = \
 	functional/raidz/raidz_expand_013_pos.ksh \
 	functional/raidz/raidz_expand_bad_copy.ksh \
 	functional/raidz/raidz_expand_boundary_repair.ksh \
+	functional/raidz/raidz_expand_multi_001_pos.ksh \
+	functional/raidz/raidz_expand_multi_002_pos.ksh \
+	functional/raidz/raidz_expand_multi_003_neg.ksh \
+	functional/raidz/raidz_expand_multi_004_pos.ksh \
+	functional/raidz/raidz_expand_multi_005_pos.ksh \
+	functional/raidz/raidz_expand_multi_006_neg.ksh \
+	functional/raidz/raidz_expand_multi_007_pos.ksh \
+	functional/raidz/raidz_expand_multi_008_pos.ksh \
+	functional/raidz/raidz_expand_multi_009_pos.ksh \
+	functional/raidz/raidz_expand_multi_010_pos.ksh \
+	functional/raidz/raidz_expand_multi_011_pos.ksh \
+	functional/raidz/raidz_expand_multi_012_neg.ksh \
+	functional/raidz/raidz_expand_multi_013_pos.ksh \
 	functional/raidz/raidz_expand_rewrite.ksh \
 	functional/raidz/raidz_expand_scrub_repair.ksh \
 	functional/raidz/raidz_zinject.ksh \
