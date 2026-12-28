@@ -1459,10 +1459,17 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 	rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
 	error = brt_entry_lookup(spa, brtvd, &bre_search);
 	rw_exit(&brtvd->bv_mos_entries_lock);
-	if (error == 0)
+	/*
+	 * EINVAL is an entry whose integer size differs from the expected
+	 * one: brt_vdev_create() can activate the endian feature after it
+	 * was checked for this lookup.  The entry exists all the same.
+	 */
+	if (error == 0 || error == EINVAL) {
 		*cloned = B_TRUE;
-	else if (error == ENOENT)
 		error = 0;
+	} else if (error == ENOENT) {
+		error = 0;
+	}
 
 	return (error);
 }
