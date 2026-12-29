@@ -466,9 +466,17 @@ dsl_bookmark_create_sync_impl_snap(const char *bookmark, const char *snapshot,
 		    num_redact_snaps * sizeof (uint64_t);
 		if (bonuslen > dmu_bonus_max())
 			spill = B_TRUE;
+		/*
+		 * For a bonus length of 0, dnode_allocate() gives the dnode
+		 * three block pointers, and the third overlaps the spill block
+		 * pointer.  So a list that spills is allocated with a full
+		 * bonus buffer, which gives it one block pointer, and the
+		 * bonus buffer is emptied below.
+		 */
 		dbn->dbn_phys.zbm_redaction_obj = dmu_object_alloc(mos,
 		    DMU_OTN_UINT64_METADATA, SPA_OLD_MAXBLOCKSIZE,
-		    DMU_OTN_UINT64_METADATA, spill ? 0 : bonuslen, tx);
+		    DMU_OTN_UINT64_METADATA,
+		    spill ? dmu_bonus_max() : bonuslen, tx);
 		spa_feature_incr(dp->dp_spa,
 		    SPA_FEATURE_REDACTION_BOOKMARKS, tx);
 		if (spill) {
@@ -490,6 +498,14 @@ dsl_bookmark_create_sync_impl_snap(const char *bookmark, const char *snapshot,
 			dmu_buf_will_fill(db, tx, B_FALSE);
 			VERIFY0(dbuf_spill_set_blksz(db, P2ROUNDUP(bonuslen,
 			    SPA_MINBLOCKSIZE), B_TRUE, tx));
+			VERIFY0(dmu_set_bonus(local_rl->rl_bonus, 0, tx));
+#ifdef ZFS_DEBUG
+			{
+				dmu_object_info_t doi;
+				dmu_object_info_from_db(db, &doi);
+				ASSERT3U(doi.doi_nblkptr, ==, 1);
+			}
+#endif
 			local_rl->rl_phys = db->db_data;
 			local_rl->rl_dbuf = db;
 		}
