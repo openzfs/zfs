@@ -26,7 +26,8 @@ UNIT_TESTS = \
 	%D%/test_backtrace \
 	%D%/test_timer \
 	%D%/test_zfs_file \
-	%D%/test_indirect_mapping
+	%D%/test_indirect_mapping \
+	%D%/test_zio_crypt
 if BUILD_LINUX
 UNIT_TESTS += %D%/test_fmd_timer
 endif
@@ -190,6 +191,23 @@ nodist_%C%_test_indirect_mapping_SOURCES = \
 	%D%/test_indirect_mapping.c
 
 %C%_test_indirect_mapping_LDADD = \
+	libspl.la \
+	libunit.la
+
+
+%C%_test_zio_crypt_CFLAGS = $(AM_CFLAGS)
+
+nodist_%C%_test_zio_crypt_SOURCES = \
+	module/zfs/hkdf.c \
+	module/zfs/zio_crypt.c \
+	module/zfs/zio_crypt_os_icp.c
+
+%C%_test_zio_crypt_SOURCES = \
+	%D%/test_zio_crypt.c
+
+%C%_test_zio_crypt_LDADD = \
+	libicp.la \
+	libavl.la \
 	libspl.la \
 	libunit.la
 
