@@ -330,7 +330,8 @@ zfs_agent_dispatch(const char *class, const char *subclass, nvlist_t *nvl)
 	    strstr(class, "resource.fs.zfs.") != NULL ||
 	    strcmp(class, "sysevent.fs.zfs.vdev_remove") == 0 ||
 	    strcmp(class, "sysevent.fs.zfs.vdev_remove_dev") == 0 ||
-	    strcmp(class, "sysevent.fs.zfs.pool_destroy") == 0) {
+	    strcmp(class, "sysevent.fs.zfs.pool_destroy") == 0 ||
+	    strcmp(class, "sysevent.fs.zfs.pool_export") == 0) {
 		fmd_module_recv(fmd_module_hdl("zfs-diagnosis"), nvl, class);
 	}
 
