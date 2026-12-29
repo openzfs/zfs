@@ -832,6 +832,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zdb/zdb_encrypted.ksh \
 	functional/cli_root/zdb/zdb_encrypted_raw.ksh \
 	functional/cli_root/zdb/zdb_label_checksum.ksh \
+	functional/cli_root/zdb/zdb_log_spacemap_damaged.ksh \
 	functional/cli_root/zdb/zdb_file_layout_001.ksh \
 	functional/cli_root/zdb/zdb_file_layout_002.ksh \
 	functional/cli_root/zdb/zdb_file_layout_003.ksh \
