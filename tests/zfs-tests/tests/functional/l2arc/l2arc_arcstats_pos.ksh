@@ -17,6 +17,7 @@
 
 . $STF_SUITE/include/libtest.shlib
 . $STF_SUITE/tests/functional/l2arc/l2arc.cfg
+. $STF_SUITE/tests/functional/l2arc/l2arc.kshlib
 
 #
 # DESCRIPTION:
@@ -75,14 +76,27 @@ typeset l2_mru_init=$(kstat arcstats.l2_mru_asize)
 typeset l2_prefetch_init=$(kstat arcstats.l2_prefetch_asize)
 typeset l2_asize_init=$(kstat arcstats.l2_asize)
 
+typeset l2_rebuild_log_blk_start=$(kstat arcstats.l2_rebuild_log_blks)
+typeset l2_rebuild_lowmem_start=$(kstat arcstats.l2_rebuild_lowmem)
+typeset l2_rebuilds_start=$(l2arc_rebuilds_ended)
+wait_l2arc_rebuild_memory
 log_must zpool online $TESTPOOL $VDEV_CACHE
+wait_l2arc_rebuild $l2_rebuilds_start $l2_rebuild_lowmem_start \
+    $l2_rebuild_log_blk_start
 arcstat_quiescence_noecho l2_size
 log_must zpool export $TESTPOOL
 arcstat_quiescence_noecho l2_feeds
 
 log_must test $(kstat arcstats.l2_mfu_asize) -eq 0
 log_must test $(kstat arcstats.l2_mru_asize) -eq 0
+
+l2_rebuild_log_blk_start=$(kstat arcstats.l2_rebuild_log_blks)
+l2_rebuild_lowmem_start=$(kstat arcstats.l2_rebuild_lowmem)
+l2_rebuilds_start=$(l2arc_rebuilds_ended)
+wait_l2arc_rebuild_memory
 log_must zpool import -d $VDIR $TESTPOOL
+wait_l2arc_rebuild $l2_rebuilds_start $l2_rebuild_lowmem_start \
+    $l2_rebuild_log_blk_start
 arcstat_quiescence_noecho l2_size
 
 log_must fio $FIO_SCRIPTS/random_reads.fio

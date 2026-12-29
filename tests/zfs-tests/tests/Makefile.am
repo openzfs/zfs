@@ -389,6 +389,7 @@ ZTS_DATA_FILES = \
 	functional/inuse/inuse.cfg \
 	functional/io/io.cfg \
 	functional/l2arc/l2arc.cfg \
+	functional/l2arc/l2arc.kshlib \
 	functional/largest_pool/largest_pool.cfg \
 	functional/migration/migration.cfg \
 	functional/migration/migration.kshlib \
