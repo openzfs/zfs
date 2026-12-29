@@ -581,9 +581,13 @@ zvol_replay_write(void *arg1, void *arg2, boolean_t byteswap)
 	 * write's data only in the block of the TX_WRITE that caused it.  So
 	 * later writes in the block can be replayed even if their own records
 	 * are lost, which a block device allows.
+	 *
+	 * The logged block can be larger than the blocks of the zvol, see
+	 * dbuf_read_done().  Only its first part is valid.
 	 */
 	if (lr->lr_common.lrc_reclen == sizeof (lr_write_t)) {
-		uint64_t blocksize = BP_GET_LSIZE(&lr->lr_blkptr);
+		uint64_t blocksize = MIN(BP_GET_LSIZE(&lr->lr_blkptr),
+		    zv->zv_volblocksize);
 		if (length < blocksize) {
 			offset -= offset % blocksize;
 			length = blocksize;
