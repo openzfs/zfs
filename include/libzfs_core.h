@@ -158,6 +158,8 @@ _LIBZFS_CORE_H int lzc_ddt_prune(const char *, zpool_ddt_prune_unit_t,
     uint64_t);
 
 _LIBZFS_CORE_H int lzc_wait_inject(uint64_t *state, hrtime_t timeout);
+_LIBZFS_CORE_H int lzc_dataset_rewrite(const char *, nvlist_t *,
+    nvlist_t **);
 
 #ifdef	__cplusplus
 }
