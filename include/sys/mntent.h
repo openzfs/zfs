@@ -43,6 +43,7 @@
 #define	MNTOPT_FSCONTEXT "fscontext"	/* selinux fscontext */
 #define	MNTOPT_DEFCONTEXT "defcontext"	/* selinux defcontext */
 #define	MNTOPT_ROOTCONTEXT "rootcontext" /* selinux rootcontext */
+#define	MNTOPT_SECLABEL	"seclabel"	/* selinux labels supported */
 #define	MNTOPT_DEFAULTS	"defaults"	/* defaults */
 #define	MNTOPT_DEVICES	"dev"		/* device-special allowed */
 #define	MNTOPT_NODEVICES "nodev"	/* device-special disallowed */

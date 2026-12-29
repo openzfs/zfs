@@ -25,7 +25,8 @@
 #
 # STRATEGY:
 # 1. Prepare a filesystem and a snapshot
-# 2. Verify we can (re)mount the dataset readonly/read-write
+# 2. Verify we can (re)mount the dataset readonly/read-write, naming it and
+#    its mountpoint, or on Linux the mountpoint alone
 # 3. Verify we can mount the snapshot and it's mounted readonly
 # 4. Verify we can't remount it read-write
 # 5. Verify we can remount a dataset readonly and unmount it with
@@ -71,6 +72,15 @@ mount_is_rw $MNTPFS
 mount_has_rw_option $MNTPFS
 
 if is_linux; then
+	# The same with the mountpoint alone. mount(8) then passes back the
+	# options that the kernel shows for it, such as SELinux's seclabel.
+	log_must remount_ro $MNTPFS
+	mount_is_ro $MNTPFS
+	mount_has_ro_option $MNTPFS
+	log_must remount_rw $MNTPFS
+	mount_is_rw $MNTPFS
+	mount_has_rw_option $MNTPFS
+
 	# 3. Verify we can (re)mount the snapshot readonly
 	log_must mount_default $TESTSNAP $MNTPSNAP
 	mount_is_ro $MNTPSNAP

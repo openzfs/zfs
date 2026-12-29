@@ -103,6 +103,11 @@ static const option_map_t option_map[] = {
 	{ MNTOPT_FSCONTEXT,	MS_COMMENT,	ZS_COMMENT	},
 	{ MNTOPT_DEFCONTEXT,	MS_COMMENT,	ZS_COMMENT	},
 	{ MNTOPT_ROOTCONTEXT,	MS_COMMENT,	ZS_COMMENT	},
+	/*
+	 * SELinux shows this for a mounted filesystem, and mount(8) passes
+	 * it back when remounting by mount point alone.
+	 */
+	{ MNTOPT_SECLABEL,	MS_COMMENT,	ZS_COMMENT	},
 #ifdef MS_I_VERSION
 	{ MNTOPT_IVERSION,	MS_I_VERSION,	ZS_COMMENT	},
 #endif
