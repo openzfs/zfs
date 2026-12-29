@@ -874,6 +874,16 @@ dsl_pool_sync(dsl_pool_t *dp, uint64_t txg)
 		ASSERT3U(spa_sync_pass(dp->dp_spa), ==, 1);
 		while ((dst = txg_list_remove(&dp->dp_sync_tasks, txg)) != NULL)
 			dsl_sync_task_sync(dst, tx);
+
+		/*
+		 * The checks of the sync tasks may have claimed space with
+		 * dsl_dir_willuse_space(), dirtying the dirs.  The space is
+		 * already charged by now, or will not be if the task failed,
+		 * which may leave nothing else dirty for another pass.
+		 * Release the claims and the holds right now.
+		 */
+		while ((dd = txg_list_remove(&dp->dp_dirty_dirs, txg)) != NULL)
+			dsl_dir_sync(dd, tx);
 	}
 
 	dmu_tx_commit(tx);
