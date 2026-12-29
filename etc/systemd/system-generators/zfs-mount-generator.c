@@ -74,6 +74,7 @@ static int destdir_fd = -1;
 
 static void *known_pools = NULL; /* tsearch() of C strings */
 static void *noauto_files = NULL; /* tsearch() of C strings */
+static void *encroot_users = NULL; /* tsearch() of C strings */
 
 
 static char *
@@ -142,6 +143,54 @@ strendswith(const char *what, const char *suff)
 
 	return ((what_l >= suff_l) &&
 	    (strcmp(what + what_l - suff_l, suff) == 0));
+}
+
+/*
+ * Return the tab-separated field number nr of line and set *len to its
+ * length, or NULL if the line has fewer fields, mimicking strtok_r().
+ */
+static const char *
+line_field(const char *line, unsigned int nr, size_t *len)
+{
+	const char *p = line;
+
+	for (;;) {
+		p += strspn(p, "\t");
+		if (*p == '\0')
+			return (NULL);
+
+		const char *end = p + strcspn(p, "\t");
+		if (nr-- == 0) {
+			*len = end - p;
+			return (p);
+		}
+		p = end;
+	}
+}
+
+/*
+ * Record encroot as an encryption root used by a dataset that is not
+ * ignored.  Returns false on out-of-memory.
+ */
+static bool
+encroot_user_add(const char *encroot, size_t len)
+{
+	char *name = strndup(encroot, len);
+
+	if (name == NULL)
+		return (false);
+
+	if (tfind(name, &encroot_users, STRCMP) != NULL) {
+		free(name);
+		return (true);
+	}
+
+	if (tsearch(name, &encroot_users, STRCMP) == NULL) {
+		free(name);
+		return (false);
+	}
+
+	return (true);
 }
 
 /* Assumes already-simplified path, doesn't modify input */
@@ -277,7 +326,9 @@ line_worker(char *line, const char *cachefile)
 		if (keyloadunit == NULL)
 			goto err;
 
-		if (strcmp(dataset, p_encroot) == 0) {
+		if (strcmp(dataset, p_encroot) == 0 &&
+		    (strcmp(p_systemd_ignore, "on") != 0 ||
+		    tfind(p_encroot, &encroot_users, STRCMP) != NULL)) {
 			const char *keymountdep = NULL;
 			bool is_prompt = false;
 			bool need_network = false;
@@ -876,6 +927,8 @@ main(int argc, char **argv)
 		const char *fname;
 		struct line *next;
 	} *lines_canmount_not_on = NULL;
+	struct line *lines_canmount_on = NULL;
+	struct line *lines_canmount_on_tail = NULL;
 
 	int ret = 0;
 	struct dirent *cachent;
@@ -906,25 +959,56 @@ main(int argc, char **argv)
 			canmount += strspn(canmount, "\t");
 			bool canmount_on = strncmp(canmount, "on", 2) == 0;
 
-			if (canmount_on)
-				ret |= line_worker(line, cachent->d_name);
-			else {
-				if (filename == NULL)
-					filename =
-					    strdup(cachent->d_name) ?: "(?)";
+			/*
+			 * Record encryption roots used by datasets that are
+			 * not ignored before generating any units.
+			 */
+			size_t encroot_len = 0;
+			const char *encroot =
+			    line_field(line, 10, &encroot_len);
+			if (encroot != NULL &&
+			    !(encroot_len == 1 && encroot[0] == '-')) {
+				size_t ignore_len = 0;
+				const char *ignore =
+				    line_field(line, 19, &ignore_len);
+				bool not_ignored = ignore == NULL ||
+				    (ignore_len == 1 && ignore[0] == '-') ||
+				    (ignore_len == 3 &&
+				    strncmp(ignore, "off", 3) == 0);
 
-				struct line *l = calloc(1, sizeof (*l));
-				char *nl = strdup(line);
-				if (l == NULL || nl == NULL) {
+				if (not_ignored &&
+				    !encroot_user_add(encroot, encroot_len)) {
 					fprintf(stderr, PROGNAME "[%d]: "
 					    "out of memory for \"%s\" in %s\n",
 					    getpid(), line, cachent->d_name);
-					free(l);
-					free(nl);
-					continue;
+					ret = 1;
 				}
-				l->line = nl;
-				l->fname = filename;
+			}
+
+			if (filename == NULL)
+				filename =
+				    strdup(cachent->d_name) ?: "(?)";
+
+			struct line *l = calloc(1, sizeof (*l));
+			char *nl = strdup(line);
+			if (l == NULL || nl == NULL) {
+				fprintf(stderr, PROGNAME "[%d]: "
+				    "out of memory for \"%s\" in %s\n",
+				    getpid(), line, cachent->d_name);
+				free(l);
+				free(nl);
+				ret = 1;
+				continue;
+			}
+			l->line = nl;
+			l->fname = filename;
+			if (canmount_on) {
+				if (lines_canmount_on_tail)
+					lines_canmount_on_tail->next = l;
+				else
+					lines_canmount_on = l;
+				lines_canmount_on_tail = l;
+			} else {
 				l->next = lines_canmount_not_on;
 				lines_canmount_not_on = l;
 			}
@@ -933,6 +1017,17 @@ main(int argc, char **argv)
 		fclose(cachefile);
 	}
 	free(line);
+
+	while (lines_canmount_on) {
+		struct line *l = lines_canmount_on;
+		lines_canmount_on = l->next;
+
+		ret |= line_worker(l->line, l->fname);
+		if (FREE_STATICS) {
+			free(l->line);
+			free(l);
+		}
+	}
 
 	while (lines_canmount_not_on) {
 		struct line *l = lines_canmount_not_on;
@@ -998,6 +1093,7 @@ main(int argc, char **argv)
 
 	if (FREE_STATICS) {
 		closedir(fslist_dir);
+		tdestroy(encroot_users, free);
 		tdestroy(noauto_files, free);
 		tdestroy(known_pools, free);
 		regfree(&uri_regex);
