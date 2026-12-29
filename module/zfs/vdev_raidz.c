@@ -2531,6 +2531,8 @@ vdev_raidz_child_done(zio_t *zio)
 
 	ASSERT3P(rc->rc_abd, !=, NULL);
 	rc->rc_error = zio->io_error;
+	rc->rc_stale_cksum = (zio->io_error == ECKSUM &&
+	    (zio->io_post & ZIO_POST_STALE_CKSUM));
 	rc->rc_tried = 1;
 	rc->rc_skipped = 0;
 }
@@ -3929,14 +3931,17 @@ vdev_raidz_io_done_reconstruct_known_missing(zio_t *zio, raidz_map_t *rm,
 		 * vdev determined that not all of its children have an
 		 * identical copy of the data, then clear the error so the
 		 * column is treated like any other read and force a repair
-		 * to correct the damage.
+		 * to correct the damage.  If the copies only differ because
+		 * the DTL says some children lack this txg, nothing is
+		 * damaged: only repair those children.
 		 */
 		if (rc->rc_error == ECKSUM) {
 			ASSERT(zio->io_flags &
 			    (ZIO_FLAG_SCRUB | ZIO_FLAG_IO_RETRY));
-			vdev_raidz_checksum_error(zio, rc, rc->rc_abd);
+			if (!rc->rc_stale_cksum)
+				vdev_raidz_checksum_error(zio, rc, rc->rc_abd);
 			rc->rc_force_repair = 1;
-			rc->rc_repair_stale_only = 0;
+			rc->rc_repair_stale_only = rc->rc_stale_cksum;
 			rc->rc_error = 0;
 		}
 
@@ -4089,6 +4094,8 @@ vdev_raidz_io_done(zio_t *zio)
 					raidz_col_t *prc =
 					    &rm->rm_phys_col[rc->rc_devidx];
 					rc->rc_error = prc->rc_error;
+					rc->rc_stale_cksum =
+					    prc->rc_stale_cksum;
 					rc->rc_tried = prc->rc_tried;
 					rc->rc_skipped = prc->rc_skipped;
 					if (c >= rr->rr_firstdatacol) {
