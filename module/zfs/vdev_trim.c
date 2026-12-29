@@ -137,6 +137,15 @@ static unsigned int zfs_trim_queue_limit = 10;
 static unsigned int zfs_trim_txg_batch = 32;
 
 /*
+ * TRIM the free space of leaf vdevs added by pool creation, vdev addition
+ * or attach.  Devices are often written before they get to a pool, by
+ * burn-in tests or a previous use, and without TRIM their FTL keeps that
+ * stale data mapped until it is overwritten.  Unlike autotrim, it costs
+ * nothing later.  Explicit TRIM and initialize requests take precedence.
+ */
+static unsigned int zfs_trim_on_add = 1;
+
+/*
  * The trim_args are a control structure which describe how a leaf vdev
  * should be trimmed.  The core elements are the vdev, the metaslab being
  * trimmed and a range tree containing the extents to TRIM.  All provided
@@ -155,7 +164,8 @@ typedef struct trim_args {
 	enum trim_flag	trim_flags;		/* TRIM flags (secure) */
 
 	/*
-	 * These fields are updated by vdev_trim_ranges().
+	 * These fields are initialized by the caller and updated by
+	 * vdev_trim_ranges().  They limit the rate of a manual TRIM.
 	 */
 	hrtime_t	trim_start_time;	/* Start time */
 	uint64_t	trim_bytes_done;	/* Bytes trimmed */
@@ -223,10 +233,16 @@ vdev_trim_zap_update_sync(void *arg, dmu_tx_t *tx)
 	uint64_t txg = dmu_tx_get_txg(tx);
 	kmem_free(arg, sizeof (uint64_t));
 
+	/*
+	 * During RAIDZ expansion only a TRIM deferred until its completion
+	 * is recorded, for vdev_trim_restart() to start it.
+	 */
 	vdev_t *vd = spa_lookup_by_guid(tx->tx_pool->dp_spa, guid, B_FALSE);
 	if (vd == NULL || vd->vdev_top->vdev_removing ||
-	    !vdev_is_concrete(vd) || vd->vdev_top->vdev_rz_expanding)
+	    !vdev_is_concrete(vd) ||
+	    (vd->vdev_top->vdev_rz_expanding && !vd->vdev_trim_deferred))
 		return;
+	vd->vdev_trim_deferred = B_FALSE;
 
 	uint64_t last_offset = vd->vdev_trim_offset[txg & TXG_MASK];
 	vd->vdev_trim_offset[txg & TXG_MASK] = 0;
@@ -286,6 +302,9 @@ vdev_trim_zap_update_sync(void *arg, dmu_tx_t *tx)
 	VERIFY0(zap_update(mos, vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_SECURE,
 	    sizeof (secure), 1, &secure, tx));
 
+	uint64_t implicit = vd->vdev_trim_implicit;
+	VERIFY0(zap_update(mos, vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_IMPLICIT,
+	    sizeof (implicit), 1, &implicit, tx));
 
 	uint64_t trim_state = vd->vdev_trim_state;
 	VERIFY0(zap_update(mos, vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_STATE,
@@ -607,9 +626,6 @@ vdev_trim_ranges(trim_args_t *ta)
 	spa_t *spa = vd->vdev_spa;
 	int error = 0;
 
-	ta->trim_start_time = gethrtime();
-	ta->trim_bytes_done = 0;
-
 	for (zfs_range_seg_t *rs = zfs_btree_first(t, &idx); rs != NULL;
 	    rs = zfs_btree_next(t, &idx, &idx)) {
 		uint64_t size = zfs_rs_get_end(rs, ta->trim_tree) -
@@ -928,6 +944,14 @@ vdev_trim_thread(void *arg)
 	ta.trim_flags = 0;
 
 	/*
+	 * Limit the rate of the whole TRIM rather than of each metaslab.
+	 * The first range of each would be issued without a limit otherwise,
+	 * and that may be all of its free space.
+	 */
+	ta.trim_start_time = gethrtime();
+	ta.trim_bytes_done = 0;
+
+	/*
 	 * When a secure TRIM has been requested infer that the intent
 	 * is that everything must be trimmed.  Override the default
 	 * minimum TRIM size to prevent ranges from being skipped.
@@ -1194,29 +1218,47 @@ vdev_trim_restart(vdev_t *vd)
 
 	if (vd->vdev_leaf_zap != 0) {
 		mutex_enter(&vd->vdev_trim_lock);
-		uint64_t trim_state = VDEV_TRIM_NONE;
-		int err = zap_lookup(vd->vdev_spa->spa_meta_objset,
-		    vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_STATE,
-		    sizeof (trim_state), 1, &trim_state);
-		ASSERT(err == 0 || err == ENOENT);
-		vd->vdev_trim_state = trim_state;
 
-		uint64_t timestamp = 0;
-		err = zap_lookup(vd->vdev_spa->spa_meta_objset,
-		    vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_ACTION_TIME,
-		    sizeof (timestamp), 1, &timestamp);
-		ASSERT(err == 0 || err == ENOENT);
-		vd->vdev_trim_action_time = timestamp;
+		/*
+		 * A TRIM deferred by vdev_trim_new() may not be in the ZAP
+		 * yet, so keep its state in memory.  vdev_trim_thread()
+		 * loads the rest once it is synced.
+		 */
+		boolean_t deferred = vd->vdev_trim_deferred;
+		if (!deferred) {
+			uint64_t trim_state = VDEV_TRIM_NONE;
+			int err = zap_lookup(vd->vdev_spa->spa_meta_objset,
+			    vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_STATE,
+			    sizeof (trim_state), 1, &trim_state);
+			ASSERT(err == 0 || err == ENOENT);
+			vd->vdev_trim_state = trim_state;
+
+			uint64_t timestamp = 0;
+			err = zap_lookup(vd->vdev_spa->spa_meta_objset,
+			    vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_ACTION_TIME,
+			    sizeof (timestamp), 1, &timestamp);
+			ASSERT(err == 0 || err == ENOENT);
+			vd->vdev_trim_action_time = timestamp;
+
+			uint64_t implicit = 0;
+			err = zap_lookup(vd->vdev_spa->spa_meta_objset,
+			    vd->vdev_leaf_zap, VDEV_LEAF_ZAP_TRIM_IMPLICIT,
+			    sizeof (implicit), 1, &implicit);
+			ASSERT(err == 0 || err == ENOENT);
+			vd->vdev_trim_implicit = (implicit != 0);
+		}
 
 		if ((vd->vdev_trim_state == VDEV_TRIM_SUSPENDED ||
 		    vd->vdev_offline) && !vd->vdev_top->vdev_rz_expanding) {
 			/* load progress for reporting, but don't resume */
-			VERIFY0(vdev_trim_load(vd));
+			if (!deferred)
+				VERIFY0(vdev_trim_load(vd));
 		} else if (vd->vdev_trim_state == VDEV_TRIM_ACTIVE &&
 		    vdev_writeable(vd) && !vd->vdev_top->vdev_removing &&
 		    !vd->vdev_top->vdev_rz_expanding &&
 		    vd->vdev_trim_thread == NULL) {
-			VERIFY0(vdev_trim_load(vd));
+			if (!deferred)
+				VERIFY0(vdev_trim_load(vd));
 			vdev_trim(vd, vd->vdev_trim_rate,
 			    vd->vdev_trim_partial, vd->vdev_trim_secure);
 		}
@@ -1227,6 +1269,108 @@ vdev_trim_restart(vdev_t *vd)
 	for (uint64_t i = 0; i < vd->vdev_children; i++) {
 		vdev_trim_restart(vd->vdev_child[i]);
 	}
+}
+
+static void
+vdev_trim_new_impl(vdev_t *vd)
+{
+	if (!vd->vdev_ops->vdev_op_leaf) {
+		for (uint64_t i = 0; i < vd->vdev_children; i++)
+			vdev_trim_new_impl(vd->vdev_child[i]);
+		return;
+	}
+
+	if (!vdev_is_concrete(vd) || !vd->vdev_has_trim ||
+	    vd->vdev_leaf_zap == 0)
+		return;
+
+	mutex_enter(&vd->vdev_trim_lock);
+	if (vd->vdev_trim_thread == NULL && !vd->vdev_detached &&
+	    vdev_writeable(vd) && !vd->vdev_top->vdev_removing &&
+	    vd->vdev_trim_state != VDEV_TRIM_ACTIVE &&
+	    vd->vdev_trim_state != VDEV_TRIM_SUSPENDED &&
+	    vd->vdev_initialize_state == VDEV_INITIALIZE_NONE) {
+		vd->vdev_trim_implicit = B_TRUE;
+		if (vd->vdev_top->vdev_rz_expanding) {
+			/*
+			 * TRIM can't run during RAIDZ expansion.  Leave it
+			 * active, so that vdev_trim_restart() starts it once
+			 * the expansion completes.  The expansion can only
+			 * complete after it is marked, since that is under
+			 * the lock vdev_trim_restart() takes too.
+			 */
+			vd->vdev_trim_deferred = B_TRUE;
+			vdev_trim_change_state(vd, VDEV_TRIM_ACTIVE, 0,
+			    B_FALSE, B_FALSE);
+		} else {
+			vdev_trim(vd, 0, B_FALSE, B_FALSE);
+		}
+	}
+	mutex_exit(&vd->vdev_trim_lock);
+}
+
+/*
+ * Start an implicit full TRIM of the leaves under the newly added vdev.
+ * The top-level vdev must already have its metaslabs.
+ */
+void
+vdev_trim_new(vdev_t *vd)
+{
+	ASSERT(spa_namespace_held());
+	ASSERT(!spa_config_held(vd->vdev_spa, SCL_ALL, RW_WRITER));
+
+	if (zfs_trim_on_add == 0 || !spa_writeable(vd->vdev_spa))
+		return;
+
+	/*
+	 * RAIDZ expansion reflows the data into a wider stripe, leaving stale
+	 * copies in what becomes free space on the old disks too.  Autotrim
+	 * never sees it, since there are no frees, so TRIM the whole vdev.
+	 */
+	if (vd->vdev_top != NULL && vd->vdev_top->vdev_rz_expanding)
+		vd = vd->vdev_top;
+
+	vdev_trim_new_impl(vd);
+}
+
+/*
+ * Make way for a TRIM requested by the user: cancel an implicit TRIM, or
+ * wait for its thread to exit if it has just completed.
+ */
+void
+vdev_trim_implicit_stop(vdev_t *vd)
+{
+	ASSERT(MUTEX_HELD(&vd->vdev_trim_lock));
+
+	if (!vd->vdev_trim_implicit)
+		return;
+	if (vd->vdev_trim_state == VDEV_TRIM_ACTIVE ||
+	    vd->vdev_trim_state == VDEV_TRIM_SUSPENDED)
+		vdev_trim_stop(vd, VDEV_TRIM_CANCELED, NULL);
+	else
+		vdev_trim_stop_wait_impl(vd);
+}
+
+/*
+ * Called before an initialize starts, which a TRIM running in parallel
+ * would partially undo.  Cancel an implicit TRIM, but refuse to override
+ * one requested by the user.
+ */
+int
+vdev_trim_yield(vdev_t *vd)
+{
+	int error = 0;
+
+	mutex_enter(&vd->vdev_trim_lock);
+	if (vd->vdev_trim_state == VDEV_TRIM_ACTIVE ||
+	    vd->vdev_trim_state == VDEV_TRIM_SUSPENDED) {
+		if (vd->vdev_trim_implicit)
+			vdev_trim_stop(vd, VDEV_TRIM_CANCELED, NULL);
+		else
+			error = SET_ERROR(EBUSY);
+	}
+	mutex_exit(&vd->vdev_trim_lock);
+	return (error);
 }
 
 /*
@@ -1649,6 +1793,8 @@ vdev_trim_l2arc_thread(void *arg)
 	ta.trim_extent_bytes_max = zfs_trim_extent_bytes_max;
 	ta.trim_extent_bytes_min = SPA_MINBLOCKSIZE;
 	ta.trim_flags = 0;
+	ta.trim_start_time = gethrtime();
+	ta.trim_bytes_done = 0;
 
 	physical_rs.rs_start = vd->vdev_trim_bytes_done = 0;
 	physical_rs.rs_end = vd->vdev_trim_bytes_est =
@@ -1839,3 +1985,6 @@ ZFS_MODULE_PARAM(zfs_trim, zfs_trim_, txg_batch, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_trim, zfs_trim_, queue_limit, UINT, ZMOD_RW,
 	"Max queued TRIMs outstanding per leaf vdev");
+
+ZFS_MODULE_PARAM(zfs_trim, zfs_trim_, on_add, UINT, ZMOD_RW,
+	"TRIM free space of newly added leaf vdevs");

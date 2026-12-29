@@ -65,7 +65,12 @@ function custom_cleanup
 	    log_must set_zfs_txg_timeout $ZFS_TXG_TIMEOUT
 	log_must set_tunable32 SCAN_SUSPEND_PROGRESS 0
 	cleanup
+	log_must set_tunable32 TRIM_ON_ADD $trim_on_add
 }
+
+# TRIM discards the freed blocks a rewind needs.
+typeset trim_on_add=$(get_tunable TRIM_ON_ADD)
+log_must set_tunable32 TRIM_ON_ADD 0
 
 log_onexit custom_cleanup
 

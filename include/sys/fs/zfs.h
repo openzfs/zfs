@@ -1112,6 +1112,8 @@ typedef struct zpool_load_policy {
 	"org.zfsonlinux:vdev_trim_partial"
 #define	VDEV_LEAF_ZAP_TRIM_SECURE	\
 	"org.zfsonlinux:vdev_trim_secure"
+#define	VDEV_LEAF_ZAP_TRIM_IMPLICIT	\
+	"org.openzfs:vdev_trim_implicit"
 
 /*
  * This is needed in userland to report the minimum necessary device size.

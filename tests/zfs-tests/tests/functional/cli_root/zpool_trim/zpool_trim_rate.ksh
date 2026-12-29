@@ -28,6 +28,8 @@
 #	2. Manually TRIM the pool with rate limiting.
 #	3. Verify the TRIM can be suspended.
 #	4. Restart the TRIM and verify the rate is preserved.
+#	5. Verify that the rate is also limited when each metaslab is
+#	   trimmed by a single TRIM I/O.
 #
 # NOTE: Rate limiting caps the maximum trim rate; a busy system can trim
 # more slowly. Check the minimum elapsed time to reach a given progress,
@@ -43,7 +45,11 @@ function cleanup
 	if [[ -d "$TESTDIR" ]]; then
 		rm -rf "$TESTDIR"
 	fi
+
+	log_must set_tunable64 TRIM_EXTENT_BYTES_MAX $trim_extent_bytes_max
 }
+
+typeset trim_extent_bytes_max=$(get_tunable TRIM_EXTENT_BYTES_MAX)
 log_onexit cleanup
 
 function trim_to_progress # target rate [resume]
@@ -104,5 +110,20 @@ trim_to_progress 20 200 resume
 # Increase the rate and finally allow trimming at the maximum rate.
 trim_to_progress 50 600
 trim_to_progress 100 1048576
+
+#
+# With TRIM I/Os larger than a metaslab, each fully free metaslab is trimmed
+# by one I/O.  Only the first one may be issued right away; at 1M/s the
+# others take far longer than a few seconds.
+#
+log_must zpool destroy $TESTPOOL
+log_must set_tunable64 TRIM_EXTENT_BYTES_MAX $((1024 * 1024 * 1024))
+log_must zpool create -f $TESTPOOL "$LARGEFILE"
+log_must zpool trim -r 1M $TESTPOOL
+log_must sleep 5
+progress=$(trim_progress $TESTPOOL $LARGEFILE)
+log_note "TRIM reached $progress% in 5s at a 1M/s limit"
+(( progress < 50 )) || log_fail "TRIM exceeded rate limit"
+log_must zpool trim -c $TESTPOOL
 
 log_pass "Manual TRIM rate throttles as expected"

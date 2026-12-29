@@ -55,6 +55,7 @@ function custom_cleanup
 	log_pos restore_tunable TXG_TIMEOUT
 	log_pos restore_tunable DBGMSG_ENABLE
 	cleanup
+	log_must set_tunable32 TRIM_ON_ADD $trim_on_add
 }
 
 #
@@ -64,6 +65,10 @@ function count_load_msgs # pattern
 {
 	kstat dbgmsg | grep -c "spa_load($newpool, .*$1"
 }
+
+# TRIM discards the freed blocks a rewind needs.
+typeset trim_on_add=$(get_tunable TRIM_ON_ADD)
+log_must set_tunable32 TRIM_ON_ADD 0
 
 log_onexit custom_cleanup
 

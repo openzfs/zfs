@@ -68,6 +68,10 @@ log_must set_tunable64 TRIM_EXTENT_BYTES_MIN 512
 log_must mkdir "$TESTDIR"
 log_must truncate -s $LARGESIZE "$LARGEFILE"
 log_must zpool create -O compression=off $TESTPOOL "$LARGEFILE"
+# Let what pool creation may have started complete.  The TRIM of the new
+# disk (zfs_trim_on_add) would otherwise go on after the import below and
+# TRIM the new metaslabs.
+log_must zpool wait $TESTPOOL
 log_must mkfile $(( floor(LARGESIZE * 0.80) )) /$TESTPOOL/file
 sync_pool $TESTPOOL
 
