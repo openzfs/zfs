@@ -68,9 +68,14 @@ uint64_t bpobj_alloc_empty(objset_t *os, int blocksize, dmu_tx_t *tx);
 void bpobj_free(objset_t *os, uint64_t obj, dmu_tx_t *tx);
 void bpobj_decr_empty(objset_t *os, dmu_tx_t *tx);
 
+/* The object number of a bpobj opened with bpobj_open_lost(). */
+#define	BPOBJ_LOST_OBJECT	UINT64_MAX
+
 int bpobj_open(bpobj_t *bpo, objset_t *mos, uint64_t object);
+void bpobj_open_lost(bpobj_t *bpo, objset_t *os);
 void bpobj_close(bpobj_t *bpo);
 boolean_t bpobj_is_open(const bpobj_t *bpo);
+boolean_t bpobj_is_lost(const bpobj_t *bpo);
 
 int bpobj_iterate(bpobj_t *bpo, bpobj_itor_t func, void *arg, dmu_tx_t *tx);
 int bpobj_iterate_nofree(bpobj_t *bpo, bpobj_itor_t func, void *, uint64_t *);

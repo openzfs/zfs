@@ -147,13 +147,18 @@ bpobj_open(bpobj_t *bpo, objset_t *os, uint64_t object)
 	if (err)
 		return (err);
 
+	/*
+	 * Only damage names another kind of object (or object 0, the meta
+	 * dnode) as a bpobj.  Let the caller decide what to do about it.
+	 */
+	if (object == 0 || doi.doi_type != DMU_OT_BPOBJ ||
+	    doi.doi_bonus_type != DMU_OT_BPOBJ_HDR)
+		return (SET_ERROR(EINVAL));
+
 	memset(bpo, 0, sizeof (*bpo));
 
 	ASSERT0P(bpo->bpo_dbuf);
 	ASSERT0P(bpo->bpo_phys);
-	ASSERT(object != 0);
-	ASSERT3U(doi.doi_type, ==, DMU_OT_BPOBJ);
-	ASSERT3U(doi.doi_bonus_type, ==, DMU_OT_BPOBJ_HDR);
 
 	err = dmu_bonus_hold(os, object, bpo, &bpo->bpo_dbuf);
 	if (err)
@@ -170,6 +175,38 @@ bpobj_open(bpobj_t *bpo, objset_t *os, uint64_t object)
 	return (0);
 }
 
+/*
+ * The header of every bpobj opened with bpobj_open_lost(): an empty one.
+ * Nothing writes it (see the assertions in the write paths).
+ */
+static bpobj_phys_t bpobj_lost_phys;
+
+/*
+ * Open an empty bpobj that has no object behind it, to stand in for one that
+ * was lost to damage (see dsl_deadlist_load_tree()).  It can be read like any
+ * empty bpobj, and closed, but not written or freed.  It needs neither a tx
+ * nor the empty_bpobj feature.
+ */
+void
+bpobj_open_lost(bpobj_t *bpo, objset_t *os)
+{
+	memset(bpo, 0, sizeof (*bpo));
+	bpo->bpo_os = os;
+	bpo->bpo_object = BPOBJ_LOST_OBJECT;
+	bpo->bpo_epb = SPA_OLD_MAXBLOCKSIZE >> SPA_BLKPTRSHIFT;
+	bpo->bpo_havecomp = B_TRUE;
+	bpo->bpo_havesubobj = B_TRUE;
+	bpo->bpo_havefreed = B_TRUE;
+	bpo->bpo_phys = &bpobj_lost_phys;
+	mutex_init(&bpo->bpo_lock, NULL, MUTEX_DEFAULT, NULL);
+}
+
+boolean_t
+bpobj_is_lost(const bpobj_t *bpo)
+{
+	return (bpo->bpo_phys == &bpobj_lost_phys);
+}
+
 boolean_t
 bpobj_is_open(const bpobj_t *bpo)
 {
@@ -182,6 +219,15 @@ bpobj_close(bpobj_t *bpo)
 	/* Lame workaround for closing a bpobj that was never opened. */
 	if (bpo->bpo_object == 0)
 		return;
+
+	if (bpobj_is_lost(bpo)) {
+		ASSERT0P(bpo->bpo_dbuf);
+		ASSERT0P(bpo->bpo_cached_dbuf);
+		bpo->bpo_phys = NULL;
+		bpo->bpo_object = 0;
+		mutex_destroy(&bpo->bpo_lock);
+		return;
+	}
 
 	dmu_buf_rele(bpo->bpo_dbuf, bpo);
 	if (bpo->bpo_cached_dbuf != NULL)
@@ -370,6 +416,7 @@ bpobj_iterate_impl(bpobj_t *initial_bpo, bpobj_itor_t func, void *arg,
 	 */
 	list_create(&stack, sizeof (bpobj_info_t),
 	    offsetof(bpobj_info_t, bpi_node));
+	ASSERT(!free || !bpobj_is_lost(initial_bpo));
 	mutex_enter(&initial_bpo->bpo_lock);
 
 	if (bpobj_size != NULL)
@@ -672,6 +719,7 @@ bpobj_enqueue_subobj(bpobj_t *bpo, uint64_t subobj, dmu_tx_t *tx)
 	ASSERT(bpo->bpo_havesubobj);
 	ASSERT(bpo->bpo_havecomp);
 	ASSERT(bpo->bpo_object != dmu_objset_pool(bpo->bpo_os)->dp_empty_bpobj);
+	ASSERT(!bpobj_is_lost(bpo));
 
 	if (subobj == dmu_objset_pool(bpo->bpo_os)->dp_empty_bpobj) {
 		bpobj_decr_empty(bpo->bpo_os, tx);
@@ -868,6 +916,7 @@ bpobj_enqueue(bpobj_t *bpo, const blkptr_t *bp, boolean_t bp_freed,
 	blkptr_t *bparray;
 
 	ASSERT(bpobj_is_open(bpo));
+	ASSERT(!bpobj_is_lost(bpo));
 	ASSERT(!BP_IS_HOLE(bp));
 	ASSERT(bpo->bpo_object != dmu_objset_pool(bpo->bpo_os)->dp_empty_bpobj);
 
