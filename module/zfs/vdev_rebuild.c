@@ -1186,6 +1186,14 @@ vdev_rebuild_get_stats(vdev_t *tvd, vdev_rebuild_stat_t *vrs)
 	if (tvd != tvd->vdev_top || tvd->vdev_top_zap == 0)
 		return (SET_ERROR(EINVAL));
 
+	/*
+	 * A pool whose load failed before the MOS was opened has no MOS,
+	 * but its config and feature cache can still come from an earlier
+	 * load (for example after zinject -u).
+	 */
+	if (spa_meta_objset(spa) == NULL)
+		return (SET_ERROR(ENXIO));
+
 	int error = zap_contains(spa_meta_objset(spa),
 	    tvd->vdev_top_zap, VDEV_TOP_ZAP_VDEV_REBUILD_PHYS);
 

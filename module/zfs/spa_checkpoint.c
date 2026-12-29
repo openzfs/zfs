@@ -157,6 +157,10 @@ spa_checkpoint_get_stats(spa_t *spa, pool_checkpoint_stat_t *pcs)
 	if (!spa_feature_is_active(spa, SPA_FEATURE_POOL_CHECKPOINT))
 		return (SET_ERROR(ZFS_ERR_NO_CHECKPOINT));
 
+	/* See vdev_rebuild_get_stats(): a failed load leaves no MOS. */
+	if (spa_meta_objset(spa) == NULL)
+		return (SET_ERROR(ENXIO));
+
 	memset(pcs, 0, sizeof (pool_checkpoint_stat_t));
 
 	int error = zap_contains(spa_meta_objset(spa),

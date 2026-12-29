@@ -515,6 +515,7 @@ tags = ['functional', 'cli_root', 'zpool_export']
 [tests/functional/cli_root/zpool_get]
 tests = ['zpool_get_001_pos', 'zpool_get_002_pos', 'zpool_get_003_pos',
     'zpool_get_004_neg', 'zpool_get_005_pos', 'zpool_get_006_pos',
+    'zpool_get_007_neg',
     'vdev_get_001_pos', 'vdev_get_all']
 tags = ['functional', 'cli_root', 'zpool_get']
 
@@ -653,7 +654,8 @@ tests = ['zpool_status_001_pos', 'zpool_status_002_pos',
     'zpool_status_005_pos', 'zpool_status_006_pos',
     'zpool_status_007_pos', 'zpool_status_008_pos',
     'zpool_status_009_pos', 'zpool_status_010_pos',
-    'zpool_status_011_pos', 'zpool_status_features_001_pos',
+    'zpool_status_011_pos', 'zpool_status_012_pos',
+    'zpool_status_features_001_pos',
     'zpool_status_-v', 'zpool_status_errlog_read_error']
 tags = ['functional', 'cli_root', 'zpool_status']
 
