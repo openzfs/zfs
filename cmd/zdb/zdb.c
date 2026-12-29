@@ -6471,6 +6471,7 @@ typedef struct zdb_cb {
 	uint64_t	zcb_totalasize;
 	uint64_t	zcb_errors[256];
 	uint64_t	zcb_ddt_unreadable;
+	uint64_t	zcb_meta_unreadable;
 	int		zcb_readfails;
 	int		zcb_haderrors;
 	spa_t		*zcb_spa;
@@ -7102,6 +7103,34 @@ zdb_blkptr_done(zio_t *zio)
 	abd_free(zio->io_abd);
 }
 
+/*
+ * With TRAVERSE_HARD the traversal goes on after a block that it can't read,
+ * and doesn't say that it skipped everything below it. So read the blocks
+ * that it is going to descend into here first; it then finds them in the ARC.
+ */
+static int
+zdb_check_children(spa_t *spa, const blkptr_t *bp, const zbookmark_phys_t *zb)
+{
+	zio_flag_t zio_flags = ZIO_FLAG_CANFAIL;
+	arc_flags_t flags = ARC_FLAG_WAIT;
+	arc_buf_t *buf = NULL;
+	int err;
+
+	if (BP_GET_LEVEL(bp) == 0 && BP_GET_TYPE(bp) != DMU_OT_DNODE &&
+	    BP_GET_TYPE(bp) != DMU_OT_OBJSET)
+		return (0);
+
+	/* as TRAVERSE_NO_DECRYPT */
+	if (BP_IS_PROTECTED(bp))
+		zio_flags |= ZIO_FLAG_RAW;
+
+	err = arc_read(NULL, spa, bp, arc_getbuf_func, &buf,
+	    ZIO_PRIORITY_ASYNC_READ, zio_flags, &flags, zb);
+	if (err == 0)
+		arc_buf_destroy(buf, &buf);
+	return (err);
+}
+
 static int
 zdb_blkptr_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
     const zbookmark_phys_t *zb, const dnode_phys_t *dnp, void *arg)
@@ -7110,6 +7139,7 @@ zdb_blkptr_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
 	zdb_cb_t *zcb = arg;
 	dmu_object_type_t type;
 	boolean_t is_metadata;
+	int err;
 
 	if (zb->zb_level == ZB_DNODE_LEVEL)
 		return (0);
@@ -7153,6 +7183,18 @@ zdb_blkptr_cb(spa_t *spa, zilog_t *zilog, const blkptr_t *bp,
 
 		zio_nowait(zio_read(NULL, spa, bp, abd, size,
 		    zdb_blkptr_done, zcb, ZIO_PRIORITY_ASYNC_READ, flags, zb));
+	}
+
+	err = zdb_check_children(spa, bp, zb);
+	if (err != 0) {
+		mutex_enter(&spa->spa_scrub_lock);
+		zcb->zcb_haderrors = 1;
+		zcb->zcb_meta_unreadable++;
+		/* with -c the read above counts the error */
+		if (!dump_opt['c'] || BP_IS_EMBEDDED(bp))
+			zcb->zcb_errors[err]++;
+		mutex_exit(&spa->spa_scrub_lock);
+		return (TRAVERSE_VISIT_NO_CHILDREN);
 	}
 
 	zcb->zcb_readfails = 0;
@@ -8242,6 +8284,14 @@ dump_block_stats(spa_t *spa)
 				    e, (u_longlong_t)zcb->zcb_errors[e]);
 			}
 		}
+	}
+
+	if (zcb->zcb_meta_unreadable != 0) {
+		(void) fprintf(stderr, "\nzdb: metadata blocks that could not "
+		    "be read: %llu (indirect, dnode or objset); all blocks "
+		    "below them are missing from the totals%s\n",
+		    (u_longlong_t)zcb->zcb_meta_unreadable,
+		    dump_opt['L'] ? "" : ", and can be reported as leaks");
 	}
 
 	if (zcb->zcb_ddt_unreadable != 0) {
