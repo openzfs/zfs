@@ -362,6 +362,7 @@ function verify_send
 	fi
 
 	rm -rf $bak_user $bak_root
+	log_must_busy zfs destroy $snap
 
 	return $ret
 }
@@ -396,6 +397,7 @@ function verify_send_raw
 	fi
 
 	rm -rf $bak_user $bak_root
+	log_must_busy zfs destroy $snap
 
 	return $ret
 }
