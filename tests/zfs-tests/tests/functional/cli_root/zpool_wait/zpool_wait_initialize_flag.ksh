@@ -62,9 +62,8 @@ log_bkgrnd zpool initialize -w $TESTPOOL $DISK3
 init3_pid=$!
 
 # Make sure that we are really waiting
-log_must sleep 3
-proc_must_exist $init12_pid
-proc_must_exist $init3_pid
+proc_must_be_waiting $init12_pid
+proc_must_be_waiting $init3_pid
 
 #
 # Cancel initialization of one of disks started by init12, make sure neither

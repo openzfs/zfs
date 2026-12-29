@@ -58,9 +58,8 @@ log_bkgrnd zpool trim -r 1M -w $TESTPOOL "$VDEV3"
 trim3_pid=$!
 
 # Make sure that we are really waiting
-log_must sleep 3
-proc_must_exist $trim12_pid
-proc_must_exist $trim3_pid
+proc_must_be_waiting $trim12_pid
+proc_must_be_waiting $trim3_pid
 
 #
 # Cancel trim of one of disks started by trim12, make sure neither
