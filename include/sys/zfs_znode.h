@@ -114,13 +114,21 @@ extern "C" {
 	((zp)->z_has_seq ? B_FALSE : B_TRUE)
 
 /*
+ * z_seq can't be persisted for legacy (non-SA-native) znodes, or if the lookup
+ * of SA_ZPL_SEQ failed. Updating SA_ZPL_SEQ would then fail too, after some
+ * of the caller's other attributes have been updated.
+ */
+#define	ZFS_CAN_PERSIST_SEQ(zp)	\
+	((zp)->z_is_sa && !(zp)->z_seq_error)
+
+/*
  * Persist zp->z_seq: mark z_has_seq and add SA_ZPL_SEQ to the caller's
- * bulk. No-op for legacy (non-SA-native) znodes. Chunked writers add
+ * bulk. No-op if it can't be persisted. Chunked writers add
  * SA_ZPL_SEQ once before their loop and set z_has_seq per chunk instead.
  */
 #define	ZFS_PERSIST_SEQ(zp, bulk, count) \
 { \
-	if ((zp)->z_is_sa) { \
+	if (ZFS_CAN_PERSIST_SEQ(zp)) { \
 		(zp)->z_has_seq = B_TRUE; \
 		SA_ADD_BULK_ATTR((bulk), (count), SA_ZPL_SEQ(ZTOZSB(zp)), \
 		    NULL, &(zp)->z_seq, 8); \
@@ -210,6 +218,7 @@ typedef struct znode {
 	boolean_t	z_suspended;	/* extra ref from a suspend? */
 	boolean_t	z_xattr_dir_absent;	/* no xattr dir (cached) */
 	boolean_t	z_has_seq;	/* SA_ZPL_SEQ present (in-core only) */
+	boolean_t	z_seq_error;	/* lookup of SA_ZPL_SEQ failed */
 	uint_t		z_blksz;	/* block size in bytes */
 	uint64_t	z_seq;		/* modification sequence number */
 	uint64_t	z_mapcnt;	/* number of pages mapped to file */

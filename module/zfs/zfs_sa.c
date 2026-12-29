@@ -117,6 +117,21 @@ zfs_sa_symlink(znode_t *zp, char *link, int len, dmu_tx_t *tx)
 	}
 }
 
+/*
+ * Load z_seq from SA_ZPL_SEQ.
+ */
+void
+zfs_sa_get_seq(zfsvfs_t *zfsvfs, znode_t *zp)
+{
+	int error = ENOENT;
+
+	if (zp->z_is_sa)
+		error = sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
+		    &zp->z_seq, sizeof (zp->z_seq));
+	zp->z_has_seq = (error == 0);
+	zp->z_seq_error = (error != 0 && error != ENOENT);
+}
+
 void
 zfs_sa_get_scanstamp(znode_t *zp, xvattr_t *xvap)
 {
@@ -462,6 +477,7 @@ ZFS_MODULE_PARAM(zfs, zfs_, zil_saxattr, INT, ZMOD_RW,
 EXPORT_SYMBOL(zfs_attr_table);
 EXPORT_SYMBOL(zfs_sa_readlink);
 EXPORT_SYMBOL(zfs_sa_symlink);
+EXPORT_SYMBOL(zfs_sa_get_seq);
 EXPORT_SYMBOL(zfs_sa_get_scanstamp);
 EXPORT_SYMBOL(zfs_sa_set_scanstamp);
 EXPORT_SYMBOL(zfs_sa_get_xattr);
