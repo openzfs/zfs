@@ -75,8 +75,12 @@ sync_all_pools
 #
 log_must zpool freeze $TESTPOOL1
 
+# A frozen pool doesn't free any space, so every txg that syncs during the
+# writes uses up some more of it.  Keep them few enough for slow systems:
+# the pool is suspended if it runs out of space.
+#
 # fill_fs [destdir] [dirnum] [filenum] [bytes] [num_writes] [data]
-log_must fill_fs /$TESTPOOL1/fs 1 2000 100 1024 R
+log_must fill_fs /$TESTPOOL1/fs 1 2000 100 128 R
 
 log_must zpool list -v $TESTPOOL1
 
