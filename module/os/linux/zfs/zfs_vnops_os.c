@@ -2608,9 +2608,10 @@ top:
 		aclp = NULL;
 	}
 
-	if ((mask & ATTR_ATIME) || zp->z_atime_dirty) {
-		zp->z_atime_dirty = B_FALSE;
-		inode_timespec_t tmp_atime = zpl_inode_get_atime(ip);
+	if (mask & ATTR_ATIME) {
+		inode_timespec_t tmp_atime =
+		    zpl_inode_timestamp_truncate(vap->va_atime, ZTOI(zp));
+		zpl_inode_set_atime_to_ts(ZTOI(zp), tmp_atime);
 		ZFS_TIME_ENCODE(&tmp_atime, atime);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_ATIME(zfsvfs), NULL,
 		    &atime, sizeof (atime));
@@ -2691,23 +2692,27 @@ top:
 
 	if (mask != 0) {
 		/*
-		 * zfs_freesp() has logged the size.  Log the mtime that
-		 * ATTR_SIZE set above as ATTR_MTIME.
-		 */
-		uint_t log_mask = mask;
-
-		if (log_mask & ATTR_SIZE)
-			log_mask = (log_mask & ~ATTR_SIZE) | ATTR_MTIME;
-		if (!(flags & ATTR_NOZIL)) {
-			zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
-			    log_mask, fuidp);
-		}
-		/*
 		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup.
 		 */
 		if (!(mask & ATTR_MODE))
 			atomic_inc_64(&zp->z_seq);
 		ZFS_PERSIST_SEQ(zp, bulk, count);
+	}
+
+	/*
+	 * Write the SA fields while z_lock still holds the timestamp and
+	 * z_seq values together.
+	 */
+	if (err == 0) {
+		if (xattr_count > 0) {
+			ASSERT3S(xattr_count, <=, bulks);
+			err2 = sa_bulk_update(attrzp->z_sa_hdl, xattr_bulk,
+			    xattr_count, tx);
+			ASSERT0(err2);
+		}
+		ASSERT3S(count, <=, bulks);
+		if (count > 0)
+			err2 = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
 	}
 
 	mutex_exit(&zp->z_lock);
@@ -2719,14 +2724,23 @@ top:
 			mutex_exit(&attrzp->z_acl_lock);
 		mutex_exit(&attrzp->z_lock);
 	}
-out:
-	if (err == 0 && xattr_count > 0) {
-		ASSERT3S(xattr_count, <=, bulks);
-		err2 = sa_bulk_update(attrzp->z_sa_hdl, xattr_bulk,
-		    xattr_count, tx);
-		ASSERT0(err2);
+
+	if (mask != 0) {
+		/*
+		 * zfs_freesp() has logged the size.  Log the mtime that
+		 * ATTR_SIZE set above as ATTR_MTIME.
+		 */
+		uint_t log_mask = mask;
+
+		if (log_mask & ATTR_SIZE)
+			log_mask = (log_mask & ~ATTR_SIZE) | ATTR_MTIME;
+		if (!(flags & ATTR_NOZIL)) {
+			zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
+			    log_mask, fuidp);
+		}
 	}
 
+out:
 	if (aclp)
 		zfs_acl_free(aclp);
 
@@ -2742,9 +2756,6 @@ out:
 		if (err == ERESTART)
 			goto top;
 	} else {
-		ASSERT3S(count, <=, bulks);
-		if (count > 0)
-			err2 = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
 		dmu_tx_commit(tx);
 		if (attrzp) {
 			if (err2 == 0 && handle_eadir)
@@ -4069,12 +4080,12 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	    DMU_READ_PREFETCH);
 	kunmap(pp);
 
+	mutex_enter(&zp->z_lock);
 	/* Preserve the mtime and ctime provided by the inode */
 	tmp_ts = zpl_inode_get_mtime(ip);
 	ZFS_TIME_ENCODE(&tmp_ts, mtime);
 	tmp_ts = zpl_inode_get_ctime(ip);
 	ZFS_TIME_ENCODE(&tmp_ts, ctime);
-	zp->z_atime_dirty = B_FALSE;
 	atomic_inc_64(&zp->z_seq);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_MTIME(zfsvfs), NULL, &mtime, 16);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_CTIME(zfsvfs), NULL, &ctime, 16);
@@ -4084,6 +4095,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 
 	ASSERT3S(cnt, <=, ARRAY_SIZE(bulk));
 	err = sa_bulk_update(zp->z_sa_hdl, bulk, cnt, tx);
+	mutex_exit(&zp->z_lock);
 
 	/*
 	 * A note about for_sync vs wbc->sync_mode.
@@ -4175,22 +4187,15 @@ zfs_dirty_inode(struct inode *ip, int flags)
 	if (zfs_is_readonly(zfsvfs) || dmu_objset_is_snapshot(zfsvfs->z_os))
 		return (0);
 
+	/*
+	 * The VFS owns lazy timestamp flushing.  A pure I_DIRTY_TIME
+	 * notification has nothing for us to write.
+	 */
+	if (flags == I_DIRTY_TIME)
+		return (0);
+
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
-
-#ifdef I_DIRTY_TIME
-	/*
-	 * This is the lazytime semantic introduced in Linux 4.0
-	 * This flag will only be called from update_time when lazytime is set.
-	 * (Note, I_DIRTY_SYNC will also set if not lazytime)
-	 * Fortunately mtime and ctime are managed within ZFS itself, so we
-	 * only need to dirty atime.
-	 */
-	if (flags == I_DIRTY_TIME) {
-		zp->z_atime_dirty = B_TRUE;
-		goto out;
-	}
-#endif
 
 	tx = dmu_tx_create(zfsvfs->z_os);
 
@@ -4204,7 +4209,6 @@ zfs_dirty_inode(struct inode *ip, int flags)
 	}
 
 	mutex_enter(&zp->z_lock);
-	zp->z_atime_dirty = B_FALSE;
 
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_MODE(zfsvfs), NULL, &mode, 8);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_ATIME(zfsvfs), NULL, &atime, 16);
@@ -4234,14 +4238,262 @@ out:
 	return (error);
 }
 
+/*
+ * Update the in-memory timestamps for the requested ATTR_* fields.
+ * Called with zp->z_lock held.  Returns the changed ATTR_* mask or a
+ * negative errno.  On 7.x *dirtyp receives the I_DIRTY_* flags from
+ * inode_update_time(); it is zero on older kernels.
+ *
+ * Any CMTIME change is reported as ATTR_MTIME|ATTR_CTIME on 6.6+ so
+ * both fields are written back.  The 4.18-6.5 signature reports only
+ * the requested fields.
+ */
+static int
+zfs_update_inode_times(struct inode *ip, int fields, unsigned int vfs_flags,
+    const struct timespec64 *timep, int *dirtyp)
+{
+#if defined(HAVE_UPDATE_TIME_FS_UPDATE_TIME)
+	int changed = 0;
+	int ret;
+
+	(void) timep;
+	/* 7.x updates timestamps in memory and returns I_DIRTY_* flags. */
+	*dirtyp = 0;
+
+	if (fields & ATTR_ATIME) {
+		ret = inode_update_time(ip, FS_UPD_ATIME, vfs_flags);
+		if (ret < 0)
+			return (ret);
+		if (ret > 0) {
+			*dirtyp |= ret;
+			changed |= ATTR_ATIME;
+		}
+	}
+	if (fields & (ATTR_MTIME | ATTR_CTIME)) {
+		ret = inode_update_time(ip, FS_UPD_CMTIME, vfs_flags);
+		if (ret < 0)
+			return (ret);
+		if (ret > 0) {
+			*dirtyp |= ret;
+			/* CMTIME pair is always persisted together. */
+			changed |= ATTR_MTIME | ATTR_CTIME;
+		}
+	}
+	return (changed);
+#elif defined(HAVE_UPDATE_TIME_INT)
+	int s_flags = 0;
+	int updated;
+	int changed;
+
+	(void) vfs_flags;
+	(void) timep;
+	*dirtyp = 0;
+	if (fields & ATTR_ATIME)
+		s_flags |= S_ATIME;
+	if (fields & (ATTR_MTIME | ATTR_CTIME))
+		s_flags |= S_MTIME | S_CTIME;
+	updated = inode_update_timestamps(ip, s_flags);
+	changed = ((updated & S_ATIME) ? ATTR_ATIME : 0) |
+	    ((updated & S_MTIME) ? ATTR_MTIME : 0) |
+	    ((updated & S_CTIME) ? ATTR_CTIME : 0);
+	if (changed & (ATTR_MTIME | ATTR_CTIME))
+		changed |= ATTR_MTIME | ATTR_CTIME;
+	return (changed);
+#elif defined(HAVE_UPDATE_TIME_TIMESPEC64)
+	inode_timespec_t ts;
+	int changed = 0;
+
+	(void) vfs_flags;
+	*dirtyp = 0;
+	if (timep == NULL)
+		return (-EINVAL);
+	ts = zpl_inode_timestamp_truncate(*timep, ip);
+	if (fields & ATTR_ATIME) {
+		inode_timespec_t cur = zpl_inode_get_atime(ip);
+		if (timespec64_compare(&cur, &ts) != 0) {
+			zpl_inode_set_atime_to_ts(ip, ts);
+			changed |= ATTR_ATIME;
+		}
+	}
+	if (fields & ATTR_MTIME) {
+		inode_timespec_t cur = zpl_inode_get_mtime(ip);
+		if (timespec64_compare(&cur, &ts) != 0) {
+			zpl_inode_set_mtime_to_ts(ip, ts);
+			changed |= ATTR_MTIME;
+		}
+	}
+	if (fields & ATTR_CTIME) {
+		inode_timespec_t cur = zpl_inode_get_ctime(ip);
+		if (timespec64_compare(&cur, &ts) != 0) {
+			zpl_inode_set_ctime_to_ts(ip, ts);
+			changed |= ATTR_CTIME;
+		}
+	}
+	return (changed);
+#else
+#error "no supported i_op->update_time signature"
+#endif
+}
+
+/*
+ * Update in-memory timestamps and, unless mounted with lazytime, write
+ * the changed fields to the SA.  Called by zpl_update_time().  Returns
+ * 0 or a negative errno.
+ */
+int
+zfs_update_time(struct inode *ip, int fields, unsigned int vfs_flags,
+    const struct timespec64 *timep)
+{
+	znode_t		*zp = ITOZ(ip);
+	zfsvfs_t	*zfsvfs = ITOZSB(ip);
+	dmu_tx_t	*tx;
+	boolean_t	lazy, was_has_seq = B_FALSE;
+	int		changed, dirty = 0, error = 0;
+	inode_timespec_t old_atime, old_mtime, old_ctime;
+	uint64_t	atime[2], mtime[2], ctime[2];
+	sa_bulk_attr_t	bulk[4];
+	int		cnt = 0;
+
+	/* Ignore any other kernel flag bits. */
+	fields &= (ATTR_ATIME | ATTR_MTIME | ATTR_CTIME);
+	if (fields == 0)
+		return (0);
+	/* The VFS normally prevents this; keep the check defensive. */
+	if (zfs_is_readonly(zfsvfs) || dmu_objset_is_snapshot(zfsvfs->z_os))
+		return (0);
+	if ((error = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+
+	lazy = (ip->i_sb->s_flags & SB_LAZYTIME) != 0;
+
+	/* A transaction may block; reject NOWAIT before changing anything. */
+	if (!lazy && (vfs_flags & IOCB_NOWAIT)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (-EAGAIN);
+	}
+
+	if (lazy) {
+		/*
+		 * Update only memory and mark I_DIRTY_TIME; the VFS flushes
+		 * the timestamps later.  Do not hold z_lock across
+		 * __mark_inode_dirty().
+		 */
+		mutex_enter(&zp->z_lock);
+		old_atime = zpl_inode_get_atime(ip);
+		old_mtime = zpl_inode_get_mtime(ip);
+		old_ctime = zpl_inode_get_ctime(ip);
+		changed = zfs_update_inode_times(ip, fields, vfs_flags, timep,
+		    &dirty);
+		if (changed < 0) {
+			zpl_inode_set_atime_to_ts(ip, old_atime);
+			zpl_inode_set_mtime_to_ts(ip, old_mtime);
+			zpl_inode_set_ctime_to_ts(ip, old_ctime);
+		}
+		mutex_exit(&zp->z_lock);
+		if (changed < 0) {
+			error = changed;
+		} else if (changed != 0) {
+			__mark_inode_dirty(ip,
+			    dirty != 0 ? dirty : I_DIRTY_TIME);
+		}
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
+	/* Allocate and assign the transaction before touching memory. */
+	tx = dmu_tx_create(zfsvfs->z_os);
+	dmu_tx_hold_sa(tx, zp->z_sa_hdl,
+	    (fields & (ATTR_MTIME | ATTR_CTIME)) ?
+	    ZFS_SEQ_MAY_GROW(zp) : B_FALSE);
+	zfs_sa_upgrade_txholds(tx, zp);
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		zfs_exit(zfsvfs, FTAG);
+		/* The in-memory times are unchanged; report the error. */
+		return (-error);
+	}
+
+	mutex_enter(&zp->z_lock);
+	old_atime = zpl_inode_get_atime(ip);
+	old_mtime = zpl_inode_get_mtime(ip);
+	old_ctime = zpl_inode_get_ctime(ip);
+	changed = zfs_update_inode_times(ip, fields, vfs_flags, timep, &dirty);
+	if (changed < 0) {
+		/*
+		 * A 7.x helper can advance ctime before returning -EAGAIN
+		 * on i_version.  ZFS does not set SB_I_VERSION, but restore
+		 * the times so a failed call leaves them unchanged.
+		 */
+		zpl_inode_set_atime_to_ts(ip, old_atime);
+		zpl_inode_set_mtime_to_ts(ip, old_mtime);
+		zpl_inode_set_ctime_to_ts(ip, old_ctime);
+		mutex_exit(&zp->z_lock);
+		dmu_tx_commit(tx);
+		zfs_exit(zfsvfs, FTAG);
+		return (changed);
+	}
+	/* A concurrent lazytime remount can yield only I_DIRTY_TIME. */
+	if (changed == 0 || ((dirty & I_DIRTY_TIME) != 0 &&
+	    (dirty & I_DIRTY_SYNC) == 0)) {
+		mutex_exit(&zp->z_lock);
+		/* Nothing to write; commit the empty transaction. */
+		dmu_tx_commit(tx);
+		if (changed != 0)
+			__mark_inode_dirty(ip, dirty);
+		zfs_exit(zfsvfs, FTAG);
+		return (0);
+	}
+
+	/* Write only the fields that changed. */
+	if (changed & ATTR_ATIME) {
+		inode_timespec_t ts = zpl_inode_get_atime(ip);
+		ZFS_TIME_ENCODE(&ts, atime);
+		SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_ATIME(zfsvfs), NULL,
+		    atime, sizeof (atime));
+	}
+	if (changed & (ATTR_MTIME | ATTR_CTIME)) {
+		if (changed & ATTR_MTIME) {
+			inode_timespec_t ts = zpl_inode_get_mtime(ip);
+			ZFS_TIME_ENCODE(&ts, mtime);
+			SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_MTIME(zfsvfs),
+			    NULL, mtime, sizeof (mtime));
+		}
+		if (changed & ATTR_CTIME) {
+			inode_timespec_t ts = zpl_inode_get_ctime(ip);
+			ZFS_TIME_ENCODE(&ts, ctime);
+			SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_CTIME(zfsvfs),
+			    NULL, ctime, sizeof (ctime));
+		}
+		/*
+		 * Persist the current z_seq without bumping it.  Writers
+		 * that advance it have already done so.
+		 */
+		was_has_seq = zp->z_has_seq;
+		ZFS_PERSIST_SEQ(zp, bulk, cnt);
+	}
+	ASSERT3S(cnt, <=, ARRAY_SIZE(bulk));
+	error = sa_bulk_update(zp->z_sa_hdl, bulk, cnt, tx);
+	if (error != 0 && (changed & (ATTR_MTIME | ATTR_CTIME)))
+		zp->z_has_seq = was_has_seq;
+	mutex_exit(&zp->z_lock);
+
+	/*
+	 * Commit even if sa_bulk_update() failed.  The caller sees the
+	 * error and the timestamps stay updated in memory, as in
+	 * zfs_dirty_inode().
+	 */
+	dmu_tx_commit(tx);
+	zfs_exit(zfsvfs, FTAG);
+	return (error != 0 ? -error : 0);
+}
+
 void
 zfs_inactive(struct inode *ip)
 {
 	znode_t	*zp = ITOZ(ip);
 	zfsvfs_t *zfsvfs = ITOZSB(ip);
 	krwlock_t *zti_lock = &zfsvfs->z_teardown_inactive_lock;
-	uint64_t atime[2];
-	int error;
 	int need_unlock = 0;
 	boolean_t no_lockdep = B_FALSE;
 
@@ -4266,27 +4518,6 @@ zfs_inactive(struct inode *ip)
 				rw_exit(zti_lock);
 		}
 		return;
-	}
-
-	if (zp->z_atime_dirty && zp->z_unlinked == B_FALSE) {
-		dmu_tx_t *tx = dmu_tx_create(zfsvfs->z_os);
-
-		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
-		zfs_sa_upgrade_txholds(tx, zp);
-		error = dmu_tx_assign(tx, DMU_TX_WAIT);
-		if (error) {
-			dmu_tx_abort(tx);
-		} else {
-			inode_timespec_t tmp_atime;
-			tmp_atime = zpl_inode_get_atime(ip);
-			ZFS_TIME_ENCODE(&tmp_atime, atime);
-			mutex_enter(&zp->z_lock);
-			(void) sa_update(zp->z_sa_hdl, SA_ZPL_ATIME(zfsvfs),
-			    (void *)&atime, sizeof (atime), tx);
-			zp->z_atime_dirty = B_FALSE;
-			mutex_exit(&zp->z_lock);
-			dmu_tx_commit(tx);
-		}
 	}
 
 	zfs_zinactive(zp);

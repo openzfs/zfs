@@ -1026,6 +1026,11 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		zfs_clear_setid_bits_if_necessary(zfsvfs, zp, cr,
 		    &clear_setid_bits_txg, tx);
 
+		/*
+		 * Keep the timestamp snapshot and SA update atomic with
+		 * other writers.
+		 */
+		mutex_enter(&zp->z_lock);
 		zfs_tstamp_update_setup(zp, CONTENT_MODIFIED, mtime, ctime);
 		if (zp->z_is_sa)
 			zp->z_has_seq = B_TRUE;
@@ -1052,6 +1057,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		if (error1 != 0)
 			/* Avoid clobbering EFAULT. */
 			error = error1;
+		mutex_exit(&zp->z_lock);
 
 		/*
 		 * NB: During replay, the TX_SETATTR record logged by
@@ -2021,6 +2027,11 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 			zfs_clear_setid_bits_if_necessary(outzfsvfs, outzp, cr,
 			    &clear_setid_bits_txg, tx);
 
+			/*
+			 * Keep the timestamp snapshot and SA update atomic with
+			 * other writers.
+			 */
+			mutex_enter(&outzp->z_lock);
 			zfs_tstamp_update_setup(outzp, CONTENT_MODIFIED, mtime,
 			    ctime);
 
@@ -2035,15 +2046,16 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 				(void) atomic_cas_64(&outzp->z_size, outsize,
 				    outoff + size);
 			}
+
+			if (count > 0) {
+				ASSERT3S(count, <=, ARRAY_SIZE(bulk));
+				error = sa_bulk_update(outzp->z_sa_hdl, bulk,
+				    count, tx);
+			}
+			mutex_exit(&outzp->z_lock);
 		} else {
 			/* A dedupe can only ever rewrite blocks in place. */
 			ASSERT3U(outoff + size, <=, outzp->z_size);
-		}
-
-		if (count > 0) {
-			ASSERT3S(count, <=, ARRAY_SIZE(bulk));
-			error = sa_bulk_update(outzp->z_sa_hdl, bulk, count,
-			    tx);
 		}
 
 		/*
