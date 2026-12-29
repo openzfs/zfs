@@ -111,6 +111,11 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_to_lua
 scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_unterminated
 %C%_nvlist_unterminated_LDADD = libnvpair.la
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/pool_set_props
+%C%_pool_set_props_LDADD = \
+	libzfs_core.la \
+	libnvpair.la
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/rm_lnkcnt_zero_file
 
 scripts_zfs_tests_bin_PROGRAMS += %D%/send_doall
