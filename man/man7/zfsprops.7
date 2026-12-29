@@ -29,7 +29,7 @@
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\" Copyright (c) 2022 Hewlett Packard Enterprise Development LP.
 .\"
-.Dd October 30, 2026
+.Dd December 26, 2026
 .Dt ZFSPROPS 7
 .Os
 .
@@ -720,6 +720,27 @@ is set to
 .Sy restricted ,
 you must first remove all ACL entries which do not represent the current mode.
 .El
+.Pp
+Entries that name the owner or the owning group of a file count towards its
+mode.
+With
+.Sy passthrough ,
+.Xr chmod 2
+removes from such entries the read, write and execute permissions
+that contradict the new mode:
+from an
+.Sy ALLOW
+entry those the mode does not grant,
+and from a
+.Sy DENY
+entry those it grants.
+With
+.Sy groupmask
+it does the same to
+.Sy DENY
+entries, and limits
+.Sy ALLOW
+entries as described above.
 .It Sy acltype Ns = Ns Sy off Ns | Ns Sy nfsv4 Ns | Ns Sy posix
 Controls whether ACLs are enabled and if so what type of ACL to use.
 When this property is set to a type of ACL not supported by the current
