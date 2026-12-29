@@ -941,6 +941,12 @@ tags = ['functional', 'mv_files']
 tests = ['nestedfs_001_pos']
 tags = ['functional', 'nestedfs']
 
+[tests/functional/nfs]
+tests = ['nfs_change_high', 'nfs_change_unique']
+pre =
+post =
+tags = ['functional', 'nfs']
+
 [tests/functional/no_space]
 tests = ['enospc_001_pos', 'enospc_002_pos', 'enospc_003_pos',
     'enospc_df', 'enospc_ganging', 'enospc_rm']
