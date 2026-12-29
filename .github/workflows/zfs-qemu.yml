@@ -63,11 +63,11 @@ jobs:
             os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-25", "centos-stream9", "centos-stream10", "debian11", "debian12", "debian13", "fedora44", "fedora45", "ubuntu22", "ubuntu24", "ubuntu26"]'
             ;;
           freebsd)
-            os_selection='["freebsd14-4r", "freebsd14-5s", "freebsd15-2r", "freebsd15-2s", "freebsd16-0c"]'
+            os_selection='["freebsd14-5r", "freebsd14-5s", "freebsd15-2r", "freebsd15-2s", "freebsd16-0c"]'
             ;;
           *)
             # default list
-            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-25", "debian12", "debian13", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-2r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
+            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-25", "debian12", "debian13", "fedora44", "fedora45", "freebsd14-5r", "freebsd15-2r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
             ;;
           esac
 
@@ -100,7 +100,7 @@ jobs:
           # runs the PR head's scripts.  A head from before a target was
           # renamed only knows its old name, so test that head under it.
           if ${{ github.event_name == 'pull_request' }}; then
-            renamed='{"alpine3-25": "alpine3-24", "freebsd15-2r": "freebsd15-1r"}'
+            renamed='{"alpine3-25": "alpine3-24", "freebsd14-5r": "freebsd14-4r", "freebsd15-2r": "freebsd15-1r"}'
             for new in $(jq -r 'keys[]' <<< "$renamed"); do
               if ! git grep -q -e "^  $new[*]*)" "$head" -- \
                   .github/workflows/scripts/qemu-2-start.sh; then
@@ -146,7 +146,7 @@ jobs:
         # debian:  debian12, debian13, ubuntu22, ubuntu24, ubuntu26
         # misc:    archlinux, tumbleweed
         # FreeBSD variants of november 2025:
-        # FreeBSD Release: freebsd14-4r, freebsd15-2r
+        # FreeBSD Release: freebsd14-5r, freebsd15-2r
         # FreeBSD Stable:  freebsd14-5s, freebsd15-2s
         # FreeBSD Current: freebsd16-0c
         os: ${{ fromJson(needs.test-config.outputs.test_os) }}
