@@ -155,7 +155,8 @@ typedef struct trim_args {
 	enum trim_flag	trim_flags;		/* TRIM flags (secure) */
 
 	/*
-	 * These fields are updated by vdev_trim_ranges().
+	 * These fields are initialized by the caller and updated by
+	 * vdev_trim_ranges().  They limit the rate of a manual TRIM.
 	 */
 	hrtime_t	trim_start_time;	/* Start time */
 	uint64_t	trim_bytes_done;	/* Bytes trimmed */
@@ -607,9 +608,6 @@ vdev_trim_ranges(trim_args_t *ta)
 	spa_t *spa = vd->vdev_spa;
 	int error = 0;
 
-	ta->trim_start_time = gethrtime();
-	ta->trim_bytes_done = 0;
-
 	for (zfs_range_seg_t *rs = zfs_btree_first(t, &idx); rs != NULL;
 	    rs = zfs_btree_next(t, &idx, &idx)) {
 		uint64_t size = zfs_rs_get_end(rs, ta->trim_tree) -
@@ -926,6 +924,14 @@ vdev_trim_thread(void *arg)
 	    ZFS_RT_F_DYN_NAME, vdev_rt_name(vd, "trim_tree"));
 	ta.trim_type = TRIM_TYPE_MANUAL;
 	ta.trim_flags = 0;
+
+	/*
+	 * Limit the rate of the whole TRIM rather than of each metaslab.
+	 * The first range of each would be issued without a limit otherwise,
+	 * and that may be all of its free space.
+	 */
+	ta.trim_start_time = gethrtime();
+	ta.trim_bytes_done = 0;
 
 	/*
 	 * When a secure TRIM has been requested infer that the intent
@@ -1649,6 +1655,8 @@ vdev_trim_l2arc_thread(void *arg)
 	ta.trim_extent_bytes_max = zfs_trim_extent_bytes_max;
 	ta.trim_extent_bytes_min = SPA_MINBLOCKSIZE;
 	ta.trim_flags = 0;
+	ta.trim_start_time = gethrtime();
+	ta.trim_bytes_done = 0;
 
 	physical_rs.rs_start = vd->vdev_trim_bytes_done = 0;
 	physical_rs.rs_end = vd->vdev_trim_bytes_est =
