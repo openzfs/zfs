@@ -349,13 +349,19 @@ zfsctl_create(zfsvfs_t *zfsvfs)
 
 	ASSERT0P(zfsvfs->z_ctldir);
 
+	/*
+	 * If the root directory can't be read, the mount is about to fail:
+	 * the VFS gets the root vnode next, and unmounts on error.
+	 */
+	if (VFS_ROOT(zfsvfs->z_vfs, LK_EXCLUSIVE, &rvp) != 0)
+		return;
+
 	snapdir = sfs_alloc_node(sizeof (*snapdir), "snapshot", ZFSCTL_INO_ROOT,
 	    ZFSCTL_INO_SNAPDIR);
 	dot_zfs = (zfsctl_root_t *)sfs_alloc_node(sizeof (*dot_zfs), ".zfs", 0,
 	    ZFSCTL_INO_ROOT);
 	dot_zfs->snapdir = snapdir;
 
-	VERIFY0(VFS_ROOT(zfsvfs->z_vfs, LK_EXCLUSIVE, &rvp));
 	VERIFY0(sa_lookup(VTOZ(rvp)->z_sa_hdl, SA_ZPL_CRTIME(zfsvfs),
 	    &crtime, sizeof (crtime)));
 	ZFS_TIME_DECODE(&dot_zfs->cmtime, crtime);
