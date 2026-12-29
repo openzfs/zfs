@@ -1942,6 +1942,7 @@ ZTS_SCRIPT_FILES = \
 	functional/features/large_dnode/large_dnode_009_pos.ksh \
 	functional/features/large_dnode/setup.ksh \
 	functional/fiemap/cleanup.ksh \
+	functional/fiemap/fiemap_brt_lookup.ksh \
 	functional/fiemap/fiemap_clone_pending.ksh \
 	functional/fiemap/fiemap_compress.ksh \
 	functional/fiemap/fiemap_concurrent.ksh \

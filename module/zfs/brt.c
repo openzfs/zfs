@@ -30,6 +30,7 @@
 #include <sys/vdev_impl.h>
 #include <sys/kstat.h>
 #include <sys/wmsum.h>
+#include <sys/zinject.h>
 
 /*
  * Block Cloning design.
@@ -1457,7 +1458,15 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 	 * stays there until brt_sync_table() removes it with its last clone.
 	 */
 	rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
-	error = brt_entry_lookup(spa, brtvd, &bre_search);
+	/*
+	 * Injection point for tests: stands for a slow or failing read of
+	 * the BRT ZAP.  EINVAL is handled as below, so inject another error.
+	 */
+	error = ZINJECT_POINT(spa, "brt_exists:lookup",
+	    "vdev %llu offset %llu", (u_longlong_t)vdevid,
+	    (u_longlong_t)BRE_OFFSET(&bre_search));
+	if (error == 0)
+		error = brt_entry_lookup(spa, brtvd, &bre_search);
 	rw_exit(&brtvd->bv_mos_entries_lock);
 	/*
 	 * EINVAL is an entry whose integer size differs from the expected
