@@ -3052,6 +3052,7 @@ vdev_reopen(vdev_t *vd)
 		mutex_enter(&spa->spa_async_lock);
 		spa->spa_async_tasks &= ~SPA_ASYNC_RESILVER;
 		mutex_exit(&spa->spa_async_lock);
+		spa_notify_waiters(spa);
 	}
 
 	/*
