@@ -124,7 +124,7 @@ function setup_pool # <fast_dedup feature state>
 	typeset obj
 
 	log_note "feature@fast_dedup=$1"
-	log_must zpool create -f -o feature@fast_dedup=$1 -O dedup=on \
+	log_must zpool create -f -o feature@fast_dedup=$1 -O dedup=sha256 \
 	    -O compression=off -O recordsize=128k -O xattr=sa \
 	    $TESTPOOL $DISKS
 
