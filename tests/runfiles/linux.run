@@ -22,6 +22,10 @@ failsafe_user = root
 failsafe = callbacks/zfs_failsafe
 tags = ['functional']
 
+[tests/functional/acl/aclscope:Linux]
+tests = ['aclscope_017_neg']
+tags = ['functional', 'acl', 'aclscope']
+
 [tests/functional/acl/posix:Linux]
 tests = ['posix_001_pos', 'posix_002_pos', 'posix_003_pos',
     'posix_004_pos', 'posix_005_pos', 'posix_006_pos',

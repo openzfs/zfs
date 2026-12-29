@@ -31,6 +31,7 @@ usr/sbin/zinject
 usr/sbin/zpool
 usr/sbin/zstream
 usr/sbin/zstreamdump
+usr/bin/zfs_aclscope_links
 usr/bin/zvol_wait
 usr/lib/modules-load.d/
 usr/lib/zfs-linux/zpool.d/
@@ -47,6 +48,7 @@ usr/share/man/man1/zarcsummary.1
 usr/share/man/man1/zarcstat.1
 usr/share/man/man1/zhack.1
 usr/share/man/man1/zilstat.1
+usr/share/man/man1/zfs_aclscope_links.1
 usr/share/man/man1/zvol_wait.1
 usr/share/man/man5/
 usr/share/man/man8/fsck.zfs.8

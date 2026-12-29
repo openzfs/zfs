@@ -202,6 +202,21 @@ secpolicy_vnode_setdac(vnode_t *vp, cred_t *cr, uid_t owner)
 	return (priv_check_cred(cr, PRIV_VFS_ADMIN));
 }
 
+/*
+ * As secpolicy_vnode_setdac(), but owning the file gives no pass, for
+ * where it gives no rights, as under aclscope=directory.  Passing an
+ * owner of (uid_t)-1 instead would still match a credential with that
+ * uid.
+ */
+int
+secpolicy_vnode_setdac_priv(vnode_t *vp, cred_t *cr)
+{
+
+	if (secpolicy_fs_owner(vp->v_mount, cr) == 0)
+		return (0);
+	return (priv_check_cred(cr, PRIV_VFS_ADMIN));
+}
+
 int
 secpolicy_vnode_setattr(cred_t *cr, vnode_t *vp, struct vattr *vap,
     const struct vattr *ovap, int flags,

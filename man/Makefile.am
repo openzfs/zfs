@@ -11,6 +11,7 @@ dist_man_MANS = \
 	%D%/man1/test-runner.1 \
 	%D%/man1/zhack.1 \
 	%D%/man1/ztest.1 \
+	%D%/man1/zfs_aclscope_links.1 \
 	%D%/man1/zvol_wait.1 \
 	\
 	%D%/man5/vdev_id.conf.5 \

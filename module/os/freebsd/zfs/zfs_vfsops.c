@@ -615,6 +615,14 @@ acl_mode_changed_cb(void *arg, uint64_t newval)
 }
 
 static void
+acl_scope_changed_cb(void *arg, uint64_t newval)
+{
+	zfsvfs_t *zfsvfs = arg;
+
+	zfsvfs->z_acl_scope = newval;
+}
+
+static void
 acl_inherit_changed_cb(void *arg, uint64_t newval)
 {
 	zfsvfs_t *zfsvfs = arg;
@@ -774,6 +782,8 @@ zfs_register_callbacks(vfs_t *vfsp)
 	    zfs_prop_to_name(ZFS_PROP_ACLTYPE), acl_type_changed_cb, zfsvfs);
 	error = error ? error : dsl_prop_register(ds,
 	    zfs_prop_to_name(ZFS_PROP_ACLMODE), acl_mode_changed_cb, zfsvfs);
+	error = error ? error : dsl_prop_register(ds,
+	    zfs_prop_to_name(ZFS_PROP_ACLSCOPE), acl_scope_changed_cb, zfsvfs);
 	error = error ? error : dsl_prop_register(ds,
 	    zfs_prop_to_name(ZFS_PROP_ACLINHERIT), acl_inherit_changed_cb,
 	    zfsvfs);
@@ -1320,6 +1330,19 @@ zfs_domount(vfs_t *vfsp, char *osname)
 		    "acltype", &pval, NULL)))
 			goto out;
 		acl_type_changed_cb(zfsvfs, pval);
+		/*
+		 * aclscope=directory judges a file by the ACL it inherits
+		 * from its directory, so a snapshot needs both to judge as
+		 * its file system does.
+		 */
+		if ((error = dsl_prop_get_integer(osname,
+		    "aclscope", &pval, NULL)))
+			goto out;
+		acl_scope_changed_cb(zfsvfs, pval);
+		if ((error = dsl_prop_get_integer(osname,
+		    "aclinherit", &pval, NULL)))
+			goto out;
+		acl_inherit_changed_cb(zfsvfs, pval);
 		zfsvfs->z_issnap = B_TRUE;
 		zfsvfs->z_os->os_sync = ZFS_SYNC_DISABLED;
 

@@ -39,6 +39,7 @@
 #include <sys/zfs_ioctl.h>
 #include <sys/zap.h>
 #include <sys/zio_checksum.h>
+#include <sys/zfs_acl.h>
 #include <sys/zfs_znode.h>
 #include <zfs_fletcher.h>
 #include <sys/avl.h>
@@ -2015,6 +2016,18 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 
 		if (version >= ZPL_VERSION_SA)
 			*featureflags |= DMU_BACKUP_FEATURE_SA_SPILL;
+
+		/*
+		 * The value may be inherited, so ask for the property
+		 * rather than whether it was ever set on this dataset.
+		 */
+		uint64_t aclscope;
+		int err = dsl_prop_get_int_ds(to_ds,
+		    zfs_prop_to_name(ZFS_PROP_ACLSCOPE), &aclscope);
+		if (err != 0)
+			return (err);
+		if (aclscope == ZFS_ACLSCOPE_DIRECTORY)
+			*featureflags |= DMU_BACKUP_FEATURE_ACLSCOPE;
 	}
 
 	/* raw sends imply large_block_ok */

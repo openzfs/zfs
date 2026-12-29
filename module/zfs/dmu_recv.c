@@ -45,6 +45,7 @@
 #include <sys/zap.h>
 #include <sys/zvol.h>
 #include <sys/zio_checksum.h>
+#include <sys/zfs_acl.h>
 #include <sys/zfs_znode.h>
 #include <zfs_fletcher.h>
 #include <sys/avl.h>
@@ -667,6 +668,20 @@ recv_begin_check_feature_flags_impl(uint64_t featureflags, spa_t *spa)
 	    !spa_feature_is_enabled(spa, SPA_FEATURE_TINYZAP))
 		return (SET_ERROR(ENOTSUP));
 
+	/*
+	 * Refuse a file system with aclscope=directory where that value has
+	 * no effect.  It would be mounted with each file judged by its own
+	 * ACL, which may let in whom the directory's ACL keeps out.
+	 */
+	if (featureflags & DMU_BACKUP_FEATURE_ACLSCOPE) {
+#ifdef __FreeBSD__
+		if (!spa_feature_is_enabled(spa, SPA_FEATURE_ACLSCOPE))
+			return (SET_ERROR(ENOTSUP));
+#else
+		return (SET_ERROR(ENOTSUP));
+#endif
+	}
+
 	return (0);
 }
 
@@ -886,6 +901,40 @@ dmu_recv_begin_check(void *arg, dmu_tx_t *tx)
 	return (error);
 }
 
+/*
+ * The stream is of a file system that had aclscope=directory.  Properties
+ * may be missing from it, or not include an inherited one, so give ds the
+ * value unless it inherits it.  It is a received value, which zfs receive -o
+ * and -x go before.
+ */
+static void
+dmu_recv_aclscope_sync(dsl_dataset_t *ds, dmu_tx_t *tx)
+{
+	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	const char *name = zfs_prop_to_name(ZFS_PROP_ACLSCOPE);
+	uint64_t value = ZFS_ACLSCOPE_FILE;
+
+	if (!spa_feature_is_active(spa, SPA_FEATURE_ACLSCOPE))
+		spa_feature_incr(spa, SPA_FEATURE_ACLSCOPE, tx);
+
+	VERIFY0(dsl_prop_get_int_ds(ds, name, &value));
+	if (value == ZFS_ACLSCOPE_DIRECTORY)
+		return;
+	value = ZFS_ACLSCOPE_DIRECTORY;
+	dsl_prop_set_sync_impl(ds, name, ZPROP_SRC_RECEIVED,
+	    sizeof (value), 1, &value, tx);
+
+	/*
+	 * Without this zfs inherit does not go before a received value.  See
+	 * dsl_prop_set_hasrecvd().
+	 */
+	if (dsl_prop_get_int_ds(ds, ZPROP_HAS_RECVD, &value) != 0) {
+		value = 0;
+		dsl_prop_set_sync_impl(ds, ZPROP_HAS_RECVD, ZPROP_SRC_LOCAL,
+		    sizeof (value), 1, &value, tx);
+	}
+}
+
 static void
 dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 {
@@ -1097,6 +1146,13 @@ dmu_recv_begin_sync(void *arg, dmu_tx_t *tx)
 		    (void *)B_TRUE, tx);
 		newds->ds_feature[SPA_FEATURE_LARGE_MICROZAP] = (void *)B_TRUE;
 	}
+
+	/*
+	 * Set it on the temporary clone of an existing file system as well,
+	 * for zfs send --saved to find.
+	 */
+	if ((featureflags & DMU_BACKUP_FEATURE_ACLSCOPE) && !drc->drc_heal)
+		dmu_recv_aclscope_sync(newds, tx);
 
 	/*
 	 * If we actually created a non-clone, we need to create the objset
@@ -1332,6 +1388,10 @@ dmu_recv_resume_begin_sync(void *arg, dmu_tx_t *tx)
 	drba->drba_cookie->drc_ds = ds;
 	VERIFY0(dmu_objset_from_ds(ds, &drba->drba_cookie->drc_os));
 	drba->drba_cookie->drc_should_save = B_TRUE;
+
+	/* The value may have been set since the first part was sent. */
+	if (featureflags & DMU_BACKUP_FEATURE_ACLSCOPE)
+		dmu_recv_aclscope_sync(ds, tx);
 
 	spa_history_log_internal_ds(ds, "resume receive", tx, " ");
 }
@@ -5833,6 +5893,10 @@ dmu_recv_end_sync(void *arg, dmu_tx_t *tx)
 
 		newsnapobj =
 		    dsl_dataset_phys(origin_head)->ds_prev_snap_obj;
+
+		/* Not before now, as received properties are cleared first. */
+		if (drc->drc_featureflags & DMU_BACKUP_FEATURE_ACLSCOPE)
+			dmu_recv_aclscope_sync(origin_head, tx);
 
 		dsl_dataset_rele(origin_head, FTAG);
 		dsl_destroy_head_sync_impl(drc->drc_ds, tx);

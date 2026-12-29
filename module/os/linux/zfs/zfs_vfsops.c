@@ -1446,7 +1446,7 @@ zfs_domount(struct super_block *sb, const char *osname,
     vfs_t *vfs, int silent)
 {
 	struct inode *root_inode = NULL;
-	uint64_t recordsize;
+	uint64_t recordsize, aclscope;
 	int error = 0;
 	zfsvfs_t *zfsvfs = NULL;
 	int canwrite;
@@ -1469,6 +1469,18 @@ zfs_domount(struct super_block *sb, const char *osname,
 	 */
 	if (!canwrite)
 		vfs->vfs_readonly = B_TRUE;
+
+	/*
+	 * aclscope=directory is not implemented here.  Judging each file
+	 * by its own ACL would hand out what its directory withholds, so
+	 * do not mount such a file system, not even read-only.
+	 */
+	error = dsl_prop_get_integer(osname,
+	    zfs_prop_to_name(ZFS_PROP_ACLSCOPE), &aclscope, NULL);
+	if (error)
+		return (error);
+	if (aclscope == ZFS_ACLSCOPE_DIRECTORY)
+		return (SET_ERROR(EOPNOTSUPP));
 
 	error = zfsvfs_create(osname, vfs->vfs_readonly, &zfsvfs);
 	if (error)

@@ -491,6 +491,7 @@ systemctl --system daemon-reload >/dev/null || true
 %{_sbindir}/*
 %{_bindir}/raidz_test
 %{_bindir}/zvol_wait
+%{_bindir}/zfs_aclscope_links
 # Optional Python 3 scripts
 %{_bindir}/zarcsummary
 %{_bindir}/zarcstat

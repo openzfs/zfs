@@ -1,0 +1,57 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026 by Showta Ishizaki
+.\"
+.Dd December 26, 2026
+.Dt ZFS_ACLSCOPE_LINKS 1
+.Os
+.
+.Sh NAME
+.Nm zfs_aclscope_links
+.Nd list files that aclscope=directory judges by a directory not their own
+.Sh SYNOPSIS
+.Nm
+.Ar mountpoint
+.
+.Sh DESCRIPTION
+With
+.Sy aclscope Ns = Ns Sy directory
+.Pq see Xr zfsprops 7
+a file is judged by the ACL of one directory, the one it was last linked
+into.
+.Nm
+walks the file system mounted at
+.Ar mountpoint
+and lists the files that have a name in another directory, or more links
+than it finds names, with the directory that decides for each.
+They can then be moved or relinked before the property is set.
+.Pp
+In the output a tab, a newline and a backslash in a name are shown as
+.Qq \et ,
+.Qq \en
+and
+.Qq \e\e .
+A directory that has another file system mounted on it is not walked.
+.
+.Sh EXIT STATUS
+.Bl -tag -compact -width "0"
+.It Sy 0
+There are no such files.
+.It Sy 1
+Some were listed.
+.It Sy 2
+An error occurred.
+.El
+.
+.Sh SEE ALSO
+.Xr zfsprops 7 ,
+.Xr zfs_ids_to_path 8

@@ -825,6 +825,11 @@ zpool_feature_init(void)
 	    ZFEATURE_FLAG_NO_UPGRADE,
 	    ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
 
+	zfeature_register(SPA_FEATURE_ACLSCOPE,
+	    "org.openzfs:aclscope", "aclscope",
+	    "Access decided by the directory's ACL (aclscope=directory).",
+	    0, ZFEATURE_TYPE_BOOLEAN, NULL, sfeatures);
+
 	zfs_mod_list_supported_free(sfeatures);
 }
 

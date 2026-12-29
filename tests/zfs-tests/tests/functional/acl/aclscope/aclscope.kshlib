@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Showta Ishizaki
+#
+
+. $STF_SUITE/include/libtest.shlib
+. $STF_SUITE/tests/functional/acl/acl_common.kshlib
+
+#
+# aclscope_setcmd <path> <user|owner@|group@> <perms> <flags> <allow|deny>
+#
+# Prints the command that puts the entry first in the ACL of <path>, for
+# user_run as well as for eval.
+#
+function aclscope_setcmd
+{
+	typeset path=$1 user=$2 perms=$3 flags=$4 type=$5
+
+	[[ $user == *@ ]] || user=user:$user
+	echo "setfacl -a 0 $user:$perms:$flags:$type $path"
+}
+
+function aclscope_add
+{
+	log_must eval "$(aclscope_setcmd "$@")"
+}
+
+# Put back the ACL a 0700 mode makes, which grants others nothing.
+function aclscope_reset
+{
+	log_must setfacl -b $1
+}
+
+# Take the first entry out of the ACL of a directory.
+function aclscope_del0
+{
+	log_must setfacl -x 0 $1
+}
+
+function aclscope_getacl
+{
+	getfacl -q $1
+}
+
+# What a user's entry looks like in aclscope_getacl's output
+function aclscope_who
+{
+	echo "user:$1:"
+}
+
+#
+# aclscope_stat <mode|uid|owner|group> <path>
+#
+function aclscope_stat
+{
+	typeset fmt
+
+	case $1 in
+	mode)	fmt=%Lp ;;
+	uid)	fmt=%u ;;
+	owner)	fmt=%Su ;;
+	group)	fmt=%Sg ;;
+	esac
+	stat -f $fmt $2
+}
+
+#
+# aclscope_nodump <on|off> <path>
+#
+# Prints the command that sets or clears the nodump flag, for user_run
+# as well as for eval.
+#
+function aclscope_nodump
+{
+	[[ $1 == on ]] && echo "chflags nodump $2" || echo "chflags dump $2"
+}
+
+function aclscope_has_nodump
+{
+	ls -lod $1 | grep -q nodump
+}
+
+function aclscope_set_cache
+{
+	log_must set_tunable32 ACLSCOPE_CACHE $1
+}
+
+#
+# Give a directory an ACL in the shape AFS would: rights on the
+# directory itself, and rights for the files in it as inherit-only
+# entries.  owner@, group@ and everyone@ are left with nothing that
+# matters, so only the named users count.
+#
+# aclscope_dir <dir> <user> <dir perms> <file perms> [<user> ...]
+#
+function aclscope_dir
+{
+	typeset dir=$1
+	shift
+
+	log_must chmod 0700 $dir
+	aclscope_bare $dir
+	while (($# >= 3)); do
+		aclscope_add $dir $1 $3 fdi allow
+		aclscope_add $dir $1 $2 d allow
+		shift 3
+	done
+}
+
+#
+# Leave a directory an ACL that gives nobody anything.  setfacl -b makes
+# the trivial ACL of the mode the ACL itself implies, and under
+# aclscope=directory chmod leaves the ACL alone, so a chmod before it
+# does not close the directory.  getfacl does not show owner@ and
+# group@, which grant nothing under aclscope=directory, so everyone@ is
+# all that is left to replace with an entry that gives nothing.
+#
+function aclscope_bare
+{
+	log_must setfacl -b $1
+	log_must setfacl -a 0 everyone@::allow $1
+	log_must setfacl -x 1 $1
+}
+
+#
+# aclscope_eacces <user> <command ...>
+#
+# The command run as the user fails with EACCES.
+#
+function aclscope_eacces
+{
+	user_run "$@" && log_fail "$* succeeded"
+	grep -q "Permission denied" $TEST_BASE_DIR/err || \
+	    log_fail "$* did not fail with EACCES"
+}
+
+#
+# aclscope_eperm <user> <command ...>
+#
+# The command run as the user fails with EPERM.
+#
+function aclscope_eperm
+{
+	user_run "$@" && log_fail "$* succeeded"
+	grep -q "Operation not permitted" $TEST_BASE_DIR/err || \
+	    log_fail "$* did not fail with EPERM"
+}
+
+function aclscope_on
+{
+	log_must zfs set aclscope=directory $TESTPOOL/$TESTFS
+}
+
+function aclscope_cleanup
+{
+	log_must zfs inherit aclscope $TESTPOOL/$TESTFS
+	rm -rf $TESTDIR/*
+}
+
+# Read, write and stat as AFS rlidwk would allow
+DIRRW="rwxpDaRcs"
+FILERW="rwpdaARWcs"
+FILER="raRcs"
+
+#
+# Checks that go on after a failure, so that one run shows every case
+# that fails; aclscope_soft_done fails the test at the end if any did.
+#
+function aclscope_soft_fail
+{
+	log_note "FAILED: $*"
+	ACLSCOPE_FAILED=1
+}
+
+function aclscope_mustnot
+{
+	"$@" && aclscope_soft_fail "$* unexpectedly succeeded"
+	return 0
+}
+
+function aclscope_soft_done
+{
+	[[ -z $ACLSCOPE_FAILED ]] || \
+	    log_fail "some checks failed; see FAILED above"
+}

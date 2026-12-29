@@ -50,7 +50,12 @@ extern "C" {
 	uint64_t		z_gid;          \
 	uint64_t		z_gen;          \
 	uint64_t		z_atime[2];     \
-	uint64_t		z_links;
+	uint64_t		z_links;	\
+	uint64_t		z_acl_gen;	\
+	zfs_acl_t		*z_dirscope_acl;	\
+	uint64_t		z_dirscope_pobj;	\
+	uint64_t		z_dirscope_pgen;	\
+	uint_t			z_dirscope_inherit;
 
 #define	ZFS_LINK_MAX	UINT64_MAX
 
