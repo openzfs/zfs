@@ -14,7 +14,7 @@ on:
         type: string
         required: false
         default: ""
-        description: "(optional) Only run on this specific OS (like 'fedora44' or 'alpine3-24')"
+        description: "(optional) Only run on this specific OS (like 'fedora44' or 'alpine3-25')"
 
 concurrency:
   group: >-
@@ -100,9 +100,9 @@ jobs:
           # runs the PR head's scripts.  A head from before a target was
           # renamed only knows its old name, so test that head under it.
           if ${{ github.event_name == 'pull_request' }}; then
-            renamed='{"freebsd15-2r": "freebsd15-1r"}'
+            renamed='{"alpine3-25": "alpine3-24", "freebsd15-2r": "freebsd15-1r"}'
             for new in $(jq -r 'keys[]' <<< "$renamed"); do
-              if ! git grep -q -e "^  $new)" "$head" -- \
+              if ! git grep -q -e "^  $new[*]*)" "$head" -- \
                   .github/workflows/scripts/qemu-2-start.sh; then
                 os_json=$(jq -c --arg new "$new" --argjson map "$renamed" \
                   'map(if . == $new then $map[$new] else . end)' <<< "$os_json")
