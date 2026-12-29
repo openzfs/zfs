@@ -4053,6 +4053,11 @@ zpool_vdev_attach(zpool_handle_t *zhp, const char *old_disk,
 				zfs_error_aux(hdl,
 				    "cannot replace a replacing device");
 			}
+		} else if (rebuild &&
+		    strcmp(type, VDEV_TYPE_ANYMIRROR) == 0) {
+			zfs_error_aux(hdl,
+			    "sequential reconstruction is not supported on "
+			    "AnyRAID vdevs; attach without -s adds capacity");
 		} else if (strcmp(type, VDEV_TYPE_RAIDZ) == 0) {
 			zfs_error_aux(hdl,
 			    "raidz_expansion feature must be enabled "

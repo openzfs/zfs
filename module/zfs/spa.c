@@ -8642,6 +8642,17 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	if (replacing && (raidz || anyraid))
 		return (spa_vdev_exit(spa, NULL, txg, ENOTSUP));
 
+	if (rebuild && anyraid) {
+		/*
+		 * An AnyRAID attach only adds capacity: the new child is
+		 * given the tiles allocated after it was added, and a tile
+		 * cannot be reconstructed from the space maps of the
+		 * children it happens to live on.  Refuse the request
+		 * rather than silently expanding the vdev.
+		 */
+		return (spa_vdev_exit(spa, NULL, txg, ENOTSUP));
+	}
+
 	if (raidz) {
 		if (!spa_feature_is_enabled(spa, SPA_FEATURE_RAIDZ_EXPANSION))
 			return (spa_vdev_exit(spa, NULL, txg, ENOTSUP));

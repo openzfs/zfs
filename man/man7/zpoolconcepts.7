@@ -197,6 +197,14 @@ Note that tiles will only be allocated from degraded or offline disks if all
 healthy disks are full; this can result in less space efficient use of tiles,
 but is important to keep data integrity high.
 .Pp
+Note that
+.Sy zpool attach -s
+is not supported on
+.Sy anymirror
+vdevs: attaching a device only adds capacity, by giving the new device the
+tiles allocated after it was added, so there is nothing to sequentially
+reconstruct.
+.Pp
 The desired parity value (N) is specified in the
 .Sy anymirrorN
 string you pass when creating/adding the vdev group.
