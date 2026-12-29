@@ -973,6 +973,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_list/cleanup.ksh \
 	functional/cli_root/zfs_list/setup.ksh \
 	functional/cli_root/zfs_list/zfs_list_009_pos.ksh \
+	functional/cli_root/zfs_list/zfs_list_escape.ksh \
 	functional/cli_root/zfs_load-key/cleanup.ksh \
 	functional/cli_root/zfs_load-key/setup.ksh \
 	functional/cli_root/zfs_load-key/zfs_load-key_all.ksh \
