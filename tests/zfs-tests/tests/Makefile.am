@@ -1892,6 +1892,7 @@ ZTS_SCRIPT_FILES = \
 	functional/failmode/failmode_vdev_state.ksh \
 	functional/failmode/failmode_vdev_detach.ksh \
 	functional/failmode/failmode_dio_unwritable.ksh \
+	functional/failmode/failmode_zil_crash_issue.ksh \
 	functional/failmode/setup.ksh \
 	functional/fallocate/cleanup.ksh \
 	functional/fallocate/fallocate_extend_timestamps.ksh \
