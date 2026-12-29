@@ -568,6 +568,13 @@ zio_checksum_error(zio_t *zio, zio_bad_cksum_t *info)
 			size = SPA_OLD_GANGBLOCKSIZE;
 	}
 
+	/*
+	 * On a corrupt block pointer, PSIZE can exceed the size of the buffer
+	 * that was allocated for the read.
+	 */
+	if (size > zio->io_size)
+		return (SET_ERROR(ECKSUM));
+
 	error = zio_checksum_error_impl(zio, checksum, data, size, offset,
 	    info);
 	if (error && bp && BP_IS_GANG(bp) && size > SPA_OLD_GANGBLOCKSIZE) {
