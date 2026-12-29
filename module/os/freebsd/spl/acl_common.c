@@ -369,6 +369,15 @@ ace_trivial_common(void *acep, int aclcnt,
 		 */
 		if (mask & (ACE_DELETE|ACE_DELETE_CHILD))
 			return (1);
+
+		/*
+		 * The mode grants write_data and append_data together
+		 * (RFC 8881 6.3.2), so an entry naming only one of them
+		 * cannot be expressed by the mode.
+		 */
+		if (!(mask & ACE_WRITE_DATA) != !(mask & ACE_APPEND_DATA))
+			return (1);
+
 		/*
 		 * only allow owner@ to have
 		 * write_acl/write_owner/write_attributes/write_xattr/
