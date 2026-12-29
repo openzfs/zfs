@@ -129,6 +129,8 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/vdev_set_props
 	libzfs_core.la \
 	libnvpair.la
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/extsize
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/ereports
 %C%_ereports_LDADD = \
 	libnvpair.la \
