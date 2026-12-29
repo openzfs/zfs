@@ -1412,6 +1412,16 @@ zap_cursor_retrieve(zap_cursor_t *zc, zap_attribute_t *za)
 		mze_tofind.mze_hash = zc->zc_hash >> 32;
 		mze_tofind.mze_cd = zc->zc_cd;
 
+		/*
+		 * zc_cd is past the largest cd that fits in mze_cd, so advance
+		 * to the next hash.  mze_hash can't overflow, because microzap
+		 * hashes have 28 bits, so its low 4 bits are always zero.
+		 */
+		if (zc->zc_cd > UINT16_MAX) {
+			mze_tofind.mze_hash++;
+			mze_tofind.mze_cd = 0;
+		}
+
 		mzap_ent_t *mze = zfs_btree_find(&zc->zc_zap->zap_m.zap_tree,
 		    &mze_tofind, &idx);
 		if (mze == NULL) {
