@@ -94,6 +94,37 @@ zpl_dirty_inode(struct inode *ip, int flags)
 }
 
 /*
+ * Data written through a shared mapping is only in the page cache until
+ * zfs_putpage() copies it to the DMU, and evicting the inode discards it.
+ *
+ * Pages under writeback count too: if that fails (eg over quota or pool
+ * suspended), zfs_page_writeback_done() dirties the page again to be retried,
+ * and the flusher holds no inode reference to prevent an eviction meanwhile.
+ *
+ * Pages move between these tags only under the i_pages lock, and a failed
+ * writeback sets DIRTY before it clears WRITEBACK. Without the lock, we could
+ * look at each tag just when the page has the other.
+ */
+static boolean_t
+zpl_inode_has_unwritten_pages(struct inode *ip)
+{
+	struct address_space *mapping = ip->i_mapping;
+	unsigned long flags;
+	boolean_t unwritten;
+
+	/* read() and write() bypass the page cache, so most inodes have none */
+	if (mapping->nrpages == 0)
+		return (B_FALSE);
+
+	xa_lock_irqsave(&mapping->i_pages, flags);
+	unwritten = mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) ||
+	    mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK);
+	xa_unlock_irqrestore(&mapping->i_pages, flags);
+
+	return (unwritten);
+}
+
+/*
  * ->drop_inode() is called when the last reference to an inode is released.
  * Its return value indicates if the inode should be destroyed immediately, or
  * cached on the superblock structure.
@@ -114,11 +145,15 @@ zpl_dirty_inode(struct inode *ip, int flags)
  * Note that the "last reference" doesn't always mean the last _userspace_
  * reference; the dentry cache also holds a reference, so "busy" inodes will
  * still be kept alive that way (subject to dcache tuning).
+ *
+ * An inode with unwritten pages is never destroyed early; see
+ * zpl_inode_has_unwritten_pages(). It's cached as if zfs_delete_inode=0, and
+ * freed once the kernel has reclaimed its pages, or at unmount.
  */
 static int
 zpl_drop_inode(struct inode *ip)
 {
-	if (zfs_delete_inode)
+	if (zfs_delete_inode && !zpl_inode_has_unwritten_pages(ip))
 		return (generic_delete_inode(ip));
 	return (generic_drop_inode(ip));
 }

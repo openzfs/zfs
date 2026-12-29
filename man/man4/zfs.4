@@ -2929,6 +2929,12 @@ will immediately release unused inodes and their associated memory back to the
 dbuf cache or the ARC for reuse, but may reduce performance if inodes are
 frequently evicted and reloaded.
 .Pp
+An inode with data written through a shared
+.Xr mmap 2
+mapping that has not yet been written back is not released early.
+It stays cached, even after it is written back, until the kernel reclaims its
+pages or the filesystem is unmounted.
+.Pp
 This parameter is only available on Linux.
 .
 .It Sy zfs_delete_dentry Ns = Ns Sy 0 Ns | Ns 1 Pq int
