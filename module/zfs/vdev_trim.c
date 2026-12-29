@@ -514,9 +514,14 @@ vdev_trim_range(trim_args_t *ta, uint64_t start, uint64_t size)
 	/*
 	 * Limit manual TRIM I/Os to the requested rate.  This does not
 	 * apply to automatic TRIM since no per vdev rate can be specified.
+	 *
+	 * A detach can free vdev_top while we wait without SCL_STATE, so
+	 * only check our own vdev here.  A removal or an expansion of
+	 * vdev_top asks us to stop first.
 	 */
 	if (ta->trim_type == TRIM_TYPE_MANUAL) {
-		while (vd->vdev_trim_rate != 0 && !vdev_trim_should_stop(vd) &&
+		while (vd->vdev_trim_rate != 0 &&
+		    !vd->vdev_trim_exit_wanted && vdev_writeable(vd) &&
 		    vdev_trim_calculate_rate(ta) > vd->vdev_trim_rate) {
 			cv_timedwait_idle(&vd->vdev_trim_io_cv,
 			    &vd->vdev_trim_io_lock, ddi_get_lbolt() +
