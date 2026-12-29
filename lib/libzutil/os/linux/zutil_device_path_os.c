@@ -164,25 +164,25 @@ zfs_strip_path(const char *path)
 static char *
 zfs_read_sysfs_file(char *filepath)
 {
-	char buf[4096];	/* all sysfs files report 4k size */
 	char *str = NULL;
+	size_t cap = 0;
+	ssize_t len;
 
 	FILE *fp = fopen(filepath, "r");
 	if (fp == NULL) {
 		return (NULL);
 	}
-	if (fgets(buf, sizeof (buf), fp) == buf) {
-		/* success */
-
-		/* Remove the last newline (if any) */
-		size_t len = strlen(buf);
-		if (buf[len - 1] == '\n') {
-			buf[len - 1] = '\0';
-		}
-		str = strdup(buf);
+	len = getline(&str, &cap, fp);
+	fclose(fp);
+	if (len == -1) {
+		free(str);
+		return (NULL);
 	}
 
-	fclose(fp);
+	/* Remove the last newline (if any) */
+	if (len > 0 && str[len - 1] == '\n') {
+		str[len - 1] = '\0';
+	}
 
 	return (str);
 }
@@ -207,7 +207,7 @@ zfs_get_pci_slots_sys_path(const char *dev_name)
 	char *address1 = NULL;
 	char *address2 = NULL;
 	char *path = NULL;
-	char buf[MAXPATHLEN];
+	char *syspath = NULL;
 	const char *tmp;
 	char *tmp2;
 
@@ -219,10 +219,11 @@ zfs_get_pci_slots_sys_path(const char *dev_name)
 	if (strncmp("nvme", dev_name, 4) != 0)
 		return (NULL);
 
-	(void) snprintf(buf, sizeof (buf), "/sys/block/%s/device/address",
-	    dev_name);
+	if (asprintf(&syspath, "/sys/block/%s/device/address", dev_name) == -1)
+		return (NULL);
 
-	address1 = zfs_read_sysfs_file(buf);
+	address1 = zfs_read_sysfs_file(syspath);
+	free(syspath);
 	if (!address1)
 		return (NULL);
 
@@ -253,10 +254,12 @@ zfs_get_pci_slots_sys_path(const char *dev_name)
 		if (!zfs_isnumber(ep->d_name))
 			continue;
 
-		(void) snprintf(buf, sizeof (buf),
-		    "/sys/bus/pci/slots/%s/address", ep->d_name);
+		if (asprintf(&syspath, "/sys/bus/pci/slots/%s/address",
+		    ep->d_name) == -1)
+			continue;
 
-		address2 = zfs_read_sysfs_file(buf);
+		address2 = zfs_read_sysfs_file(syspath);
+		free(syspath);
 		if (!address2)
 			continue;
 
@@ -301,13 +304,13 @@ zfs_get_enclosure_sysfs_path(const char *dev_name)
 {
 	DIR *dp = NULL;
 	struct dirent *ep;
-	char buf[MAXPATHLEN];
+	char *buf = NULL;
 	const char *tmp0;
 	char *tmp1 = NULL;
 	char *tmp2 = NULL;
 	char *tmp3 = NULL;
 	char *path = NULL;
-	size_t size;
+	ssize_t size;
 	int tmpsize;
 
 	if (dev_name == NULL)
@@ -344,10 +347,16 @@ zfs_get_enclosure_sysfs_path(const char *dev_name)
 			break;
 		}
 
-		size = readlink(tmp2, buf, sizeof (buf));
+		if (buf == NULL) {
+			buf = malloc(MAXPATHLEN);
+			if (buf == NULL)
+				break;
+		}
+
+		size = readlink(tmp2, buf, MAXPATHLEN);
 
 		/* Did readlink fail or crop the link name? */
-		if (size == -1 || size >= sizeof (buf))
+		if (size == -1 || size >= MAXPATHLEN)
 			break;
 
 		/*
@@ -377,6 +386,7 @@ zfs_get_enclosure_sysfs_path(const char *dev_name)
 	}
 
 end:
+	free(buf);
 	free(tmp2);
 	free(tmp1);
 
@@ -648,18 +658,23 @@ is_mpath_whole_disk(const char *path)
 {
 	struct udev *udev;
 	struct udev_device *dev = NULL;
-	char nodepath[MAXPATHLEN];
+	char *nodepath;
 	char *sysname;
 
-	if (realpath(path, nodepath) == NULL)
+	if ((nodepath = realpath(path, NULL)) == NULL)
 		return (B_FALSE);
 	sysname = strrchr(nodepath, '/') + 1;
-	if (strncmp(sysname, "dm-", 3) != 0)
+	if (strncmp(sysname, "dm-", 3) != 0) {
+		free(nodepath);
 		return (B_FALSE);
-	if ((udev = udev_new()) == NULL)
+	}
+	if ((udev = udev_new()) == NULL) {
+		free(nodepath);
 		return (B_FALSE);
-	if ((dev = udev_device_new_from_subsystem_sysname(udev, "block",
-	    sysname)) == NULL) {
+	}
+	dev = udev_device_new_from_subsystem_sysname(udev, "block", sysname);
+	free(nodepath);
+	if (dev == NULL) {
 		udev_device_unref(dev);
 		return (B_FALSE);
 	}

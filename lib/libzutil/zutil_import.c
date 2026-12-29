@@ -1468,11 +1468,11 @@ zpool_find_import_scan_dir(libpc_handle_t *hdl, pthread_mutex_t *lock,
     avl_tree_t *cache, const char *dir, int order)
 {
 	int error;
-	char path[MAXPATHLEN];
+	char *path;
 	struct dirent64 *dp;
 	DIR *dirp;
 
-	if (realpath(dir, path) == NULL) {
+	if ((path = realpath(dir, NULL)) == NULL) {
 		error = errno;
 		if (error == ENOENT)
 			return (0);
@@ -1489,6 +1489,7 @@ zpool_find_import_scan_dir(libpc_handle_t *hdl, pthread_mutex_t *lock,
 		zutil_error_aux(hdl, "%s", zfs_strerror(error));
 		(void) zutil_error_fmt(hdl, LPC_BADPATH,
 		    "cannot open '%s'", path);
+		free(path);
 		return (error);
 	}
 
@@ -1515,6 +1516,7 @@ zpool_find_import_scan_dir(libpc_handle_t *hdl, pthread_mutex_t *lock,
 	}
 
 	(void) closedir(dirp);
+	free(path);
 	return (0);
 }
 
@@ -1523,7 +1525,7 @@ zpool_find_import_scan_path(libpc_handle_t *hdl, pthread_mutex_t *lock,
     avl_tree_t *cache, const char *dir, int order)
 {
 	int error = 0;
-	char path[MAXPATHLEN];
+	char *path = NULL;
 	char *d = NULL;
 	ssize_t dl;
 	const char *dpath, *name;
@@ -1541,7 +1543,7 @@ zpool_find_import_scan_path(libpc_handle_t *hdl, pthread_mutex_t *lock,
 	else
 		dpath = d = zutil_strndup(hdl, dir, dl);
 
-	if (realpath(dpath, path) == NULL) {
+	if ((path = realpath(dpath, NULL)) == NULL) {
 		error = errno;
 		if (error == ENOENT) {
 			error = 0;
@@ -1557,6 +1559,7 @@ zpool_find_import_scan_path(libpc_handle_t *hdl, pthread_mutex_t *lock,
 	zpool_find_import_scan_add_slice(hdl, lock, cache, path, name, order);
 
 out:
+	free(path);
 	free(d);
 	return (error);
 }
