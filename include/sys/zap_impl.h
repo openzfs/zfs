@@ -359,6 +359,11 @@ typedef struct zap_name {
 } zap_name_t;
 
 /*
+ * Returns true if normflags is valid for u8_textprep_str().
+ */
+boolean_t zap_normflags_valid(int normflags);
+
+/*
  * Allocate a zap_name_t. The longname flag ensures there is enough room to
  * hold a long filename when the 'longname' pool feature is active.
  */

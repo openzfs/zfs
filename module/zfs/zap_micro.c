@@ -308,6 +308,18 @@ mzap_open(dmu_buf_t *db)
 	}
 
 	/*
+	 * Names can't be normalized, hashed or matched with invalid flags. ZAPs
+	 * with integer keys don't use them.
+	 */
+	zap->zap_normflags = zap->zap_ismicro ?
+	    zap_m_phys(zap)->mz_normflags : zap_f_phys(zap)->zap_normflags;
+	if (!(zap_getflags(zap) & ZAP_FLAG_UINT64_KEY) &&
+	    !zap_normflags_valid(zap->zap_normflags)) {
+		winner = NULL;
+		goto handle_winner;
+	}
+
+	/*
 	 * Make sure that zap_ismicro is set before we let others see it,
 	 * because zap_lock() checks zap_ismicro without the lock held.
 	 */
@@ -319,7 +331,6 @@ mzap_open(dmu_buf_t *db)
 
 	if (zap->zap_ismicro) {
 		zap->zap_salt = zap_m_phys(zap)->mz_salt;
-		zap->zap_normflags = zap_m_phys(zap)->mz_normflags;
 		zap->zap_m.zap_num_chunks = db->db_size / MZAP_ENT_LEN - 1;
 
 		mzap_phys_t *mzp = zap_m_phys(zap);
@@ -394,7 +405,6 @@ mzap_open(dmu_buf_t *db)
 		zap_name_free(zn);
 	} else {
 		zap->zap_salt = zap_f_phys(zap)->zap_salt;
-		zap->zap_normflags = zap_f_phys(zap)->zap_normflags;
 
 		ASSERT3U(sizeof (struct zap_leaf_header), ==,
 		    2*ZAP_LEAF_CHUNKSIZE);
