@@ -441,9 +441,23 @@ vdev_disk_open(vdev_t *v, uint64_t *psize, uint64_t *max_psize,
 			bdh = vdev_blkdev_get_by_path(v->vdev_path, smode,
 			    zfs_vdev_holder);
 
-			if (likely(!BDH_IS_ERR(bdh)))
-				/* Device open, nothing more to consider. */
-				break;
+			if (likely(!BDH_IS_ERR(bdh))) {
+				/*
+				 * Capacity may not be ready yet and usually
+				 * reads as 0. Release the handle and retry by
+				 * reopening.
+				 */
+				if (bdev_capacity(BDH_BDEV(bdh)) != 0)
+					break;
+
+				vdev_blkdev_put(bdh, smode, zfs_vdev_holder);
+				bdh = NULL;
+				err = -ENXIO;
+				schedule_timeout_interruptible(
+				    MSEC_TO_TICK(10));
+
+				continue;
+			}
 
 			err = BDH_PTR_ERR(bdh);
 		}
