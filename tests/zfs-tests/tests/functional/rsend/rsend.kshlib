@@ -836,3 +836,68 @@ function recursive_cksum
 		;;
 	esac
 }
+
+#
+# send_refused SNAPSHOT MESSAGE STREAM ERRFILE
+# 'zfs send -R SNAPSHOT' and 'zfs send -R -nv SNAPSHOT' must fail with exit
+# status 1 and an error that contains MESSAGE, before writing any of the
+# stream, and leave no '.send-' holds behind.
+#
+function send_refused
+{
+	typeset snap=$1 msg=$2 stream=$3 errfile=$4
+	typeset -i ret
+	typeset opts holds
+
+	for opts in "-R" "-R -nv"; do
+		rm -f $stream $errfile
+		# A broken libzfs may never return: bound it.
+		timeout 120 zfs send $opts $snap >$stream 2>$errfile
+		ret=$?
+		cat $errfile
+		(( ret == 124 )) && \
+		    log_fail "zfs send $opts $snap did not finish (hung)"
+		(( ret == 1 )) || \
+		    log_fail "zfs send $opts $snap exited $ret, expected 1"
+		log_must grep -qF "cannot send '$snap'" $errfile
+		log_must grep -qF "$msg" $errfile
+		if [[ $opts == "-R" && -s $stream ]]; then
+			log_fail "zfs send $opts $snap wrote" \
+			    "$(wc -c <$stream) bytes"
+		fi
+		log_note "zfs send $opts $snap refused: $(cat $errfile)"
+	done
+
+	holds=$(zfs list -H -r -t snapshot -o name ${snap%@*} | \
+	    xargs zfs holds -H | grep -F .send-)
+	[[ -n $holds ]] && log_fail "holds left behind: $holds"
+	return 0
+}
+
+#
+# destroy_cycle_tree DATASET
+# Destroy DATASET and everything below it, also when a file system in it
+# is a clone of a snapshot of its own descendant ("zfs destroy -R" stops
+# at such a recursive dependency): first rename each such origin out of
+# the tree, next to DATASET, then destroy both.
+#
+function destroy_cycle_tree
+{
+	typeset top=$1 fs origin moved
+	typeset -i n=0
+
+	datasetexists $top || return 0
+	for fs in $(zfs list -H -r -t filesystem,volume -o name $top); do
+		datasetexists $fs || continue
+		origin=$(get_prop origin $fs)
+		[[ $origin == $fs/* ]] || continue
+		log_must zfs rename ${origin%@*} $top-cycle$n
+		moved="$moved $top-cycle$n"
+		((n += 1))
+	done
+	destroy_dataset $top -R
+	for fs in $moved; do
+		datasetexists $fs && destroy_dataset $fs -R
+	done
+	return 0
+}

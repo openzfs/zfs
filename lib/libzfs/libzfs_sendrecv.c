@@ -59,9 +59,15 @@
 #include <sys/socket.h>
 #include <sys/sha2.h>
 
+typedef struct recv_state {
+	boolean_t rs_seed_complete;
+	nvlist_t *rs_dryrun_snaps;
+	nvlist_t *rs_dryrun_datasets;
+} recv_state_t;
+
 static int zfs_receive_impl(libzfs_handle_t *, const char *, const char *,
     recvflags_t *, int, const char *, nvlist_t *, avl_tree_t *, char **,
-    const char *, nvlist_t *);
+    const char *, nvlist_t *, recv_state_t *);
 static int guid_to_name_redact_snaps(libzfs_handle_t *hdl, const char *parent,
     uint64_t guid, boolean_t bookmark_ok, uint64_t *redact_snap_guids,
     uint64_t num_redact_snaps, char *name);
@@ -1425,6 +1431,41 @@ dump_filesystem(zfs_handle_t *zhp, send_dump_data_t *sdd)
 }
 
 /*
+ * When "zfs promote" has made the send root a clone of a snapshot of one
+ * of its descendants, dump_filesystems() sends that descendant (the seed)
+ * up to the origin snapshot first, and the send root may then go before
+ * it.  Find the origin's guid (0 if there is none) and, for a full send,
+ * the seed and the origin's short snapshot name.
+ */
+static int
+send_root_seed(zfs_handle_t *rzhp, const char *fromsnap, avl_tree_t *fsavl,
+    uint64_t *seed_guid, nvlist_t **seed_fs, const char **seed_snap)
+{
+	const char *root_origin = rzhp->zfs_dmustats.dds_origin;
+	size_t root_len = strlen(rzhp->zfs_name);
+
+	*seed_guid = 0;
+	*seed_fs = NULL;
+	*seed_snap = NULL;
+	if (strncmp(root_origin, rzhp->zfs_name, root_len) != 0 ||
+	    root_origin[root_len] != '/')
+		return (0);
+
+	zfs_handle_t *origin = zfs_open(rzhp->zfs_hdl, root_origin,
+	    ZFS_TYPE_SNAPSHOT);
+	if (origin == NULL)
+		return (-1);
+	if (fromsnap == NULL ||
+	    get_snap_txg(rzhp->zfs_hdl, rzhp->zfs_name, fromsnap) >=
+	    zfs_prop_get_int(origin, ZFS_PROP_CREATETXG))
+		*seed_guid = origin->zfs_dmustats.dds_guid;
+	zfs_close(origin);
+	if (fromsnap == NULL)
+		*seed_fs = fsavl_find(fsavl, *seed_guid, seed_snap);
+	return (0);
+}
+
+/*
  * Send all snapshots for all filesystems in sdd.
  */
 static int
@@ -1432,6 +1473,9 @@ dump_filesystems(zfs_handle_t *rzhp, send_dump_data_t *sdd)
 {
 	nvpair_t *fspair;
 	boolean_t needagain, progress;
+	nvlist_t *seed_fs = NULL;
+	const char *seed_snap = NULL;
+	uint64_t seed_guid = 0;
 
 	if (!sdd->replicate)
 		return (dump_filesystem(rzhp, sdd));
@@ -1458,6 +1502,27 @@ dump_filesystems(zfs_handle_t *rzhp, send_dump_data_t *sdd)
 				    "is_clone_origin");
 			}
 		}
+	}
+	if (send_root_seed(rzhp, sdd->fromsnap, sdd->fsavl, &seed_guid,
+	    &seed_fs, &seed_snap) != 0)
+		return (-1);
+	if (seed_fs != NULL) {
+		zfs_handle_t *zhp = zfs_open(rzhp->zfs_hdl,
+		    fnvlist_lookup_string(seed_fs, "name"),
+		    ZFS_TYPE_DATASET);
+		if (zhp == NULL)
+			return (-1);
+		send_dump_data_t seed = *sdd;
+		seed.replicate = B_FALSE;
+		seed.fromorigin = B_TRUE;
+		seed.doall = B_TRUE;
+		seed.tosnap = seed_snap;
+		int err = dump_filesystem(zhp, &seed);
+		zfs_close(zhp);
+		sdd->size = seed.size;
+		sdd->err |= seed.err;
+		if (err != 0)
+			return (err);
 	}
 again:
 	needagain = progress = B_FALSE;
@@ -1492,7 +1557,8 @@ again:
 			nvlist_t *origin_nv = fsavl_find(sdd->fsavl,
 			    origin_guid, NULL);
 			if (origin_nv != NULL &&
-			    !nvlist_exists(origin_nv, "sent")) {
+			    !nvlist_exists(origin_nv, "sent") &&
+			    origin_guid != seed_guid) {
 				/*
 				 * Origin has not been sent yet;
 				 * skip this clone.
@@ -1505,7 +1571,11 @@ again:
 		zhp = zfs_open(rzhp->zfs_hdl, fsname, ZFS_TYPE_DATASET);
 		if (zhp == NULL)
 			return (-1);
+		const char *fromsnap = sdd->fromsnap;
+		if (fslist == seed_fs)
+			sdd->fromsnap = seed_snap;
 		err = dump_filesystem(zhp, sdd);
+		sdd->fromsnap = fromsnap;
 		fnvlist_add_boolean(fslist, "sent");
 		progress = B_TRUE;
 		zfs_close(zhp);
@@ -1513,7 +1583,13 @@ again:
 			return (err);
 	}
 	if (needagain) {
-		assert(progress);
+		/* send_order_check() has made sure that we get there. */
+		if (!progress) {
+			zfs_error_aux(rzhp->zfs_hdl, "the file systems "
+			    "cannot be ordered for a replication stream");
+			return (zfs_error_fmt(rzhp->zfs_hdl, EZFS_BADBACKUP,
+			    "cannot send '%s'", rzhp->zfs_name));
+		}
 		goto again;
 	}
 
@@ -2207,6 +2283,141 @@ send_conclusion_record(int fd, zio_cksum_t *zc)
 }
 
 /*
+ * dump_filesystems() sends a file system only after its parent and after
+ * the file system that holds its origin.  When a file system is a clone of
+ * a snapshot of one of its own descendants (after "zfs promote" of a child
+ * clone, say), neither can go first.  dump_filesystems() orders that only
+ * for the send root (see send_root_seed()); anywhere else in the tree its
+ * loop would never finish.  Find such a file system before any of the
+ * stream is written.
+ */
+static int
+send_order_check(libzfs_handle_t *hdl, const char *sendname,
+    const char *tofs, const char *fromsnap, nvlist_t *fss, avl_tree_t *fsavl)
+{
+	nvlist_t *sent, *stuck = NULL, *seed_fs;
+	const char *stuck_origin = NULL, *seed_snap, *snapname;
+	uint64_t seed_guid;
+	boolean_t needagain, progress;
+	nvpair_t *fspair;
+	zfs_handle_t *rzhp;
+	int err;
+
+	rzhp = zfs_open(hdl, tofs, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME);
+	if (rzhp == NULL)
+		return (-1);
+	err = send_root_seed(rzhp, fromsnap, fsavl, &seed_guid, &seed_fs,
+	    &seed_snap);
+	zfs_close(rzhp);
+	if (err != 0)
+		return (-1);
+
+	if (seed_fs != NULL) {
+		const char *seed_name = fnvlist_lookup_string(seed_fs, "name");
+		const char *tosnap = strchr(sendname, '@');
+		uint64_t seed_origin = 0;
+		nvlist_t *onv = NULL;
+
+		/*
+		 * The seed goes first, as a clone of its own origin: that
+		 * origin cannot be in the stream, which has sent nothing yet.
+		 */
+		(void) nvlist_lookup_uint64(seed_fs, "origin", &seed_origin);
+		if (seed_origin != 0)
+			onv = fsavl_find(fsavl, seed_origin, &snapname);
+		if (onv != NULL) {
+			zfs_error_aux(hdl, "'%s' must be sent first, as the "
+			    "origin of '%s', but it is a clone of '%s@%s', "
+			    "which is in the same stream", seed_name, tofs,
+			    fnvlist_lookup_string(onv, "name"), snapname);
+			return (zfs_error_fmt(hdl, EZFS_BADBACKUP,
+			    "cannot send '%s'", sendname));
+		}
+
+		/*
+		 * The seed is sent up to the origin snapshot, then from
+		 * there to the snapshot being sent, which must differ.
+		 */
+		if (tosnap != NULL && strcmp(seed_snap, tosnap + 1) == 0) {
+			zfs_error_aux(hdl, "'%s' is a clone of '%s@%s', which "
+			    "has the same name as the snapshot being sent: "
+			    "send a later snapshot", tofs, seed_name,
+			    seed_snap);
+			return (zfs_error_fmt(hdl, EZFS_BADBACKUP,
+			    "cannot send '%s'", sendname));
+		}
+	}
+
+	sent = fnvlist_alloc();
+	do {
+		needagain = progress = B_FALSE;
+		for (fspair = nvlist_next_nvpair(fss, NULL); fspair != NULL;
+		    fspair = nvlist_next_nvpair(fss, fspair)) {
+			nvlist_t *nvfs = fnvpair_value_nvlist(fspair);
+			const char *name = fnvlist_lookup_string(nvfs, "name");
+			uint64_t parent_guid = 0, origin_guid = 0;
+			nvlist_t *wait_nv;
+
+			if (nvlist_exists(sent, name))
+				continue;
+			(void) nvlist_lookup_uint64(nvfs, "parentfromsnap",
+			    &parent_guid);
+			(void) nvlist_lookup_uint64(nvfs, "origin",
+			    &origin_guid);
+
+			/* The same tests as dump_filesystems(). */
+			if (parent_guid != 0) {
+				wait_nv = fsavl_find(fsavl, parent_guid, NULL);
+				if (wait_nv == NULL || !nvlist_exists(sent,
+				    fnvlist_lookup_string(wait_nv, "name"))) {
+					needagain = B_TRUE;
+					continue;
+				}
+			}
+			if (origin_guid != 0 && origin_guid != seed_guid) {
+				wait_nv = fsavl_find(fsavl, origin_guid,
+				    &snapname);
+				if (wait_nv != NULL && !nvlist_exists(sent,
+				    fnvlist_lookup_string(wait_nv, "name"))) {
+					if (stuck == NULL) {
+						stuck = nvfs;
+						stuck_origin = snapname;
+					}
+					needagain = B_TRUE;
+					continue;
+				}
+			}
+			fnvlist_add_boolean(sent, name);
+			progress = B_TRUE;
+		}
+		if (progress)
+			stuck = NULL;
+	} while (needagain && progress);
+	fnvlist_free(sent);
+
+	if (!needagain)
+		return (0);
+
+	if (stuck != NULL) {
+		uint64_t origin_guid = fnvlist_lookup_uint64(stuck, "origin");
+		nvlist_t *onv = fsavl_find(fsavl, origin_guid, NULL);
+
+		zfs_error_aux(hdl, "'%s' is a clone of '%s@%s', which "
+		    "can only be sent after '%s': below the send root, a "
+		    "replication stream cannot hold a file system that is a "
+		    "clone of its own descendant",
+		    fnvlist_lookup_string(stuck, "name"),
+		    fnvlist_lookup_string(onv, "name"), stuck_origin,
+		    fnvlist_lookup_string(stuck, "name"));
+	} else {
+		zfs_error_aux(hdl, "the file systems cannot be ordered "
+		    "for a replication stream");
+	}
+	return (zfs_error_fmt(hdl, EZFS_BADBACKUP, "cannot send '%s'",
+	    sendname));
+}
+
+/*
  * This function is responsible for sending the records that contain the
  * necessary information for the target system's libzfs to be able to set the
  * properties of the filesystem being received, or to be able to prepare for
@@ -2272,6 +2483,15 @@ send_prelim_records(zfs_handle_t *zhp, const char *from, int fd,
 		    &fss, fsavlp, filter_func, cb_arg) != 0) {
 			return (zfs_error(zhp->zfs_hdl, EZFS_BADBACKUP,
 			    errbuf));
+		}
+		if (replicate && fsavlp != NULL && (err = send_order_check(
+		    zhp->zfs_hdl, zhp->zfs_name, tofs, from, fss,
+		    *fsavlp)) != 0) {
+			fsavl_destroy(*fsavlp);
+			*fsavlp = NULL;
+			fnvlist_free(fss);
+			fnvlist_free(hdrnv);
+			return (err);
 		}
 		/*
 		 * Do not allow the size of the properties list to exceed
@@ -3659,6 +3879,7 @@ again:
 		uint64_t fromguid = 0;
 		uint64_t originguid = 0;
 		uint64_t stream_originguid = 0;
+		boolean_t promote_conflict = B_FALSE;
 		uint64_t parent_fromsnap_guid, stream_parent_fromsnap_guid;
 		const char *fsname, *stream_fsname;
 
@@ -3714,6 +3935,8 @@ again:
 				    flags);
 				if (error == 0)
 					progress = B_TRUE;
+				else if (errno == EEXIST)
+					promote_conflict = B_TRUE;
 				break;
 			}
 			default:
@@ -3725,12 +3948,12 @@ again:
 				return (-1);
 			}
 			/*
-			 * We had/have the wrong origin, therefore our
-			 * list of snapshots is wrong.  Need to handle
-			 * them on the next pass.
+			 * Refresh snapshots after promotion. On a name
+			 * conflict, first rename snapshots before retrying.
 			 */
 			needagain = B_TRUE;
-			continue;
+			if (!promote_conflict)
+				continue;
 		}
 
 		for (snapelem = nvlist_next_nvpair(snaps, NULL);
@@ -3941,6 +4164,7 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 	boolean_t anyerr = B_FALSE;
 	boolean_t softerr = B_FALSE;
 	boolean_t recursive, raw;
+	recv_state_t state = { 0 };
 
 	(void) snprintf(errbuf, sizeof (errbuf),
 	    "cannot receive");
@@ -3962,6 +4186,10 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 		}
 	}
 
+	if (flags->dryrun) {
+		state.rs_dryrun_snaps = fnvlist_alloc();
+		state.rs_dryrun_datasets = fnvlist_alloc();
+	}
 	recursive = (nvlist_lookup_boolean(stream_nv, "not_recursive") ==
 	    ENOENT);
 	raw = (nvlist_lookup_boolean(stream_nv, "raw") == 0);
@@ -4101,7 +4329,8 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 		 * recv_skip() and return 0).
 		 */
 		error = zfs_receive_impl(hdl, destname, NULL, flags, fd,
-		    sendfs, stream_nv, stream_avl, top_zfs, sendsnap, cmdprops);
+		    sendfs, stream_nv, stream_avl, top_zfs, sendsnap, cmdprops,
+		    &state);
 		if (error == ENODATA) {
 			error = 0;
 			break;
@@ -4124,6 +4353,8 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 	}
 
 out:
+	fnvlist_free(state.rs_dryrun_snaps);
+	fnvlist_free(state.rs_dryrun_datasets);
 	fsavl_destroy(stream_avl);
 	fnvlist_free(stream_nv);
 	if (softerr)
@@ -4516,6 +4747,191 @@ error:
 	return (ret);
 }
 
+static int
+recv_seed_origin(libzfs_handle_t *hdl, const char *sendfs,
+    nvlist_t *stream_nv, avl_tree_t *stream_avl, uint64_t toguid,
+    recvflags_t *flags, char *destsnap, recv_state_t *state)
+{
+	nvlist_t *fss;
+	nvlist_t *root = NULL;
+	nvpair_t *pair = NULL;
+	uint64_t origin_guid;
+	const char *fromsnap;
+	char origin[ZFS_MAX_DATASET_NAME_LEN];
+	char destination[ZFS_MAX_DATASET_NAME_LEN];
+	zfs_handle_t *zhp;
+	int err;
+
+	if (state == NULL || stream_avl == NULL ||
+	    nvlist_lookup_string(stream_nv, "fromsnap", &fromsnap) == 0)
+		return (0);
+	fss = fnvlist_lookup_nvlist(stream_nv, "fss");
+	while ((pair = nvlist_next_nvpair(fss, pair)) != NULL) {
+		nvlist_t *fs = fnvpair_value_nvlist(pair);
+		if (strcmp(fnvlist_lookup_string(fs, "name"), sendfs) == 0) {
+			root = fs;
+			break;
+		}
+	}
+	if (root == NULL ||
+	    nvlist_lookup_uint64(root, "origin", &origin_guid) != 0)
+		return (0);
+	nvlist_t *origin_fs = fsavl_find(stream_avl, origin_guid, NULL);
+	if (origin_fs == NULL)
+		return (0);
+	const char *origin_name = fnvlist_lookup_string(origin_fs, "name");
+	size_t root_len = strlen(sendfs);
+	if (strncmp(origin_name, sendfs, root_len) != 0 ||
+	    origin_name[root_len] != '/')
+		return (0);
+	size_t dest_len = strcspn(destsnap, "@");
+	if (dest_len >= sizeof (destination))
+		return (ENAMETOOLONG);
+	(void) strlcpy(destination, destsnap, sizeof (destination));
+	destination[dest_len] = '\0';
+	nvlist_t *fs = fsavl_find(stream_avl, toguid, NULL);
+	if (fs == root) {
+		uint64_t guid = flags->dryrun ||
+		    !zfs_dataset_exists(hdl, destsnap, ZFS_TYPE_SNAPSHOT) ?
+		    0 : get_snap_guid(hdl, destination,
+		    destsnap + dest_len + 1);
+		if (guid != 0 && guid != toguid &&
+		    fsavl_find(stream_avl, guid, NULL) == origin_fs) {
+			unsigned int counter = 0;
+			do {
+				if (snprintf(origin, sizeof (origin), "%s@%x",
+				    destination, counter++) >= sizeof (origin))
+					return (ENAMETOOLONG);
+			} while (strcmp(origin, destsnap) == 0 ||
+			    zfs_dataset_exists(hdl, origin, ZFS_TYPE_SNAPSHOT));
+			err = lzc_rename(destsnap, origin);
+			if (err != 0)
+				return (err);
+		}
+		state->rs_seed_complete = B_TRUE;
+		return (0);
+	}
+	if (fs != origin_fs)
+		return (0);
+	size_t suffix_len = strlen(origin_name) - root_len;
+	if (dest_len < suffix_len)
+		return (EINVAL);
+	if (!state->rs_seed_complete) {
+		(void) strlcpy(destination, destsnap, sizeof (destination));
+		destination[dest_len] = '\0';
+		if (zfs_dataset_exists(hdl, destination, ZFS_TYPE_DATASET))
+			return (EEXIST);
+		(void) memmove(destsnap + dest_len - suffix_len,
+		    destsnap + dest_len, strlen(destsnap + dest_len) + 1);
+		return (0);
+	}
+	(void) strlcpy(destination, destsnap, sizeof (destination));
+	destination[dest_len] = '\0';
+	if (flags->dryrun ||
+	    zfs_dataset_exists(hdl, destination, ZFS_TYPE_DATASET))
+		return (0);
+	if (guid_to_name(hdl, destsnap, origin_guid, B_FALSE, origin) != 0)
+		return (ENOENT);
+	if (strcspn(origin, "@") != dest_len - suffix_len ||
+	    strncmp(origin, destination, dest_len - suffix_len) != 0)
+		return (EINVAL);
+	if (flags->isprefix && create_parents(hdl, destsnap,
+	    dest_len - suffix_len, NULL) != 0)
+		return (-1);
+	zhp = zfs_open(hdl, origin, ZFS_TYPE_SNAPSHOT);
+	if (zhp == NULL)
+		return (-1);
+	err = zfs_clone(zhp, destination, NULL);
+	zfs_close(zhp);
+	if (err != 0)
+		return (err);
+	zhp = zfs_open(hdl, destination, ZFS_TYPE_DATASET);
+	if (zhp == NULL)
+		return (-1);
+	err = zfs_promote(zhp);
+	zfs_close(zhp);
+	if (err != 0)
+		return (err);
+	nvlist_t *snaps = fnvlist_lookup_nvlist(origin_fs, "snaps");
+	pair = NULL;
+	while ((pair = nvlist_next_nvpair(snaps, pair)) != NULL) {
+		char restored[ZFS_MAX_DATASET_NAME_LEN];
+		if (guid_to_name(hdl, destsnap, fnvpair_value_uint64(pair),
+		    B_FALSE, origin) != 0 ||
+		    strcspn(origin, "@") != dest_len ||
+		    strncmp(origin, destination, dest_len) != 0)
+			continue;
+		if (snprintf(restored, sizeof (restored), "%s@%s",
+		    destination, nvpair_name(pair)) >= sizeof (restored))
+			return (ENAMETOOLONG);
+		if (strcmp(origin, restored) != 0 &&
+		    (err = lzc_rename(origin, restored)) != 0)
+			return (err);
+	}
+	return (0);
+}
+
+static int
+recv_skip_begin(libzfs_handle_t *hdl, int infd, dmu_replay_record_t *drr,
+    recvflags_t *flags, recv_state_t *state, const char *destsnap)
+{
+	void *buf = zfs_alloc(hdl, SPA_MAXBLOCKSIZE);
+	int err = recv_read(hdl, infd, buf, drr->drr_payloadlen,
+	    flags->byteswap, NULL);
+	free(buf);
+	if (err == 0)
+		err = recv_skip(hdl, infd, flags->byteswap);
+	if (err == 0 && state != NULL) {
+		char guid[17];
+		char dataset[ZFS_MAX_DATASET_NAME_LEN];
+		(void) snprintf(guid, sizeof (guid), "%" PRIx64,
+		    drr->drr_u.drr_begin.drr_toguid);
+		fnvlist_add_string(state->rs_dryrun_snaps, guid, destsnap);
+		(void) strlcpy(dataset, destsnap, sizeof (dataset));
+		*strchr(dataset, '@') = '\0';
+		fnvlist_add_uint64(state->rs_dryrun_datasets, dataset,
+		    drr->drr_u.drr_begin.drr_type == DMU_OST_ZFS ?
+		    ZFS_TYPE_FILESYSTEM : ZFS_TYPE_VOLUME);
+	}
+	return (err);
+}
+
+static int
+recv_snap_in_stream_cb(zfs_handle_t *zhp, void *arg)
+{
+	int found = fsavl_find(arg, zhp->zfs_dmustats.dds_guid, NULL) != NULL;
+
+	zfs_close(zhp);
+	return (found);
+}
+
+/*
+ * An incremental 'zfs receive -F' of a replication stream first destroys
+ * the datasets that have none of the stream's snapshots, see
+ * recv_incremental_replication().  A dry run leaves them alone, but must
+ * not take one of them for the destination of a new dataset.
+ */
+static boolean_t
+recv_dryrun_destroys(libzfs_handle_t *hdl, const char *name,
+    const recvflags_t *flags, nvlist_t *stream_nv, avl_tree_t *stream_avl)
+{
+	zfs_handle_t *zhp;
+	int found;
+
+	if (!flags->dryrun || !flags->force || stream_avl == NULL ||
+	    !nvlist_exists(stream_nv, "fromsnap") ||
+	    nvlist_exists(stream_nv, "not_recursive") ||
+	    !zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET))
+		return (B_FALSE);
+	zhp = zfs_open(hdl, name, ZFS_TYPE_DATASET);
+	if (zhp == NULL)
+		return (B_FALSE);
+	found = zfs_iter_snapshots_v2(zhp, 0, recv_snap_in_stream_cb,
+	    stream_avl, 0, 0);
+	zfs_close(zhp);
+	return (found == 0);
+}
+
 /*
  * Restores a backup of tosnap from the file descriptor specified by infd.
  */
@@ -4524,7 +4940,7 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
     const char *originsnap, recvflags_t *flags, dmu_replay_record_t *drr,
     dmu_replay_record_t *drr_noswap, const char *sendfs, nvlist_t *stream_nv,
     avl_tree_t *stream_avl, char **top_zfs,
-    const char *finalsnap, nvlist_t *cmdprops)
+    const char *finalsnap, nvlist_t *cmdprops, recv_state_t *state)
 {
 	struct timespec begin_time;
 	int ioctl_err, ioctl_errno, err;
@@ -4714,26 +5130,23 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		err = zfs_error(hdl, EZFS_INVALIDNAME, errbuf);
 		goto out;
 	}
+	if (drrb->drr_type == DMU_OST_ZVOL) {
+		type = ZFS_TYPE_VOLUME;
+	} else if (drrb->drr_type == DMU_OST_ZFS) {
+		type = ZFS_TYPE_FILESYSTEM;
+	} else {
+		zfs_error_aux(hdl,
+		    "invalid record type: 0x%d", drrb->drr_type);
+		err = zfs_error(hdl, EZFS_BADSTREAM, errbuf);
+		goto out;
+	}
 
-	/*
-	 * Determine the name of the origin snapshot.
-	 */
-	if (originsnap) {
-		(void) strlcpy(origin, originsnap, sizeof (origin));
-		if (flags->verbose)
-			(void) printf("using provided clone origin %s\n",
-			    origin);
-	} else if (drrb->drr_flags & DRR_FLAG_CLONE) {
-		if (guid_to_name(hdl, destsnap,
-		    drrb->drr_fromguid, B_FALSE, origin) != 0) {
-			zfs_error_aux(hdl,
-			    "local origin for clone %s does not exist",
-			    destsnap);
-			err = zfs_error(hdl, EZFS_NOENT, errbuf);
-			goto out;
-		}
-		if (flags->verbose)
-			(void) printf("found clone origin %s\n", origin);
+	err = recv_seed_origin(hdl, sendfs, stream_nv, stream_avl,
+	    drrb->drr_toguid, flags, destsnap, state);
+	if (err != 0) {
+		if (err > 0)
+			(void) zfs_standard_error(hdl, err, errbuf);
+		goto out;
 	}
 
 	if ((DMU_GET_FEATUREFLAGS(drrb->drr_versioninfo) &
@@ -4754,10 +5167,49 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 	    DMU_BACKUP_FEATURE_RAW;
 	boolean_t embedded = DMU_GET_FEATUREFLAGS(drrb->drr_versioninfo) &
 	    DMU_BACKUP_FEATURE_EMBED_DATA;
+	const char *dryrun_base = NULL;
+	if (flags->dryrun && state != NULL) {
+		char guid[17];
+		(void) snprintf(guid, sizeof (guid), "%" PRIx64,
+		    drrb->drr_fromguid);
+		(void) nvlist_lookup_string(state->rs_dryrun_snaps, guid,
+		    &dryrun_base);
+	}
+
+	/*
+	 * Determine the name of the origin snapshot.
+	 */
+	if (originsnap) {
+		(void) strlcpy(origin, originsnap, sizeof (origin));
+		if (flags->verbose)
+			(void) printf("using provided clone origin %s\n",
+			    origin);
+	} else if (dryrun_base != NULL &&
+	    (drrb->drr_flags & DRR_FLAG_CLONE)) {
+		(void) strlcpy(origin, dryrun_base, sizeof (origin));
+	} else if (drrb->drr_flags & DRR_FLAG_CLONE) {
+		if (guid_to_name(hdl, destsnap,
+		    drrb->drr_fromguid, B_FALSE, origin) != 0) {
+			zfs_error_aux(hdl,
+			    "local origin for clone %s does not exist",
+			    destsnap);
+			err = zfs_error(hdl, EZFS_NOENT, errbuf);
+			goto out;
+		}
+		if (flags->verbose)
+			(void) printf("found clone origin %s\n", origin);
+	}
+
+	boolean_t clone_incremental =
+	    (drrb->drr_flags & DRR_FLAG_CLONE) &&
+	    strcspn(origin, "@") == strcspn(destsnap, "@") &&
+	    strncmp(origin, destsnap, strcspn(destsnap, "@")) == 0;
 	stream_wantsnewfs = (drrb->drr_fromguid == 0 ||
-	    (drrb->drr_flags & DRR_FLAG_CLONE) || originsnap) && !resuming;
+	    ((drrb->drr_flags & DRR_FLAG_CLONE) && !clone_incremental) ||
+	    originsnap) && !resuming;
 	stream_resumingnewfs = (drrb->drr_fromguid == 0 ||
-	    (drrb->drr_flags & DRR_FLAG_CLONE) || originsnap) && resuming;
+	    ((drrb->drr_flags & DRR_FLAG_CLONE) && !clone_incremental) ||
+	    originsnap) && resuming;
 
 	if (stream_wantsnewfs) {
 		/*
@@ -4771,7 +5223,12 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		cp = strrchr(name, '/');
 		if (cp)
 			*cp = '\0';
-		if (cp &&
+		/*
+		 * Prefer a parent already received in a dry-run to a
+		 * matching snapshot GUID elsewhere in the pool.
+		 */
+		if (cp && (!flags->dryrun || state == NULL ||
+		    !nvlist_exists(state->rs_dryrun_datasets, name)) &&
 		    !zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET)) {
 			char suffix[ZFS_MAX_DATASET_NAME_LEN];
 			(void) strlcpy(suffix, strrchr(destsnap, '/'),
@@ -4850,6 +5307,12 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			err = zfs_error(hdl, EZFS_WRONG_PARENT, errbuf);
 			goto out;
 		}
+	} else if (dryrun_base != NULL && originsnap == NULL &&
+	    !stream_wantsnewfs) {
+		newfs = B_FALSE;
+	} else if (stream_wantsnewfs && recv_dryrun_destroys(hdl, name, flags,
+	    stream_nv, stream_avl)) {
+		newfs = B_TRUE;
 	} else if (zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET)) {
 		zfs_cmd_t zc = {"\0"};
 		zfs_handle_t *zhp = NULL;
@@ -4978,6 +5441,19 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			goto out;
 		}
 
+		/*
+		 * The kernel receives a clone only as a new file system: with
+		 * an origin it refuses an existing one, even with -F.
+		 */
+		if (stream_wantsnewfs && origin[0] != '\0') {
+			zfs_close(zhp);
+			zfs_error_aux(hdl,
+			    "destination '%s' exists\n"
+			    "must destroy it to receive a clone", name);
+			err = zfs_error(hdl, EZFS_EXISTS, errbuf);
+			goto out;
+		}
+
 		if (!flags->dryrun && zhp->zfs_type == ZFS_TYPE_FILESYSTEM &&
 		    (stream_wantsnewfs || stream_resumingnewfs)) {
 			/* We can't do online recv in this case */
@@ -5052,21 +5528,24 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			goto out;
 		}
 
-		/* validate parent */
-		zhp = zfs_open(hdl, name, ZFS_TYPE_DATASET);
-		if (zhp == NULL) {
-			err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
-			goto out;
+		uint64_t parent_type;
+		if (!flags->dryrun || state == NULL ||
+		    nvlist_lookup_uint64(state->rs_dryrun_datasets, name,
+		    &parent_type) != 0) {
+			zhp = zfs_open(hdl, name, ZFS_TYPE_DATASET);
+			if (zhp == NULL) {
+				err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
+				goto out;
+			}
+			parent_type = zfs_get_type(zhp);
+			zfs_close(zhp);
 		}
-		if (zfs_get_type(zhp) != ZFS_TYPE_FILESYSTEM) {
+		if (parent_type != ZFS_TYPE_FILESYSTEM) {
 			zfs_error_aux(hdl,
 			    "parent '%s' is not a filesystem", name);
 			err = zfs_error(hdl, EZFS_WRONG_PARENT, errbuf);
-			zfs_close(zhp);
 			goto out;
 		}
-
-		zfs_close(zhp);
 
 		newfs = B_TRUE;
 		*cp = '/';
@@ -5092,16 +5571,6 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			*top_zfs = zfs_strdup(hdl, name);
 	}
 
-	if (drrb->drr_type == DMU_OST_ZVOL) {
-		type = ZFS_TYPE_VOLUME;
-	} else if (drrb->drr_type == DMU_OST_ZFS) {
-		type = ZFS_TYPE_FILESYSTEM;
-	} else {
-		zfs_error_aux(hdl,
-		    "invalid record type: 0x%d", drrb->drr_type);
-		err = zfs_error(hdl, EZFS_BADSTREAM, errbuf);
-		goto out;
-	}
 	if ((err = zfs_setup_cmdline_props(hdl, type, name, zoned, recursive,
 	    stream_wantsnewfs, raw, toplevel, rcvprops, cmdprops, origprops,
 	    &oxprops, &wkeydata, &wkeylen, errbuf)) != 0)
@@ -5126,22 +5595,8 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 	}
 
 	if (flags->dryrun) {
-		void *buf = zfs_alloc(hdl, SPA_MAXBLOCKSIZE);
-
-		/*
-		 * We have read the DRR_BEGIN record, but we have
-		 * not yet read the payload. For non-dryrun sends
-		 * this will be done by the kernel, so we must
-		 * emulate that here, before attempting to read
-		 * more records.
-		 */
-		err = recv_read(hdl, infd, buf, drr->drr_payloadlen,
-		    flags->byteswap, NULL);
-		free(buf);
-		if (err != 0)
-			goto out;
-
-		err = recv_skip(hdl, infd, flags->byteswap);
+		err = recv_skip_begin(hdl, infd, drr, flags, state,
+		    destsnap);
 		goto out;
 	}
 
@@ -5150,6 +5605,12 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		    oxprops, wkeydata, wkeylen, origin, flags->force,
 		    flags->heal, flags->resumable, raw, infd, drr_noswap, -1,
 		    &read_bytes, &errflags, NULL, &prop_errors);
+	} else if (clone_incremental) {
+		err = ioctl_err = lzc_receive_with_local_origin(destsnap,
+		    rcvprops,
+		    oxprops, wkeydata, wkeylen, origin, flags->force,
+		    flags->resumable, raw, infd, drr_noswap, -1, &read_bytes,
+		    &errflags, NULL, &prop_errors);
 	} else {
 		err = ioctl_err = lzc_receive_with_cmdprops(destsnap, rcvprops,
 		    oxprops, wkeydata, wkeylen, origin, flags->force,
@@ -5583,7 +6044,7 @@ static int
 zfs_receive_impl(libzfs_handle_t *hdl, const char *tosnap,
     const char *originsnap, recvflags_t *flags, int infd, const char *sendfs,
     nvlist_t *stream_nv, avl_tree_t *stream_avl, char **top_zfs,
-    const char *finalsnap, nvlist_t *cmdprops)
+    const char *finalsnap, nvlist_t *cmdprops, recv_state_t *state)
 {
 	int err;
 	dmu_replay_record_t drr, drr_noswap;
@@ -5707,7 +6168,7 @@ zfs_receive_impl(libzfs_handle_t *hdl, const char *tosnap,
 		}
 		return (zfs_receive_one(hdl, infd, tosnap, originsnap, flags,
 		    &drr, &drr_noswap, sendfs, stream_nv, stream_avl, top_zfs,
-		    finalsnap, cmdprops));
+		    finalsnap, cmdprops, state));
 	} else {
 		assert(DMU_GET_STREAM_HDRTYPE(drrb->drr_versioninfo) ==
 		    DMU_COMPOUNDSTREAM);
@@ -5748,7 +6209,7 @@ zfs_receive(libzfs_handle_t *hdl, const char *tosnap, nvlist_t *props,
 	}
 
 	err = zfs_receive_impl(hdl, tosnap, originsnap, flags, infd, NULL, NULL,
-	    stream_avl, &top_zfs, NULL, props);
+	    stream_avl, &top_zfs, NULL, props, NULL);
 
 	if (err == 0 && !flags->nomount && flags->domount && top_zfs) {
 		zfs_handle_t *zhp = NULL;

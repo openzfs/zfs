@@ -172,7 +172,6 @@ known = {
     'casenorm/mixed_formd_lookup_ci': ['FAIL', 7633],
     'privilege/setup': ['SKIP', na_reason],
     'rootpool/setup': ['SKIP', na_reason],
-    'rsend/rsend_008_pos': ['SKIP', 6066],
 }
 
 if sys.platform.startswith('freebsd'):

@@ -2450,6 +2450,13 @@ ZTS_SCRIPT_FILES = \
 	functional/rsend/rsend_029_neg.ksh \
 	functional/rsend/rsend_030_pos.ksh \
 	functional/rsend/rsend_031_pos.ksh \
+	functional/rsend/rsend_clone_cycle_neg.ksh \
+	functional/rsend/rsend_clone_cycle_pos.ksh \
+	functional/rsend/rsend_clone_dryrun.ksh \
+	functional/rsend/rsend_promoted_origin.ksh \
+	functional/rsend/rsend_promoted_origin_in_tree.ksh \
+	functional/rsend/rsend_promoted_origin_tosnap.ksh \
+	functional/rsend/rsend_receive_dryrun.ksh \
 	functional/rsend/rsend-exclude_001_pos.ksh \
 	functional/rsend/rsend-exclude_002_pos.ksh \
 	functional/rsend/send-c_compressed_arc_disabled.ksh \
