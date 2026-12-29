@@ -1087,10 +1087,24 @@ static int
 zpl_dentry_delete(const struct dentry *dentry)
 {
 	zfsvfs_t *zfsvfs = dentry->d_sb->s_fs_info;
+	struct inode *ip = dentry->d_inode;
 
 	if (d_really_is_negative(dentry) &&
 	    (zfsvfs->z_case == ZFS_CASE_INSENSITIVE ||
 	    (zfsvfs->z_norm & ~U8_TEXTPREP_TOUPPER)))
+		return (1);
+
+	/*
+	 * A rollback or receive leaves an inode stale, with no SA handle,
+	 * when its object is gone or was replaced (zfs_resume_fs()).  It
+	 * drops the stale inode's dentries, except one that a filesystem is
+	 * mounted on, because dropping that would detach the mount.  Once
+	 * that filesystem is unmounted, don't keep the dentry cached:
+	 * lookups of the name would keep finding the stale inode (EIO)
+	 * instead of what is on disk now.
+	 */
+	if (ip != NULL && !ITOZ(ip)->z_is_ctldir &&
+	    ITOZ(ip)->z_sa_hdl == NULL)
 		return (1);
 
 	return (zfs_delete_dentry ? 1 : 0);
