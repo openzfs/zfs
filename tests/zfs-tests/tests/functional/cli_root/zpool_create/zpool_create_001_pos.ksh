@@ -72,4 +72,15 @@ create_pool_test "$TESTPOOL" "anymirror3" "$anyraiddevs"
 create_pool_test "$TESTPOOL" "anymirror4" "$anyraiddevs"
 create_pool_test "$TESTPOOL" "draid" "$draiddevs"
 
+# An explicit relative path and a device short name can name different files.
+export ZPOOL_IMPORT_PATH="$TESTDIR/sparse_files"
+log_must mkdir "$ZPOOL_IMPORT_PATH/local"
+log_must cd "$ZPOOL_IMPORT_PATH/local"
+log_must truncate -s $MINVDEVSIZE2 disk.3
+
+log_mustnot zpool create -n $TESTPOOL ./disk.4
+log_must zpool create -O mountpoint=none $TESTPOOL mirror ./disk.3 disk.3
+log_must zdb -l "$PWD/disk.3"
+log_must zdb -l "$disk3"
+
 log_pass "'zpool create <pool> <vspec> ...' success."
