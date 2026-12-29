@@ -20,7 +20,12 @@
 /*
  * ZFS extensions to the FIEMAP request flags.  COPIES reports every
  * DVA of each block: all first copies, then all second copies, and
- * so on.  NOMERGE reports one extent per block.
+ * so on.  A map that does not fit in one call ends at a block
+ * boundary, with every copy of the blocks before it, so a caller
+ * continues from the end of the last extent.  The next call can
+ * repeat extents where blocks have different numbers of copies.  An
+ * array with fewer slots than a block has copies gets only the first
+ * of them.  NOMERGE reports one extent per block.
  */
 #define	FIEMAP_FLAG_COPIES	0x08000000
 #define	FIEMAP_FLAG_NOMERGE	0x04000000

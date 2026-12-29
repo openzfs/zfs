@@ -21,9 +21,9 @@
  *	ext <logical> <physical> <length> <flags_hex> [flag names]
  *
  * then "mapped <count>".  With -u a last line "blocked 0" says a
- * write to the file returned while FIEMAP waited on a fault on the
- * extent array, and "blocked 1" that it did not.  A failure prints
- * "error <errno> <strerror>" and exits 1.
+ * write to the file returned while FIEMAP waited on a fault it took
+ * zeroing the extent array, and "blocked 1" that it did not.  A
+ * failure prints "error <errno> <strerror>" and exits 1.
  */
 
 #include <stdio.h>
@@ -47,9 +47,11 @@
 typedef unsigned long long u_ll;
 
 /*
- * For -u.  The first fault on the extent array starts a one byte
- * write to the file and waits up to 10 seconds for it to return
- * before resolving the fault.  Later faults are resolved at once.
+ * For -u.  FIEMAP zeroes the extent array before it takes any lock,
+ * and the first fault comes from that.  The handler then starts a
+ * one byte write to the file and waits up to 10 seconds for it to
+ * return before resolving the fault.  Later faults are resolved at
+ * once.
  */
 typedef struct {
 	int uf_fd;			/* the userfaultfd */

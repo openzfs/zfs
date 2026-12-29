@@ -1943,12 +1943,14 @@ ZTS_SCRIPT_FILES = \
 	functional/features/large_dnode/setup.ksh \
 	functional/fiemap/cleanup.ksh \
 	functional/fiemap/fiemap_brt_lookup.ksh \
+	functional/fiemap/fiemap_brt_retry.ksh \
 	functional/fiemap/fiemap_clone_pending.ksh \
 	functional/fiemap/fiemap_compress.ksh \
 	functional/fiemap/fiemap_concurrent.ksh \
 	functional/fiemap/fiemap_copies.ksh \
 	functional/fiemap/fiemap_count.ksh \
 	functional/fiemap/fiemap_count_exact.ksh \
+	functional/fiemap/fiemap_ddt_lookup.ksh \
 	functional/fiemap/fiemap_dedup.ksh \
 	functional/fiemap/fiemap_encrypt.ksh \
 	functional/fiemap/fiemap_errors.ksh \

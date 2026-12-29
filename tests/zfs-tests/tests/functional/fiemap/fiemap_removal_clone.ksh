@@ -133,5 +133,5 @@ while read -r logical physical; do
 done <$tmp.after
 log_must test $checked -ge 14
 
-log_must zpool status -x $TESTPOOL
+log_must eval "zpool status -x $TESTPOOL | grep -q 'is healthy'"
 log_pass $claim

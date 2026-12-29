@@ -81,5 +81,5 @@ wpid=""
 
 log_must sync_pool $TESTPOOL
 log_must test -z "$(fiemap_errno $f)"
-log_must zpool status -x $TESTPOOL
+log_must eval "zpool status -x $TESTPOOL | grep -q 'is healthy'"
 log_pass $claim

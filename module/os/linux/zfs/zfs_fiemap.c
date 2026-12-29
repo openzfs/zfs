@@ -59,6 +59,12 @@
 #include <linux/fiemap.h>
 #include <linux/uaccess.h>
 
+/*
+ * The most extents one call returns, whatever the size of the
+ * caller's array.  It bounds the kernel memory a call can hold.
+ */
+#define	ZFS_FIEMAP_MAX_EXTENTS	8192
+
 typedef struct zfs_fiemap_entry {
 	uint64_t fe_logical;
 	uint64_t fe_logical_len;
@@ -76,7 +82,7 @@ typedef struct zfs_fiemap {
 	int fm_copies;			/* lists in use */
 	uint32_t fm_flags;
 	uint32_t fm_extents_max;	/* 0 for a count request */
-	uint32_t fm_cap;		/* writable slots */
+	uint32_t fm_cap;		/* slots to fill */
 	struct fiemap_extent_info *fm_fei;
 	uint64_t fm_start;
 	uint64_t fm_length;
@@ -147,6 +153,26 @@ zfs_fiemap_complete(zfs_fiemap_t *fm, int idx, zfs_fiemap_entry_t *fe)
 	kmem_free(fe, sizeof (*fe));
 }
 
+/*
+ * Whether e extends prev, the last entry of its list, which is NULL
+ * if the list is empty.
+ */
+static boolean_t
+zfs_fiemap_merges(const zfs_fiemap_t *fm,
+    const zfs_fiemap_entry_t *prev, const zfs_fiemap_entry_t *e)
+{
+	return (prev != NULL &&
+	    !(fm->fm_flags & FIEMAP_FLAG_NOMERGE) &&
+	    !(e->fe_flags & FIEMAP_EXTENT_DATA_INLINE) &&
+	    prev->fe_logical >= fm->fm_base &&
+	    (prev->fe_flags & ~FIEMAP_EXTENT_MERGED) == e->fe_flags &&
+	    prev->fe_logical + prev->fe_logical_len ==
+	    e->fe_logical &&
+	    prev->fe_vdev == e->fe_vdev &&
+	    prev->fe_physical + prev->fe_physical_len ==
+	    e->fe_physical);
+}
+
 static void
 zfs_fiemap_add(zfs_fiemap_t *fm, int idx, const zfs_fiemap_entry_t *e)
 {
@@ -163,14 +189,7 @@ zfs_fiemap_add(zfs_fiemap_t *fm, int idx, const zfs_fiemap_entry_t *e)
 			return;
 		}
 
-		if (!(fm->fm_flags & FIEMAP_FLAG_NOMERGE) &&
-		    !(e->fe_flags & FIEMAP_EXTENT_DATA_INLINE) &&
-		    prev->fe_logical >= fm->fm_base &&
-		    (prev->fe_flags & ~FIEMAP_EXTENT_MERGED) ==
-		    e->fe_flags && pend == e->fe_logical &&
-		    prev->fe_vdev == e->fe_vdev &&
-		    prev->fe_physical + prev->fe_physical_len ==
-		    e->fe_physical) {
+		if (zfs_fiemap_merges(fm, prev, e)) {
 			prev->fe_logical_len += e->fe_logical_len;
 			prev->fe_physical_len += e->fe_physical_len;
 			prev->fe_flags |= FIEMAP_EXTENT_MERGED;
@@ -181,9 +200,10 @@ zfs_fiemap_add(zfs_fiemap_t *fm, int idx, const zfs_fiemap_entry_t *e)
 	}
 
 	/*
-	 * The caller's array has fm_cap writable slots, so an entry
-	 * past fm_cap + 1 in a list can never reach it.  One past
-	 * fm_cap in list 0 shows there is more, and the walk stops.
+	 * At most fm_cap slots of the caller's array are filled, so
+	 * an entry past fm_cap + 1 in a list can never reach it.
+	 * Without COPIES, one past fm_cap shows there is more, and
+	 * the walk stops.  zfs_fiemap_add_block() stops a COPIES map.
 	 */
 	if (fm->fm_extents_max != 0) {
 		if (fm->fm_kept[idx] > fm->fm_cap)
@@ -200,6 +220,41 @@ zfs_fiemap_add(zfs_fiemap_t *fm, int idx, const zfs_fiemap_entry_t *e)
 }
 
 /*
+ * Add the n entries of one block, entry i to list i.  A COPIES map
+ * takes all of them or none, and the walk stops at the first block
+ * that does not fit in the fm_cap slots with those before it.  The
+ * lists then hold every copy of every block before it, and all of
+ * them reach the caller.  The first block is taken even if it does
+ * not fit, so that each call gets further.
+ */
+static void
+zfs_fiemap_add_block(zfs_fiemap_t *fm, const zfs_fiemap_entry_t *e,
+    int n)
+{
+	if (fm->fm_full)
+		return;
+
+	if (fm->fm_extents_max != 0 && fm->fm_copies > 1) {
+		uint64_t kept = 0, need = 0;
+
+		for (int i = 0; i < fm->fm_copies; i++)
+			kept += fm->fm_kept[i];
+		for (int i = 0; i < n; i++) {
+			if (!zfs_fiemap_merges(fm,
+			    list_tail(&fm->fm_extents[i]), &e[i]))
+				need++;
+		}
+		if (kept != 0 && kept + need > fm->fm_cap) {
+			fm->fm_full = B_TRUE;
+			return;
+		}
+	}
+
+	for (int i = 0; i < n; i++)
+		zfs_fiemap_add(fm, i, &e[i]);
+}
+
+/*
  * The DDT and BRT count synced references only.  A clone waits in
  * the BRT pending trees until its TXG syncs, but it has already
  * returned to its caller.
@@ -207,10 +262,10 @@ zfs_fiemap_add(zfs_fiemap_t *fm, int idx, const zfs_fiemap_entry_t *e)
 static int
 zfs_fiemap_shared(spa_t *spa, const blkptr_t *bp, boolean_t *shared)
 {
-	if (ddt_class_contains_open(spa, DDT_CLASS_DUPLICATE, bp)) {
-		*shared = B_TRUE;
-		return (0);
-	}
+	int error = ddt_class_contains_open(spa, DDT_CLASS_DUPLICATE,
+	    bp, shared);
+	if (error != 0 || *shared)
+		return (error);
 	return (brt_exists_open(spa, bp, shared));
 }
 
@@ -249,6 +304,13 @@ zfs_fiemap_block(zfs_fiemap_t *fm, spa_t *spa, const blkptr_t *bp,
 		.fe_block_size = fm->fm_block_size,
 	};
 
+	if (BP_IS_REDACTED(bp)) {
+		e.fe_logical_len = fm->fm_block_size;
+		e.fe_flags = FIEMAP_EXTENT_UNKNOWN;
+		zfs_fiemap_add_block(fm, &e, 1);
+		return (0);
+	}
+
 	if (BP_IS_EMBEDDED(bp)) {
 		e.fe_logical_len = BPE_GET_LSIZE(bp);
 		e.fe_physical_len = BPE_GET_PSIZE(bp);
@@ -256,7 +318,7 @@ zfs_fiemap_block(zfs_fiemap_t *fm, spa_t *spa, const blkptr_t *bp,
 		    FIEMAP_EXTENT_NOT_ALIGNED;
 		if (BP_GET_COMPRESS(bp) != ZIO_COMPRESS_OFF)
 			e.fe_flags |= FIEMAP_EXTENT_ENCODED;
-		zfs_fiemap_add(fm, 0, &e);
+		zfs_fiemap_add_block(fm, &e, 1);
 		return (0);
 	}
 
@@ -286,10 +348,10 @@ zfs_fiemap_block(zfs_fiemap_t *fm, spa_t *spa, const blkptr_t *bp,
 	boolean_t removal =
 	    spa_feature_is_active(spa, SPA_FEATURE_DEVICE_REMOVAL);
 	int ncopies = MIN(fm->fm_copies, BP_GET_NDVAS(bp));
+	zfs_fiemap_entry_t c[SPA_DVAS_PER_BP];
 
 	for (int d = 0; d < ncopies; d++) {
 		const dva_t *dva = &bp->blk_dva[d];
-		zfs_fiemap_entry_t c = e;
 		zfs_fiemap_remap_t fr = {
 			.fr_asize = DVA_GET_ASIZE(dva),
 			.fr_vdev = DVA_GET_VDEV(dva),
@@ -308,15 +370,16 @@ zfs_fiemap_block(zfs_fiemap_t *fm, spa_t *spa, const blkptr_t *bp,
 			spa_config_exit(spa, SCL_VDEV, FTAG);
 		}
 
+		c[d] = e;
 		if (fr.fr_found) {
-			c.fe_vdev = fr.fr_vdev;
-			c.fe_physical = fr.fr_offset;
-			c.fe_physical_len = fr.fr_asize;
+			c[d].fe_vdev = fr.fr_vdev;
+			c[d].fe_physical = fr.fr_offset;
+			c[d].fe_physical_len = fr.fr_asize;
 		} else {
-			c.fe_flags |= FIEMAP_EXTENT_UNKNOWN;
+			c[d].fe_flags |= FIEMAP_EXTENT_UNKNOWN;
 		}
-		zfs_fiemap_add(fm, d, &c);
 	}
+	zfs_fiemap_add_block(fm, c, ncopies);
 
 	return (0);
 }
@@ -449,8 +512,10 @@ zfs_fiemap_finish(zfs_fiemap_t *fm)
 		list_t *l = &fm->fm_extents[i];
 
 		for (fe = list_head(l); fe != NULL && error == 0;
-		    fe = list_next(l, fe))
+		    fe = list_next(l, fe)) {
+			cond_resched();
 			error = zfs_fiemap_emit(fm, fe);
+		}
 	}
 
 	return (error < 0 ? -error : 0);
@@ -516,7 +581,7 @@ zfs_fiemap_object(zfs_fiemap_t *fm, objset_t *os, uint64_t object,
 	fm->fm_nblkptr = dnp->dn_nblkptr;
 	ASSERT3U(fm->fm_nblkptr, <=, DN_MAX_NBLKPTR);
 
-	/* spa_sync() updates dn_blkptr under db_rwlock. */
+	/* dbuf_write_ready() stores dn_blkptr under db_rwlock. */
 	rw_enter(&dn->dn_dbuf->db_rwlock, RW_READER);
 	for (int i = 0; i < fm->fm_nblkptr; i++)
 		fm->fm_blkptr[i] = dnp->dn_blkptr[i];
@@ -590,8 +655,16 @@ zfs_fiemap_sa(zfs_fiemap_t *fm, objset_t *os, uint64_t object,
 	rw_enter(&dn->dn_struct_rwlock, RW_READER);
 	rw_enter(&dn->dn_dbuf->db_rwlock, RW_READER);
 	e.fe_logical_len = dn->dn_phys->dn_bonuslen;
+	/*
+	 * The spill pointer shares its bytes with the end of the
+	 * bonus buffer.  Under dn_mtx, sync context clears the flag
+	 * before it copies a larger bonus over them, and zeroes them
+	 * before it sets the flag.
+	 */
+	mutex_enter(&dn->dn_mtx);
 	if (dn->dn_phys->dn_flags & DNODE_FLAG_SPILL_BLKPTR)
 		spill = *DN_SPILL_BLKPTR(dn->dn_phys);
+	mutex_exit(&dn->dn_mtx);
 	rw_exit(&dn->dn_dbuf->db_rwlock);
 	rw_exit(&dn->dn_struct_rwlock);
 
@@ -604,7 +677,7 @@ zfs_fiemap_sa(zfs_fiemap_t *fm, objset_t *os, uint64_t object,
 	fm->fm_block_size = 1;
 	*base += e.fe_logical_len;
 	if (e.fe_logical < fm->fm_end && *base > fm->fm_start)
-		zfs_fiemap_add(fm, 0, &e);
+		zfs_fiemap_add_block(fm, &e, 1);
 
 	if (!BP_IS_HOLE(&spill)) {
 		fm->fm_base = *base;
@@ -758,14 +831,23 @@ out:
 /*
  * zfs_fiemap_finish() copies extents out only once every lock is
  * dropped, since a fault on the caller's array can need the range
- * lock of a file mapped there.  Zeroing the array first counts the
- * fm_cap slots the caller can write, and a map holds at most
- * fm_cap + 1 entries per list.
+ * lock of a file mapped there.  Until then they are in kernel memory,
+ * so an array of more than ZFS_FIEMAP_MAX_EXTENTS slots is treated as
+ * one of that size.  Zeroing the slots first counts the fm_cap of
+ * them the caller can write, and a map holds at most fm_cap + 1
+ * entries, or those of one block if that is more.
  */
 static int
 zfs_fiemap_clear(zfs_fiemap_t *fm)
 {
-	char __user *p = (char __user *)fm->fm_fei->fi_extents_start;
+	struct fiemap_extent_info *fei = fm->fm_fei;
+	char __user *p = (char __user *)fei->fi_extents_start;
+
+	/* fiemap_fill_next_extent() stops at fi_extents_max. */
+	fei->fi_extents_max = MIN(fei->fi_extents_max,
+	    ZFS_FIEMAP_MAX_EXTENTS);
+	fm->fm_extents_max = fei->fi_extents_max;
+
 	size_t len = (size_t)fm->fm_extents_max *
 	    sizeof (struct fiemap_extent);
 	size_t done = 0;
@@ -828,8 +910,10 @@ zfs_fiemap(struct inode *ip, struct fiemap_extent_info *fei,
 	for (int i = 0; i < SPA_DVAS_PER_BP; i++) {
 		list_t *l = &fm->fm_extents[i];
 
-		while ((fe = list_remove_head(l)) != NULL)
+		while ((fe = list_remove_head(l)) != NULL) {
+			cond_resched();
 			kmem_free(fe, sizeof (*fe));
+		}
 		list_destroy(l);
 	}
 	kmem_free(fm, sizeof (*fm));

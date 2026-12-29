@@ -62,7 +62,7 @@ log_must file_write -o create -f /$TESTPOOL/f -b 131072 -c 1 -d R
 log_must test "$(fiemap_errno -f 0x02000000 /$TESTPOOL/f)" -eq $EBADR
 log_must test -z "$(fiemap_errno -x /$TESTPOOL/f)"
 
-log_must zpool status -x $TESTPOOL
+log_must eval "zpool status -x $TESTPOOL | grep -q 'is healthy'"
 
 log_must zfs create $TESTPOOL/inj
 typeset g=/$TESTPOOL/inj/g

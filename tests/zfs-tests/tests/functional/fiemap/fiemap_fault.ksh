@@ -20,22 +20,23 @@
 
 #
 # DESCRIPTION:
-#	FIEMAP writes nothing to the caller's extent array while it
-#	holds the file's range lock, so a fault on the array never
-#	waits on a write to the same file.
+#	FIEMAP zeroes the caller's extent array before it takes any
+#	lock, so a fault on the array taken then does not hold up a
+#	write to the file.
 #
 # STRATEGY:
 #	1. Write a file and sync.
 #	2. Map it with the extent array in a userfaultfd region.  The
-#	   first fault on the array starts a one byte pwrite() to the
-#	   file and is resolved once the write returns, or after 10
-#	   seconds.  The write returns in time, and the map ends with
-#	   LAST.
+#	   first fault on the array, taken while FIEMAP zeroes it,
+#	   starts a one byte pwrite() to the file and is resolved once
+#	   the write returns, or after 10 seconds.  The write returns
+#	   in time, and the map ends with LAST.  The zeroing touches
+#	   the whole array, so copying the extents out does not fault.
 #
 
 verify_runnable "global"
 
-claim="FIEMAP holds no range lock when it writes the extent array."
+claim="A fault while FIEMAP zeroes its array does not hold up a write."
 log_assert $claim
 
 typeset -r EPERM=1

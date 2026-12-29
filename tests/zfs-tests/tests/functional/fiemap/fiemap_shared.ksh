@@ -20,21 +20,21 @@
 
 #
 # DESCRIPTION:
-#	A block clone and its source map the same physical offsets and
-#	both carry SHARED.  An independent copy of the same data maps
-#	elsewhere and is not SHARED.
+#	The cloned blocks of a file and their clones map the same
+#	physical offsets and both carry SHARED.  The blocks of the
+#	file that are not cloned are not SHARED.
 #
 # STRATEGY:
-#	The pool has one disk, so every block is on vdev 0 and its
-#	physical offset is its DVA offset.
-#
-#	1. Write a 512k file and clone it.
-#	2. Both files are SHARED, at identical physical offsets.
-#	3. Copy the source with dd.  Remove the copy and copy again,
-#	   up to five times, until one of its blocks lands in a 16 MiB
-#	   BRT range that holds a cloned block, so that the BRT's
-#	   coarse range filter passes it.  The copy maps other offsets
-#	   and is not SHARED.
+#	1. Write a file of four 128k blocks in one txg, on a pool of
+#	   one disk.  One allocator places them all, so the BRT's
+#	   coarse range filter passes the uncloned blocks along with
+#	   the cloned ones.
+#	2. Clone the first two blocks to a new file.
+#	3. With NOMERGE, which gives one extent per block, the first
+#	   two extents of the source are SHARED and the last two are
+#	   not.
+#	4. The two extents of the clone are SHARED, at the physical
+#	   offsets of the first two of the source.
 #
 
 verify_runnable "global"
@@ -51,46 +51,22 @@ log_onexit cleanup
 log_must zpool create -o feature@block_cloning=enabled \
     -O recordsize=128k $TESTPOOL ${DISKS%% *}
 
-log_must file_write -o create -f /$TESTPOOL/src -b 131072 -c 4 -d R
+typeset src=/$TESTPOOL/src
+typeset clone=/$TESTPOOL/clone
+log_must file_write -o create -f $src -b 131072 -c 4 -d R
 log_must sync_pool $TESTPOOL
 
-log_must clonefile -f /$TESTPOOL/src /$TESTPOOL/clone 0 0 524288
+log_must clonefile -f $src $clone 0 0 262144
 log_must sync_pool $TESTPOOL
 
-log_must fiemap_has_flag shared /$TESTPOOL/src
-log_must fiemap_has_flag shared /$TESTPOOL/clone
-log_must test "$(fiemap_physical /$TESTPOOL/src)" = \
-    "$(fiemap_physical /$TESTPOOL/clone)"
+log_must test "$(fiemap_nr_extents -N $src)" -eq 4
+log_must test "$(fiemap_nr_extents -N -l 262144 $src)" -eq 2
+log_must fiemap_all_flag shared -N -l 262144 $src
+log_mustnot fiemap_has_flag shared -N -s 262144 $src
 
-# BRT_RANGESIZE, 16 MiB, in include/sys/brt_impl.h.
-typeset -i range=16777216
-
-function in_cloned_range
-{
-	{
-		fiemap -N /$TESTPOOL/src | sed 's/^ext /src /'
-		fiemap -N /$TESTPOOL/indep
-	} | awk -v r=$range '
-	    $1 == "src" { c[int($3 / r)] = 1 }
-	    $1 == "ext" && (int($3 / r) in c) { hit = 1 }
-	    END { exit !hit }'
-}
-
-typeset hit=false
-for try in 1 2 3 4 5; do
-	log_must dd if=/$TESTPOOL/src of=/$TESTPOOL/indep bs=128k
-	log_must sync_pool $TESTPOOL
-	if in_cloned_range; then
-		hit=true
-		break
-	fi
-	log_must rm /$TESTPOOL/indep
-	log_must sync_pool $TESTPOOL
-done
-$hit || log_fail "No copy landed in a BRT range with a cloned block"
-
-log_mustnot test "$(fiemap_physical /$TESTPOOL/src)" = \
-    "$(fiemap_physical /$TESTPOOL/indep)"
-log_mustnot fiemap_has_flag shared /$TESTPOOL/indep
+log_must test "$(fiemap_nr_extents -N $clone)" -eq 2
+log_must fiemap_all_flag shared -N $clone
+log_must test "$(fiemap_physical -N $clone)" = \
+    "$(fiemap_physical -N -l 262144 $src)"
 
 log_pass $claim

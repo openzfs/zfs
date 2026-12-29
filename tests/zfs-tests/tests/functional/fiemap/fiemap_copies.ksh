@@ -22,7 +22,9 @@
 # DESCRIPTION:
 #	By default FIEMAP reports the first DVA of each block.  With
 #	FIEMAP_FLAG_COPIES it reports every DVA, each at its own
-#	physical offset, and no copy's extent spans a hole.
+#	physical offset, and no copy's extent spans a hole.  A map
+#	that does not fit in the array ends at a block boundary, and
+#	continuing from there misses no copy.
 #
 # STRATEGY:
 #	1. One record on a copies=2 dataset maps one extent by default
@@ -33,6 +35,11 @@
 #	   written record, each record appears twice, and a count
 #	   request agrees.  An extent spanning a hole would claim the
 #	   hole holds data.
+#	3. Map a copies=2 file of 8 records with -C -N and an array of
+#	   7, each time from the end of the last extent.  The calls
+#	   return 6, 6 and 4 extents.  Together they report both
+#	   copies of each record once, at the offsets one large map
+#	   gives, and LAST only on the final extent.
 #
 
 verify_runnable "global"
@@ -45,6 +52,12 @@ function cleanup
 	datasetexists $TESTPOOL && destroy_pool $TESTPOOL
 }
 log_onexit cleanup
+
+# Logical and physical offset of each extent in the output $1, sorted.
+function offsets
+{
+	echo "$1" | awk '/^ext / { print $2, $3 }' | sort
+}
 
 log_must zpool create -O recordsize=128k -O compression=off \
     $TESTPOOL $DISKS
@@ -71,7 +84,33 @@ log_must sync_pool $TESTPOOL
 log_must test "$(fiemap_nr_extents -C $g)" -eq 32
 log_must eval "fiemap -C $g | awk '
     \$1 == \"ext\" && (\$2 % 262144 != 0 || \$4 != 131072) { bad = 1 }
+    \$1 == \"error\" { bad = 1 }
     END { exit bad }'"
 log_must test "$(fiemap_mapped -C -c 0 $g)" -eq 32
+
+typeset h=/$TESTPOOL/c2/pages
+log_must file_write -o create -f $h -b 131072 -c 8 -d R
+log_must sync_pool $TESTPOOL
+
+typeset whole=$(fiemap -C -N $h)
+fiemap_check_output "$whole" -C -N $h
+log_must test "$(echo "$whole" | grep -c '^ext ')" -eq 16
+log_must eval "offsets \"\$whole\" | uniq | awk '
+    { n[\$1]++ }
+    END { for (l in n) if (n[l] == 2) ok++; exit (ok != 8) }'"
+
+typeset out pages
+typeset -i start=0 from=0 n
+for n in 6 6 4; do
+	from=$start
+	out=$(fiemap -C -N -c 7 -s $from $h)
+	fiemap_check_output "$out" -C -N -c 7 -s $from $h
+	log_must test "$(echo "$out" | grep -c '^ext ')" -eq $n
+	pages+="$out"$'\n'
+	start=$(echo "$out" | awk '/^ext / { e = $2 + $4 } END { print e }')
+done
+log_must test "$(echo $(offsets "$pages"))" = "$(echo $(offsets "$whole"))"
+log_must test "$(echo "$pages" | grep -cw last)" -eq 1
+log_must fiemap_ends_last -C -N -c 7 -s $from $h
 
 log_pass $claim

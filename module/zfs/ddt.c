@@ -31,6 +31,7 @@
 #include <sys/dsl_scan.h>
 #include <sys/abd.h>
 #include <sys/zfeature.h>
+#include <sys/zinject.h>
 
 /*
  * # DDT: Deduplication tables
@@ -2000,23 +2001,73 @@ out:
 
 /*
  * Like ddt_class_contains(), but for open context where we need
- * protection against concurrent object destruction by sync context.
- * Entries still in the DDT log are not seen.
+ * protection against concurrent object destruction by sync context,
+ * and a read error is returned, not taken for a miss, unless another
+ * object holds the entry.  Entries still
+ * in the DDT log are not seen.  A legacy entry is classed by the
+ * references of all its copies variants together, so for one the
+ * references of bp's own variant decide.
  */
-boolean_t
+int
 ddt_class_contains_open(spa_t *spa, ddt_class_t max_class,
-    const blkptr_t *bp)
+    const blkptr_t *bp, boolean_t *found)
 {
+	int error = 0;
+
+	*found = B_FALSE;
+
 	if (!BP_GET_DEDUP(bp))
-		return (B_FALSE);
+		return (0);
 
 	ddt_t *ddt = spa->spa_ddt[BP_GET_CHECKSUM(bp)];
 
 	rw_enter(&ddt->ddt_objects_lock, RW_READER);
-	boolean_t found = ddt_class_contains(spa, max_class, bp);
-	rw_exit(&ddt->ddt_objects_lock);
+	boolean_t legacy = (ddt->ddt_version == DDT_VERSION_LEGACY);
+	if (legacy && max_class == DDT_CLASS_UNIQUE) {
+		rw_exit(&ddt->ddt_objects_lock);
+		*found = B_TRUE;
+		return (0);
+	}
 
-	return (found);
+	/*
+	 * ddt_alloc() and ddt_free() each pick the cache by
+	 * ddt_flags, which can change between the two in open
+	 * context.  An entry of the traditional size holds either
+	 * layout.
+	 */
+	ddt_entry_t *dde =
+	    kmem_cache_alloc(ddt_entry_trad_cache, KM_SLEEP);
+	memset(dde, 0, DDT_ENTRY_TRAD_SIZE);
+	ddt_key_fill(&dde->dde_key, bp);
+
+	for (ddt_type_t type = 0; type < DDT_TYPES; type++) {
+		for (ddt_class_t c = 0; c <= max_class; c++) {
+			/*
+			 * Injection point for tests: stands for a
+			 * failing read of a DDT object.
+			 */
+			int err = ZINJECT_POINT(spa,
+			    "ddt_contains:lookup", NULL);
+			if (err == 0)
+				err = ddt_object_lookup(ddt, type,
+				    c, dde);
+			if (err != 0) {
+				if (err != ENOENT && error == 0)
+					error = err;
+				continue;
+			}
+			ddt_phys_variant_t v =
+			    ddt_phys_select(ddt, dde, bp);
+			*found = (v != DDT_PHYS_NONE && (!legacy ||
+			    ddt_phys_refcnt(dde->dde_phys, v) > 1));
+			error = 0;
+			goto out;
+		}
+	}
+out:
+	rw_exit(&ddt->ddt_objects_lock);
+	kmem_cache_free(ddt_entry_trad_cache, dde);
+	return (error);
 }
 
 ddt_entry_t *

@@ -157,6 +157,10 @@ struct brt_vdev {
 	 * Entries to sync.
 	 */
 	avl_tree_t	bv_tree;
+	/*
+	 * Number of times bv_tree was written to the ZAP.
+	 */
+	uint64_t	bv_zap_gen;
 };
 
 /*

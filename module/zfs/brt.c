@@ -1398,12 +1398,12 @@ brt_pending_remove(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx)
 }
 
 /*
- * Set *cloned if the block is cloned, from open context.  A clone
- * leaves its pending tree only when brt_pending_apply_vdev() moves
- * it into bv_tree with its count, under bv_lock and bv_pending_lock,
- * and it leaves bv_tree for the ZAP only under bv_lock in
- * brt_sync_table().  So a miss in the pending trees followed by the
- * search of bv_tree and the ZAP finds every clone.  Clones of blocks
+ * Set *cloned if the block is cloned, from open context.  Moving an
+ * entry from a pending tree to bv_tree, changing its count there and
+ * writing it to the ZAP all take bv_lock as writer.  So one hold of
+ * bv_lock across the search of the pending trees and bv_tree gives
+ * the state at one moment, and a block with no entry in either was
+ * cloned then only if the ZAP had an entry for it.  Clones of blocks
  * with the DEDUP bit wait in the dedup shards, which are not
  * searched here.
  */
@@ -1411,7 +1411,7 @@ int
 brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 {
 	brt_entry_t bre_search, *bre;
-	uint64_t vdevid;
+	uint64_t vdevid, gen;
 	int error = 0;
 
 	*cloned = B_FALSE;
@@ -1424,6 +1424,10 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 	if (brtvd == NULL)
 		return (0);
 
+again:
+	rw_enter(&brtvd->bv_lock, RW_READER);
+	gen = brtvd->bv_zap_gen;
+
 	mutex_enter(&brtvd->bv_pending_lock);
 	for (int i = 0; i < TXG_SIZE; i++) {
 		if (avl_find(&brtvd->bv_pending_tree[i], &bre_search,
@@ -1433,11 +1437,8 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 		}
 	}
 	mutex_exit(&brtvd->bv_pending_lock);
-	if (*cloned)
-		return (0);
 
-	rw_enter(&brtvd->bv_lock, RW_READER);
-	if (!brtvd->bv_initiated ||
+	if (*cloned || !brtvd->bv_initiated ||
 	    !brt_vdev_lookup(spa, brtvd, BRE_OFFSET(&bre_search))) {
 		rw_exit(&brtvd->bv_lock);
 		return (0);
@@ -1452,10 +1453,13 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 	rw_exit(&brtvd->bv_lock);
 
 	/*
-	 * The ZAP lookup may read from disk, and frees and spa_sync() need
-	 * bv_lock as writer, so do it without bv_lock.  An entry that was
-	 * not in bv_tree is in the ZAP already, if the block is cloned, and
-	 * stays there until brt_sync_table() removes it with its last clone.
+	 * The ZAP lookup may read from disk, and frees and
+	 * spa_sync() need bv_lock as writer, so do it without
+	 * bv_lock.  Meanwhile brt_sync_table() can remove the entry
+	 * with its last synced clone, while a newer clone waits in a
+	 * pending tree.  So a miss counts only if bv_zap_gen shows
+	 * no write to the ZAP since the search above.  Each retry
+	 * takes another brt_sync_table() pass.
 	 */
 	rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
 	/*
@@ -1478,6 +1482,11 @@ brt_exists_open(spa_t *spa, const blkptr_t *bp, boolean_t *cloned)
 		error = 0;
 	} else if (error == ENOENT) {
 		error = 0;
+		rw_enter(&brtvd->bv_lock, RW_READER);
+		boolean_t written = (brtvd->bv_zap_gen != gen);
+		rw_exit(&brtvd->bv_lock);
+		if (written)
+			goto again;
 	}
 
 	return (error);
@@ -1745,6 +1754,7 @@ brt_sync_table(spa_t *spa, dmu_tx_t *tx)
 
 		void *c = NULL;
 		rw_enter(&brtvd->bv_lock, RW_WRITER);
+		brtvd->bv_zap_gen++;
 		while ((bre = avl_destroy_nodes(&brtvd->bv_tree, &c)) != NULL) {
 			brt_sync_entry(spa, brtvd->bv_mos_entries_dnode, bre,
 			    tx);

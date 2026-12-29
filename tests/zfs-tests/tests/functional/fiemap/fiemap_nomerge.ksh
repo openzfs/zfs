@@ -51,6 +51,7 @@ log_note "merged=$merged nomerge=$unmerged"
 
 log_must test "$unmerged" -eq 16
 log_must test "$(fiemap_mapped -N -c 0 /$TESTPOOL/f)" -eq 16
+log_must test "$merged" -ge 1
 log_must test "$merged" -le "$unmerged"
 
 log_pass $claim

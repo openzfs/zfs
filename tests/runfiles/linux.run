@@ -185,6 +185,7 @@ tests = ['fiemap_sanity', 'fiemap_holes', 'fiemap_holes_indirect',
     'fiemap_errors', 'fiemap_stress', 'fiemap_removal',
     'fiemap_removal_clone',
     'fiemap_brt_lookup',
+    'fiemap_brt_retry', 'fiemap_ddt_lookup',
     'fiemap_concurrent', 'fiemap_xattr_dir', 'fiemap_xattr_sa']
 tags = ['functional', 'fiemap']
 

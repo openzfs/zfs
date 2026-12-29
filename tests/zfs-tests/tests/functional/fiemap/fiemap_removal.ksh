@@ -74,5 +74,5 @@ log_must eval "fiemap /$TESTPOOL/f | awk -v vdev1=$vdev1 '
     \$1 == \"ext\" && \$0 !~ /unknown/ && \$3 >= vdev1 { bad = 1 }
     END { exit bad }'"
 
-log_must zpool status -x $TESTPOOL
+log_must eval "zpool status -x $TESTPOOL | grep -q 'is healthy'"
 log_pass $claim

@@ -72,6 +72,6 @@ for i in $(seq 1 100); do
 done
 wait $wpid
 
-log_must zpool status -x $TESTPOOL
+log_must eval "zpool status -x $TESTPOOL | grep -q 'is healthy'"
 
 log_pass $claim
