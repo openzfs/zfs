@@ -649,13 +649,28 @@ dsl_pool_wrlog_count(dsl_pool_t *dp, int64_t size, uint64_t txg)
 		txg_kick(dp, txg);
 }
 
+/*
+ * Return the amount of TX_WRITE log data above which writes are delayed.
+ * Unlike dirty data, which is freed as the TXG sync progresses, log data is
+ * freed only when the sync completes, so the log may legitimately exceed the
+ * dirty data by up to zfs_dirty_data_max of the syncing TXG.  So start the
+ * delay at the same distance from zfs_wrlog_data_max as for dirty data, but
+ * not earlier than zfs_delay_min_dirty_percent of it.
+ */
+uint64_t
+dsl_pool_wrlog_delay_min(void)
+{
+	uint64_t wrlog_max = zfs_wrlog_data_max;
+
+	return (wrlog_max - MIN(zfs_dirty_data_max, wrlog_max) *
+	    (100 - zfs_delay_min_dirty_percent) / 100);
+}
+
 boolean_t
 dsl_pool_need_wrlog_delay(dsl_pool_t *dp)
 {
-	uint64_t delay_min_bytes =
-	    zfs_wrlog_data_max * zfs_delay_min_dirty_percent / 100;
-
-	return (aggsum_compare(&dp->dp_wrlog_total, delay_min_bytes) > 0);
+	return (aggsum_compare(&dp->dp_wrlog_total,
+	    dsl_pool_wrlog_delay_min()) > 0);
 }
 
 static void

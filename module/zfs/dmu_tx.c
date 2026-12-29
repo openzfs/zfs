@@ -984,8 +984,7 @@ dmu_tx_delay(dmu_tx_t *tx, uint64_t dirty)
 
 	/* Calculate minimum transaction time for the TX_WRITE log size. */
 	wrlog = aggsum_upper_bound(&dp->dp_wrlog_total);
-	delay_min_bytes =
-	    zfs_wrlog_data_max * zfs_delay_min_dirty_percent / 100;
+	delay_min_bytes = dsl_pool_wrlog_delay_min();
 	if (wrlog >= zfs_wrlog_data_max) {
 		tx_time = zfs_delay_max_ns;
 	} else if (wrlog > delay_min_bytes) {
