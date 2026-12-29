@@ -389,6 +389,19 @@ __zfs_complete()
                     ;;
             esac
             ;;
+        rewrite)
+            case "${prev}" in
+                -l|-o)
+                    mapfile -t COMPREPLY < <(compgen -W "" -- "$cur")
+                    ;;
+                *)
+                    if ! __zfs_complete_switch "C,P,S,W,l,o,r,v,x"
+                    then
+                        _filedir
+                    fi
+                    ;;
+            esac
+            ;;
         destroy)
             if ! __zfs_complete_switch "d,f,n,p,R,r,v"
             then
