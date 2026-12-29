@@ -92,7 +92,7 @@ function do_testing #<clear type> <vdev_number> <vdevs>
 	errors=$(get_vdev_prop write_errors $TESTPOOL1 $fbase.$i)
 	log_must test $errors -eq 0
 
-	log_must zpool destroy $TESTPOOL1
+	destroy_pool $TESTPOOL1
 }
 
 # Check that we can clear errors on cache devices
