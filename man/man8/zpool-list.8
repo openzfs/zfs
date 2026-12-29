@@ -17,7 +17,7 @@
 .\" Copyright 2017 Nexenta Systems, Inc.
 .\" Copyright (c) 2017 Open-E, Inc. All Rights Reserved.
 .\"
-.Dd October 12, 2024
+.Dd December 10, 2026
 .Dt ZPOOL-LIST 8
 .Os
 .
@@ -76,6 +76,25 @@ manual page for a list of valid properties.
 The default list is
 .Sy name , size , allocated , free , checkpoint, expandsize , fragmentation ,
 .Sy capacity , dedupratio , health , altroot .
+A name that is not a pool property but is a vdev property, see
+.Xr vdevprops 7 ,
+may be given as well.
+It is shown in a column of its own, on the rows of the vdevs listed by
+.Fl v ,
+and as a property of each vdev in the
+.Fl j
+output.
+The row of the pool shows
+.Sy -
+in it, as does that of a vdev whose value cannot be read.
+A name that is a pool property keeps its pool meaning on every row,
+even if it is a vdev property as well, such as
+.Sy size
+or
+.Sy guid .
+Use
+.Nm zpool Cm get
+to see the vdev property of that name.
 .It Fl L
 Display real paths for vdevs resolving all symbolic links.
 This can be used to look up the current block device name regardless of the
@@ -242,5 +261,6 @@ format.
 .Ed
 .
 .Sh SEE ALSO
+.Xr vdevprops 7 ,
 .Xr zpool-import 8 ,
 .Xr zpool-status 8
