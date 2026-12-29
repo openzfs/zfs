@@ -161,7 +161,13 @@ acl_from_aces(struct acl *aclp, const ace_t *aces, int nentries)
 			entry->ae_entry_type = ACL_ENTRY_TYPE_ALARM;
 			break;
 		default:
-			panic("acl_from_aces: a_type is 0x%x", ace->a_type);
+			/*
+			 * The type was read from disk, and nothing before
+			 * this point has validated it.
+			 */
+			printf("acl_from_aces: unknown ACE type 0x%x; "
+			    "returning EIO.\n", ace->a_type);
+			return (EIO);
 		}
 	}
 
