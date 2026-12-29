@@ -538,6 +538,13 @@ zap_get_leaf_byblk(zap_t *zap, uint64_t blkid, dmu_tx_t *tx, krw_t lt,
 	if (blkid == 0)
 		return (SET_ERROR(ENOENT));
 
+	/*
+	 * All leaves are below zap_freeblk.  The offset of a bogus blkid can
+	 * even overflow to that of the header.
+	 */
+	if (blkid >= zap_f_phys(zap)->zap_freeblk)
+		return (SET_ERROR(EIO));
+
 	int bs = FZAP_BLOCK_SHIFT(zap);
 	int err = dmu_buf_hold_by_dnode(zap->zap_dnode,
 	    blkid << bs, NULL, &db, DMU_READ_NO_PREFETCH);

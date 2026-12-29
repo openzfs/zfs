@@ -753,6 +753,71 @@ test_fatzap_stats(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/* Set all leaf pointers in the embedded pointer table. */
+static void
+mock_fatzap_set_ptrtbl(dnode_t *dn, uint64_t blkid)
+{
+	dmu_buf_t *db;
+	unit_ok(dmu_buf_hold_by_dnode(dn, 0, FTAG, &db, 0));
+
+	/* The embedded pointer table is the second half of the block. */
+	size_t n = db->db_size / sizeof (uint64_t);
+	for (size_t i = n / 2; i < n; i++)
+		((uint64_t *)db->db_data)[i] = blkid;
+
+	dmu_buf_rele(db, FTAG);
+}
+
+/*
+ * A leaf pointer to an unallocated block must be rejected, even if its offset
+ * overflows to that of the header or the leaf.
+ */
+static MunitResult
+test_fatzap_bad_leaf_blkid(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	const uint64_t wrap = 1ULL << (64 - fzap_default_block_shift);
+	const uint64_t bad[] = {
+		2, 1000, wrap - 1, wrap, wrap + 1, ZBT_LEAF, UINT64_MAX
+	};
+
+	dnode_t *dn = mock_zap_create_fatzap();
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	uint64_t v = 42;
+	unit_ok(zap_add_by_dnode(dn, "a", sizeof (uint64_t), 1, &v, tx));
+
+	/* Block 0 is the header, and block 1 the only leaf. */
+	unit_eq(mock_dnode_block_count((mock_dnode_t *)dn), 2);
+
+	zap_attribute_t *za = zap_attribute_alloc();
+	for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+		mock_fatzap_set_ptrtbl(dn, bad[i]);
+
+		unit_err(zap_lookup_by_dnode(dn, "a", sizeof (uint64_t), 1,
+		    &v), EIO);
+		unit_err(zap_add_by_dnode(dn, "b", sizeof (uint64_t), 1, &v,
+		    tx), EIO);
+		unit_err(zap_remove_by_dnode(dn, "a", tx), EIO);
+
+		zap_cursor_t zc;
+		unit_ok(zap_cursor_init_by_dnode(&zc, dn));
+		unit_err(zap_cursor_retrieve(&zc, za), EIO);
+		zap_cursor_fini(&zc);
+	}
+	zap_attribute_free(za);
+
+	/* The rest of the ZAP is intact. */
+	mock_fatzap_set_ptrtbl(dn, 1);
+	unit_ok(zap_lookup_by_dnode(dn, "a", sizeof (uint64_t), 1, &v));
+	unit_eq(v, 42);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
 /* ========== */
 
 /* TinyZAP-specific behaviour tests. */
@@ -1892,6 +1957,7 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("microzap_stats",		test_microzap_stats),
 	UNIT_TEST("tinyzap_stats",		test_tinyzap_stats),
 	UNIT_TEST("fatzap_stats",		test_fatzap_stats),
+	UNIT_TEST("fatzap_bad_leaf_blkid",	test_fatzap_bad_leaf_blkid),
 
 	UNIT_TEST("uint64_keys",		test_zap_uint64_keys),
 
