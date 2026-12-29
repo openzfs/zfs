@@ -1952,13 +1952,13 @@ class ZFSTest(unittest.TestCase):
             with self.assertRaises(lzc_exc.StreamIOError) as ctx:
                 lzc.lzc_send(snap, None, p.stdin.fileno())
             self.assertTrue(ctx.exception.errno == errno.EPIPE or
-                            ctx.exception.errno == errno.EINTR)
+                            ctx.exception.errno == errno.EIO)
         else:
             with subprocess.Popen(['sleep', '2'], stdin=subprocess.PIPE) as p:
                 with self.assertRaises(lzc_exc.StreamIOError) as ctx:
                     lzc.lzc_send(snap, None, p.stdin.fileno())
                 self.assertTrue(ctx.exception.errno == errno.EPIPE or
-                                ctx.exception.errno == errno.EINTR)
+                                ctx.exception.errno == errno.EIO)
 
     def test_send_to_ro_file(self):
         snap = ZFSTest.pool.makeName(b"fs1@snap")
