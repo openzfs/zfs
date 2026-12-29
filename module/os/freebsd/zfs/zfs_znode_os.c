@@ -49,6 +49,7 @@
 #include <sys/stat.h>
 #include <sys/zap.h>
 #include <sys/zfs_znode.h>
+#include <sys/zfs_vnops.h>
 #include <sys/sa.h>
 #include <sys/zfs_sa.h>
 #include <sys/zfs_stat.h>
@@ -295,6 +296,7 @@ zfs_create_share_dir(zfsvfs_t *zfsvfs, dmu_tx_t *tx)
 	sharezp->z_unlinked = 0;
 	sharezp->z_atime_dirty = 0;
 	sharezp->z_xattr_dir_absent = B_FALSE;
+	sharezp->z_seq = 0;
 	sharezp->z_zfsvfs = zfsvfs;
 	sharezp->z_is_sa = zfsvfs->z_use_sa;
 	sharezp->z_pflags = 0;
@@ -499,17 +501,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 		return (NULL);
 	}
 
-	/*
-	 * Restore z_seq from SA_ZPL_SEQ when present, marking the file migrated
-	 * via the in-core z_has_seq (never persisted). Absence keeps the
-	 * default z_seq; FreeBSD's va_filerev never folded ctime in, so no
-	 * seed is needed across the upgrade.
-	 */
-	if (zp->z_is_sa && sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0)
-		zp->z_has_seq = B_TRUE;
-	else
-		zp->z_has_seq = B_FALSE;
+	zfs_seq_load(zfsvfs, zp);
 
 	zp->z_projid = projid;
 	zp->z_mode = mode;
@@ -1212,9 +1204,7 @@ zfs_rezget(znode_t *zp)
 	 * make ZFS_SEQ_MAY_GROW() skip the grow reservation while SA_ZPL_SEQ
 	 * is gone on disk.
 	 */
-	zp->z_has_seq = (zp->z_is_sa &&
-	    sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0);
+	zfs_seq_load(zfsvfs, zp);
 
 	zp->z_mode = mode;
 
@@ -1407,7 +1397,7 @@ zfs_tstamp_update_setup_ext(znode_t *zp, uint_t flag, uint64_t mtime[2],
 
 	if (have_tx) {	/* will sa_bulk_update happen really soon? */
 		zp->z_atime_dirty = 0;
-		atomic_inc_64(&zp->z_seq);
+		zfs_seq_bump(zp);
 	} else {
 		zp->z_atime_dirty = 1;
 	}
@@ -1891,10 +1881,12 @@ zfs_create_fs(objset_t *os, cred_t *cr, nvlist_t *zplprops, dmu_tx_t *tx)
 	rootzp->z_unlinked = 0;
 	rootzp->z_atime_dirty = 0;
 	rootzp->z_xattr_dir_absent = B_FALSE;
+	rootzp->z_seq = 0;
 	rootzp->z_is_sa = USE_SA(version, os);
 	rootzp->z_pflags = 0;
 
 	zfsvfs->z_os = os;
+	zfsvfs->z_spa = dmu_objset_spa(os);
 	zfsvfs->z_parent = zfsvfs;
 	zfsvfs->z_version = version;
 	zfsvfs->z_use_fuids = USE_FUIDS(version, os);

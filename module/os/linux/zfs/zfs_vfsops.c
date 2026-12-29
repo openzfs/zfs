@@ -456,6 +456,7 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
 	zfsvfs->z_max_blksz = SPA_OLD_MAXBLOCKSIZE;
 	zfsvfs->z_show_ctldir = ZFS_SNAPDIR_VISIBLE;
 	zfsvfs->z_os = os;
+	zfsvfs->z_spa = dmu_objset_spa(os);
 
 	error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &zfsvfs->z_version);
 	if (error == 0)
@@ -1890,6 +1891,7 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 	dsl_pool_config_exit(dp, FTAG);
 	/* Unmounting after a failed resume uses z_os. */
 	zfsvfs->z_os = os;
+	zfsvfs->z_spa = dmu_objset_spa(os);
 
 	/*
 	 * After a rollback or receive, the objset may have been read from
@@ -2019,6 +2021,7 @@ zfs_end_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 	VERIFY0(dmu_objset_from_ds(ds, &os));
 	dsl_pool_config_exit(dp, FTAG);
 	zfsvfs->z_os = os;
+	zfsvfs->z_spa = dmu_objset_spa(os);
 
 	/* release the VOPs */
 	rw_exit(&zfsvfs->z_teardown_inactive_lock);

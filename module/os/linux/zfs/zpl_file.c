@@ -489,7 +489,7 @@ zpl_page_mkwrite(struct vm_fault *vmf)
 {
 	znode_t *zp = ITOZ(file_inode(vmf->vma->vm_file));
 
-	atomic_inc_64(&zp->z_seq);
+	zfs_seq_bump(zp);
 
 	return (filemap_page_mkwrite(vmf));
 }

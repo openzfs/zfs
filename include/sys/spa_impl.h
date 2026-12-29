@@ -273,6 +273,8 @@ struct spa {
 	uint64_t	spa_load_max_txg;	/* best initial ub_txg */
 	uint64_t	spa_claim_max_txg;	/* highest claimed birth txg */
 	inode_timespec_t spa_loaded_ts;		/* 1st successful open time */
+	uint64_t	spa_change_seq;		/* last value for a z_seq */
+	uint64_t	spa_change_salt;	/* random, for this import */
 	objset_t	*spa_meta_objset;	/* copy of dp->dp_meta_objset */
 	kmutex_t	spa_evicting_os_lock;	/* Evicting objset list lock */
 	list_t		spa_evicting_os_list;	/* Objsets being evicted. */

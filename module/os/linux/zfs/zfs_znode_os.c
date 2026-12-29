@@ -584,21 +584,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 		goto error;
 	}
 
-	/*
-	 * Restore z_seq from SA_ZPL_SEQ. A successful lookup marks the file as
-	 * migrated via the in-core z_has_seq (never persisted, so no pflag bit
-	 * is consumed). Absence means the file predates persistence: seed z_seq
-	 * above any cookie the pre-persistence code could have presented
-	 * ((ctime << 32) | low) so it stays monotonic across the upgrade; the
-	 * first modify migrates the file.
-	 */
-	if (zp->z_is_sa && sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0) {
-		zp->z_has_seq = B_TRUE;
-	} else {
-		zp->z_has_seq = B_FALSE;
-		zp->z_seq = (ctime[0] + 1) << 32;
-	}
+	zfs_seq_load(zfsvfs, zp);
 
 	zp->z_projid = projid;
 	zp->z_mode = ip->i_mode = mode;
@@ -1322,9 +1308,7 @@ zfs_rezget(znode_t *zp)
 	 * make ZFS_SEQ_MAY_GROW() skip the grow reservation while SA_ZPL_SEQ
 	 * is gone on disk.
 	 */
-	zp->z_has_seq = (zp->z_is_sa &&
-	    sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
-	    &zp->z_seq, sizeof (zp->z_seq)) == 0);
+	zfs_seq_load(zfsvfs, zp);
 
 	zp->z_mode = ZTOI(zp)->i_mode = mode;
 	zfs_uid_write(ZTOI(zp), z_uid);
@@ -1481,7 +1465,7 @@ zfs_tstamp_update_setup(znode_t *zp, uint_t flag, uint64_t mtime[2],
 
 	gethrestime(&now);
 
-	atomic_inc_64(&zp->z_seq);
+	zfs_seq_bump(zp);
 
 	if (flag & ATTR_MTIME) {
 		ZFS_TIME_ENCODE(&now, mtime);
@@ -2067,11 +2051,13 @@ zfs_create_fs(objset_t *os, cred_t *cr, nvlist_t *zplprops, dmu_tx_t *tx)
 	rootzp->z_unlinked = B_FALSE;
 	rootzp->z_atime_dirty = B_FALSE;
 	rootzp->z_xattr_dir_absent = B_FALSE;
+	rootzp->z_seq = 0;
 	rootzp->z_is_sa = USE_SA(version, os);
 	rootzp->z_pflags = 0;
 
 	zfsvfs = kmem_zalloc(sizeof (zfsvfs_t), KM_SLEEP);
 	zfsvfs->z_os = os;
+	zfsvfs->z_spa = dmu_objset_spa(os);
 	zfsvfs->z_parent = zfsvfs;
 	zfsvfs->z_version = version;
 	zfsvfs->z_use_fuids = USE_FUIDS(version, os);

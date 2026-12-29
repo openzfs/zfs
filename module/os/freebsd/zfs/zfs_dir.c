@@ -38,6 +38,7 @@
 #include <sys/callb.h>
 #include <sys/smp.h>
 #include <sys/zfs_dir.h>
+#include <sys/zfs_vnops.h>
 #include <sys/zfs_acl_impl.h>
 #include <sys/fs/zfs.h>
 #include <sys/zap.h>
@@ -776,7 +777,7 @@ zfs_link_destroy(znode_t *dzp, const char *name, znode_t *zp, dmu_tx_t *tx,
 			 * and the znode is destined for reap so persistence
 			 * would be wasted.
 			 */
-			atomic_inc_64(&zp->z_seq);
+			zfs_seq_bump(zp);
 		} else {
 			SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_CTIME(zfsvfs),
 			    NULL, &ctime, sizeof (ctime));
