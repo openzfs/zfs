@@ -484,7 +484,9 @@ typedef struct blkptr {
 #define	BP_IS_PROTECTED(bp)			\
 	(BP_IS_ENCRYPTED(bp) || BP_IS_AUTHENTICATED(bp))
 
-#define	BP_GET_DEDUP(bp)		BF64_GET((bp)->blk_prop, 62, 1)
+#define	BP_GET_DEDUP(bp)		\
+	(BP_IS_EMBEDDED(bp) ? 0 : \
+	BF64_GET((bp)->blk_prop, 62, 1))
 #define	BP_SET_DEDUP(bp, x)		BF64_SET((bp)->blk_prop, 62, 1, x)
 
 #define	BP_GET_BYTEORDER(bp)		BF64_GET((bp)->blk_prop, 63, 1)
