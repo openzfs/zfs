@@ -17,7 +17,7 @@
 .\" Copyright 2017 Nexenta Systems, Inc.
 .\" Copyright (c) 2017 Open-E, Inc. All Rights Reserved.
 .\"
-.Dd July 11, 2022
+.Dd December 17, 2026
 .Dt ZPOOL-IMPORT 8
 .Os
 .
@@ -118,6 +118,8 @@ Lists destroyed pools only.
 Imports all pools found in the search directories.
 Identical to the previous command, except that all pools with a sufficient
 number of devices available are imported.
+A warning is printed for file systems that are mounted over another one, as
+described below.
 Destroyed pools, pools that were previously destroyed with the
 .Nm zpool Cm destroy
 command, will not be imported unless the
@@ -282,6 +284,25 @@ really in use from another host.
 To import a pool in this state, the
 .Fl f
 option is required.
+.Pp
+Unless
+.Fl N
+is given, the file systems of the pool are mounted at the paths given by their
+.Sy mountpoint
+properties.
+A pool brought over from another system, such as its root pool, may have
+file systems whose mountpoints are already mount points here, such as
+.Pa /usr .
+These are mounted over the file systems in use
+.Po see the
+.Sy overlay
+property in
+.Xr zfsprops 7
+.Pc ,
+and a warning is printed for each.
+Use
+.Fl R
+to mount them under another root instead, in which case there is no warning.
 .Bl -tag -width Ds
 .It Fl c Ar cachefile
 Reads configuration from the given

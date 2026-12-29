@@ -3815,6 +3815,116 @@ zfs_force_import_required(nvlist_t *config)
 }
 
 /*
+ * Whether a file system is mounted at path: ".." is then on another device,
+ * or, for "/", is the directory itself.
+ */
+static boolean_t
+is_mount_point(const char *path)
+{
+	char parent[MAXPATHLEN];
+	struct stat st, pst;
+
+	if (snprintf(parent, sizeof (parent), "%s/..", path) >=
+	    (int)sizeof (parent))
+		return (B_FALSE);
+	if (stat(path, &st) != 0 || stat(parent, &pst) != 0)
+		return (B_FALSE);
+	return (st.st_dev != pst.st_dev || st.st_ino == pst.st_ino);
+}
+
+/*
+ * Whether zpool_enable_datasets() passes over a dataset and all below it.
+ * It does not ask this of the pool's root dataset.
+ */
+static boolean_t
+import_skips_dataset(zfs_handle_t *zhp)
+{
+	if (zfs_get_type(zhp) != ZFS_TYPE_FILESYSTEM ||
+	    zfs_prop_get_int(zhp, ZFS_PROP_CANMOUNT) == ZFS_CANMOUNT_NOAUTO ||
+	    zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) ==
+	    ZFS_KEYSTATUS_UNAVAILABLE)
+		return (B_TRUE);
+
+	return (zfs_prop_get_int(zhp, ZFS_PROP_INCONSISTENT) &&
+	    zfs_prop_get(zhp, ZFS_PROP_RECEIVE_RESUME_TOKEN, NULL, 0, NULL,
+	    NULL, 0, B_TRUE) == 0);
+}
+
+/*
+ * Whether zfs_mount() would mount a file system over what is mounted at its
+ * mountpoint, which is returned in buf.
+ */
+static boolean_t
+import_mounts_over(zfs_handle_t *zhp, char *buf, size_t buflen)
+{
+	if (zfs_prop_get_int(zhp, ZFS_PROP_CANMOUNT) == ZFS_CANMOUNT_OFF ||
+	    zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) ==
+	    ZFS_KEYSTATUS_UNAVAILABLE ||
+	    zfs_prop_get_int(zhp, ZFS_PROP_REDACTED) ||
+	    !zfs_prop_get_int(zhp, ZFS_PROP_OVERLAY))
+		return (B_FALSE);
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ZONED) &&
+	    getzoneid() == GLOBAL_ZONEID)
+		return (B_FALSE);
+
+	/* The mountpoint can also be "none" or "legacy". */
+	return (zfs_prop_get(zhp, ZFS_PROP_MOUNTPOINT, buf, buflen, NULL,
+	    NULL, 0, B_FALSE) == 0 && buf[0] == '/' && is_mount_point(buf));
+}
+
+static void
+import_warn_overmount(zfs_handle_t *zhp, boolean_t *found)
+{
+	char mountpoint[ZFS_MAXPROPLEN];
+
+	if (!import_mounts_over(zhp, mountpoint, sizeof (mountpoint)))
+		return;
+	(void) fprintf(stderr, "warning: '%s' will be mounted over '%s', "
+	    "which is already a mount point\n", zfs_get_name(zhp), mountpoint);
+	*found = B_TRUE;
+}
+
+static int
+import_warn_overmount_cb(zfs_handle_t *zhp, void *data)
+{
+	if (!import_skips_dataset(zhp)) {
+		import_warn_overmount(zhp, data);
+		(void) zfs_iter_filesystems_v2(zhp, 0,
+		    import_warn_overmount_cb, data);
+	}
+	zfs_close(zhp);
+	return (0);
+}
+
+/*
+ * Warn about each file system of the pool that is about to be mounted over
+ * one that is already mounted.  With an altroot, the user has chosen where
+ * they go.
+ */
+static void
+import_warn_overmounts(zpool_handle_t *zhp)
+{
+	char altroot[ZPOOL_MAXPROPLEN];
+	zfs_handle_t *zfsp;
+	boolean_t found = B_FALSE;
+
+	if (zpool_get_prop(zhp, ZPOOL_PROP_ALTROOT, altroot, sizeof (altroot),
+	    NULL, B_FALSE) == 0 && altroot[0] == '/')
+		return;
+	if ((zfsp = zfs_open(g_zfs, zpool_get_name(zhp),
+	    ZFS_TYPE_FILESYSTEM)) == NULL)
+		return;
+	import_warn_overmount(zfsp, &found);
+	(void) zfs_iter_filesystems_v2(zfsp, 0, import_warn_overmount_cb,
+	    &found);
+	zfs_close(zfsp);
+	if (found)
+		(void) fprintf(stderr, "To mount the file systems of '%s' "
+		    "under another root, export it and import it with -R.\n",
+		    zpool_get_name(zhp));
+}
+
+/*
  * Perform the import for the given configuration.  This passes the heavy
  * lifting off to zpool_import_props(), and then mounts the datasets contained
  * within the pool.
@@ -3924,6 +4034,7 @@ do_import(nvlist_t *config, const char *newname, const char *mntopts,
 
 	if (zpool_get_state(zhp) != POOL_STATE_UNAVAIL &&
 	    !(flags & ZFS_IMPORT_ONLY)) {
+		import_warn_overmounts(zhp);
 		ms_status = zpool_enable_datasets(zhp, mntopts, 0, mntthreads);
 		if (ms_status == EZFS_SHAREFAILED) {
 			(void) fprintf(stderr, "Import was "

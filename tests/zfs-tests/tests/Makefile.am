@@ -1438,6 +1438,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_import/zpool_import_missing_001_pos.ksh \
 	functional/cli_root/zpool_import/zpool_import_missing_002_pos.ksh \
 	functional/cli_root/zpool_import/zpool_import_missing_003_pos.ksh \
+	functional/cli_root/zpool_import/zpool_import_mountpoint_busy.ksh \
 	functional/cli_root/zpool_import/zpool_import_rename_001_pos.ksh \
 	functional/cli_root/zpool_import/zpool_import_reguid_stale.ksh \
 	functional/cli_root/zpool_import/zpool_import_status.ksh \
