@@ -20,7 +20,8 @@
 # 1. Create a pool with an aes-256-gcm dataset and write a file.
 # 2. Inject an encryption fault (zinject -e encrypt) on the file's data.
 # 3. Overwrite the file and sync: the pool must suspend, and the
-#    write must have failed at its encryption (handler and dbgmsg).
+#    write must have failed at its encryption (handler and dbgmsg)
+#    and posted a data ereport.
 # 4. Clear the handler and run zpool clear: the sync must return and
 #    the pool be ONLINE with no errors.
 # 5. Export and import the pool: the file holds the new data.
@@ -83,6 +84,7 @@ log_must dd if=/dev/urandom of=$new bs=128k count=1
 log_must cp $old $MNT/file
 log_must zpool sync $POOL
 
+log_must zpool events -c
 id=$(zinject -q -t data -e encrypt $MNT/file)
 log_must test -n "$id"
 
@@ -95,6 +97,8 @@ log_must wait_health SUSPENDED 60
 typeset -i injected=$(zinject | awk -v id=$id '$1 == id { print $NF }')
 log_must test $injected -gt 0
 log_must eval "kstat dbgmsg | grep -q 'zio_encrypt failed: error 5'"
+# A write that suspends the pool still posts its data ereport.
+log_must eval "zpool events -H $POOL | grep -q ereport.fs.zfs.data"
 log_must kill -0 $syncpid
 
 # Once the fault is gone, the pool resumes and the sync returns.
