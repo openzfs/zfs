@@ -6557,6 +6557,13 @@ zfs_setextattr(struct vop_setextattr_args *ap)
 	if (!(zfsvfs->z_flags & ZSB_XATTR))
 		return (SET_ERROR(EOPNOTSUPP));
 
+	/*
+	 * No uio means delete.  The VFS tries that when VOP_DELETEEXTATTR()
+	 * fails with EOPNOTSUPP, as it does for a bad SA xattr nvlist.
+	 */
+	if (ap->a_uio == NULL)
+		return (SET_ERROR(EOPNOTSUPP));
+
 	error = extattr_check_cred(ap->a_vp, ap->a_attrnamespace,
 	    ap->a_cred, ap->a_td, VWRITE);
 	if (error != 0)
