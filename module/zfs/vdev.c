@@ -3165,6 +3165,12 @@ vdev_metaslab_set_size(vdev_t *vd)
 
 	vd->vdev_ms_shift = ms_shift;
 	ASSERT3U(vd->vdev_ms_shift, >=, SPA_MAXBLOCKSHIFT);
+
+	/*
+	 * vdev_open() computed the minimum sizes before the metaslab size
+	 * was known, so they are not yet rounded to it.
+	 */
+	vdev_set_min_asize(vd);
 }
 
 void
