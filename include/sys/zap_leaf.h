@@ -155,6 +155,7 @@ typedef struct zap_leaf {
 	krwlock_t l_rwlock;
 	uint64_t l_blkid;		/* 1<<ZAP_BLOCK_SHIFT byte block off */
 	uint_t l_bs;			/* block size shift */
+	int l_error;			/* zap_leaf_check() result */
 	dmu_buf_t *l_dbuf;
 } zap_leaf_t;
 
@@ -234,6 +235,7 @@ extern boolean_t zap_entry_normalization_conflict(zap_entry_handle_t *zeh,
  */
 
 extern void zap_leaf_init(zap_leaf_t *l, boolean_t sort);
+extern int zap_leaf_check(struct zap *zap, zap_leaf_t *l);
 extern void zap_leaf_byteswap(zap_leaf_phys_t *buf, size_t len);
 extern void zap_leaf_split(zap_leaf_t *l, zap_leaf_t *nl, boolean_t sort);
 extern void zap_leaf_stats(struct zap *zap, zap_leaf_t *l,

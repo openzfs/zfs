@@ -31,6 +31,7 @@
 #include <sys/zap_impl.h>
 #include <sys/zap_leaf.h>
 #include <sys/arc.h>
+#include <sys/bitmap.h>
 
 static uint16_t *zap_leaf_rehash_entry(zap_leaf_t *l, struct zap_leaf_entry *le,
     uint16_t entry);
@@ -156,6 +157,124 @@ zap_leaf_init(zap_leaf_t *l, boolean_t sort)
 	zap_leaf_phys(l)->l_hdr.lh_nfree = ZAP_LEAF_NUMCHUNKS(l);
 	if (sort)
 		zap_leaf_phys(l)->l_hdr.lh_flags |= ZLF_ENTRIES_CDSORTED;
+}
+
+/*
+ * Walk the chunk chain starting at "chunk" and return its length in *np.  Each
+ * chunk must be in range, be of the given type, and not already be part of this
+ * or another chain.
+ */
+static boolean_t
+zap_leaf_check_chain(zap_leaf_t *l, uint16_t chunk, uint8_t type,
+    ulong_t *seen, uint_t *np)
+{
+	uint_t n = 0;
+
+	while (chunk != CHAIN_END) {
+		if (chunk >= ZAP_LEAF_NUMCHUNKS(l) || BT_TEST(seen, chunk))
+			return (B_FALSE);
+		BT_SET(seen, chunk);
+
+		/* Free chunks have the same layout as array chunks. */
+		struct zap_leaf_array *la = &ZAP_LEAF_CHUNK(l, chunk).l_array;
+		if (la->la_type != type)
+			return (B_FALSE);
+		chunk = la->la_next;
+		n++;
+	}
+
+	*np = n;
+	return (B_TRUE);
+}
+
+/*
+ * Validate the name and value arrays of an entry.
+ */
+static boolean_t
+zap_leaf_check_entry(zap_leaf_t *l, const struct zap_leaf_entry *le,
+    int name_intlen, ulong_t *seen)
+{
+	uint_t n;
+
+	if (!zap_leaf_check_chain(l, le->le_name_chunk, ZAP_CHUNK_ARRAY,
+	    seen, &n) ||
+	    n != ZAP_LEAF_ARRAY_NCHUNKS(le->le_name_numints * name_intlen))
+		return (B_FALSE);
+
+	switch (le->le_value_intlen) {
+	case 1:
+	case 2:
+	case 4:
+	case 8:
+		break;
+	default:
+		return (B_FALSE);
+	}
+
+	return (zap_leaf_check_chain(l, le->le_value_chunk, ZAP_CHUNK_ARRAY,
+	    seen, &n) &&
+	    n == ZAP_LEAF_ARRAY_NCHUNKS(le->le_value_numints *
+	    le->le_value_intlen));
+}
+
+/*
+ * Validate a leaf that was just read from disk.  The rest of this file only
+ * ASSERTs that chunk indices are in range, so out-of-range indices and cyclic
+ * chains must be caught here.  Orphaned chunks only waste space and are not
+ * treated as corruption.
+ */
+int
+zap_leaf_check(zap_t *zap, zap_leaf_t *l)
+{
+	zap_leaf_phys_t *lp = zap_leaf_phys(l);
+	const uint_t nchunks = ZAP_LEAF_NUMCHUNKS(l);
+	const int name_intlen =
+	    (zap_getflags(zap) & ZAP_FLAG_UINT64_KEY) ? sizeof (uint64_t) : 1;
+	const char *what = NULL;
+	uint_t n;
+
+	ulong_t *seen = kmem_zalloc(BT_SIZEOFMAP(nchunks), KM_SLEEP);
+
+	/*
+	 * Check all entries, not just those reachable from the hash table,
+	 * since zap_leaf_split() scans all chunks for entries as well.
+	 */
+	for (uint_t i = 0; i < nchunks; i++) {
+		struct zap_leaf_entry *le = ZAP_LEAF_ENTRY(l, i);
+		if (le->le_type == ZAP_CHUNK_ENTRY &&
+		    !zap_leaf_check_entry(l, le, name_intlen, seen)) {
+			what = "entry";
+			goto done;
+		}
+	}
+
+	for (uint_t h = 0; h < ZAP_LEAF_HASH_NUMENTRIES(l); h++) {
+		uint16_t chunk = lp->l_hash[h];
+		while (chunk != CHAIN_END) {
+			if (chunk >= nchunks || BT_TEST(seen, chunk) ||
+			    ZAP_LEAF_ENTRY(l, chunk)->le_type !=
+			    ZAP_CHUNK_ENTRY) {
+				what = "hash chain";
+				goto done;
+			}
+			BT_SET(seen, chunk);
+			chunk = ZAP_LEAF_ENTRY(l, chunk)->le_next;
+		}
+	}
+
+	/* Callers of zap_leaf_chunk_alloc() only check lh_nfree. */
+	if (!zap_leaf_check_chain(l, lp->l_hdr.lh_freelist, ZAP_CHUNK_FREE,
+	    seen, &n) || n < lp->l_hdr.lh_nfree)
+		what = "free list";
+
+done:
+	kmem_free(seen, BT_SIZEOFMAP(nchunks));
+	if (what == NULL)
+		return (0);
+
+	zfs_dbgmsg("bad ZAP leaf %s: object=%#llx blkid=%llu", what,
+	    (u_longlong_t)zap->zap_object, (u_longlong_t)l->l_blkid);
+	return (SET_ERROR(EIO));
 }
 
 /*

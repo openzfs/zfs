@@ -21,6 +21,7 @@
 #include <sys/btree.h>
 typedef struct spa spa_t;	/* forward decl for zap_impl.h */
 #include <sys/zap_impl.h>
+#include <sys/zap_leaf.h>
 
 #include "mock_dmu.h"
 #include "unit.h"
@@ -942,6 +943,177 @@ test_tinyzap_cursor_multi_int(const MunitParameter params[], void *data)
 	mock_zap_destroy(dn);
 	return (MUNIT_OK);
 }
+
+/* ========== */
+
+/*
+ * Corrupt leaf blocks. A fatzap leaf with out-of-range chunk indices or cyclic
+ * chains must be rejected with EIO when it is read from disk.
+ */
+
+#define	LEAF_NENTRIES	(8)
+
+/*
+ * Copy a fatzap's blocks to a new dnode and destroy the old one. The new blocks
+ * have no dbuf user attached, as if they had just been read from disk.
+ */
+static dnode_t *
+mock_zap_reload(dnode_t *dn)
+{
+	mock_dnode_t *mdn = (mock_dnode_t *)dn;
+	size_t nblocks = mock_dnode_block_count(mdn);
+	dmu_buf_t *db, *ndb;
+
+	unit_ok(dmu_buf_hold_by_dnode(dn, 0, FTAG, &db, 0));
+	size_t blksize = db->db_size;
+	dmu_buf_rele(db, FTAG);
+
+	dnode_t *ndn = (dnode_t *)mock_dnode_create(blksize, DMU_OTN_ZAP_DATA);
+	for (size_t i = 0; i < nblocks; i++) {
+		unit_ok(dmu_buf_hold_by_dnode(dn, i * blksize, FTAG, &db, 0));
+		unit_ok(dmu_buf_hold_by_dnode(ndn, i * blksize, FTAG, &ndb, 0));
+		memcpy(ndb->db_data, db->db_data, blksize);
+		dmu_buf_rele(ndb, FTAG);
+		dmu_buf_rele(db, FTAG);
+	}
+
+	mock_zap_destroy(dn);
+	return (ndn);
+}
+
+/* Corrupt the leaf as specified by "how". */
+static void
+damage_leaf(dmu_buf_t *db, const char *how)
+{
+	zap_leaf_t l = { .l_bs = highbit64(db->db_size) - 1, .l_dbuf = db };
+	zap_leaf_phys_t *lp = zap_leaf_phys(&l);
+	uint16_t nchunks = ZAP_LEAF_NUMCHUNKS(&l);
+
+	/* Find a non-empty hash bucket and its first entry. */
+	uint_t h = 0;
+	while (lp->l_hash[h] == 0xffff)
+		h++;
+	unit_lt(h, ZAP_LEAF_HASH_NUMENTRIES(&l));
+	uint16_t chunk = lp->l_hash[h];
+	struct zap_leaf_entry *le = ZAP_LEAF_ENTRY(&l, chunk);
+	struct zap_leaf_array *name =
+	    &ZAP_LEAF_CHUNK(&l, le->le_name_chunk).l_array;
+	struct zap_leaf_free *zlf =
+	    &ZAP_LEAF_CHUNK(&l, lp->l_hdr.lh_freelist).l_free;
+
+	if (strcmp(how, "none") == 0)
+		return;
+	else if (strcmp(how, "leak") == 0) {
+		/* An orphaned free chunk is not corruption. */
+		lp->l_hdr.lh_freelist = zlf->lf_next;
+		lp->l_hdr.lh_nfree--;
+	} else if (strcmp(how, "hash_range") == 0)
+		lp->l_hash[h] = nchunks;
+	else if (strcmp(how, "hash_free") == 0)
+		lp->l_hash[h] = lp->l_hdr.lh_freelist;
+	else if (strcmp(how, "entry_range") == 0)
+		le->le_next = nchunks;
+	else if (strcmp(how, "entry_loop") == 0)
+		le->le_next = chunk;
+	else if (strcmp(how, "entry_unlinked") == 0) {
+		/* zap_leaf_split() would still find this entry. */
+		lp->l_hash[h] = le->le_next;
+		le->le_name_chunk = nchunks;
+	} else if (strcmp(how, "name_range") == 0)
+		le->le_name_chunk = nchunks;
+	else if (strcmp(how, "name_next_range") == 0)
+		name->la_next = nchunks;
+	else if (strcmp(how, "name_loop") == 0)
+		name->la_next = le->le_name_chunk;
+	else if (strcmp(how, "name_short") == 0)
+		le->le_name_numints += ZAP_LEAF_ARRAY_BYTES;
+	else if (strcmp(how, "name_shared") == 0)
+		le->le_name_chunk = le->le_value_chunk;
+	else if (strcmp(how, "value_range") == 0)
+		le->le_value_chunk = nchunks;
+	else if (strcmp(how, "value_end") == 0)
+		le->le_value_chunk = 0xffff;
+	else if (strcmp(how, "value_intlen") == 0)
+		le->le_value_intlen = 3;
+	else if (strcmp(how, "free_range") == 0)
+		zlf->lf_next = nchunks;
+	else if (strcmp(how, "free_loop") == 0)
+		zlf->lf_next = lp->l_hdr.lh_freelist;
+	else if (strcmp(how, "free_short") == 0)
+		zlf->lf_next = 0xffff;
+	else
+		munit_errorf("damage_leaf: unknown damage '%s'", how);
+}
+
+static MunitResult
+test_fatzap_damaged_leaf(const MunitParameter params[], void *data)
+{
+	(void) data;
+	const char *how = munit_parameters_get(params, "damage");
+	boolean_t good = strcmp(how, "none") == 0 || strcmp(how, "leak") == 0;
+	int want = good ? 0 : EIO;
+
+	dnode_t *dn = mock_zap_create_fatzap();
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	for (uint64_t i = 0; i < LEAF_NENTRIES; i++) {
+		char name[8];
+		(void) snprintf(name, sizeof (name), "key%d", (int)i);
+		unit_ok(zap_add_by_dnode(dn, name, sizeof (uint64_t), 1, &i,
+		    tx));
+	}
+
+	/* Block 0 is the header, and block 1 the only leaf. */
+	dn = mock_zap_reload(dn);
+	unit_eq(mock_dnode_block_count((mock_dnode_t *)dn), 2);
+	dmu_buf_t *db;
+	unit_ok(dmu_buf_hold_by_dnode(dn, 1 << fzap_default_block_shift, FTAG,
+	    &db, 0));
+	damage_leaf(db, how);
+	dmu_buf_rele(db, FTAG);
+
+	/* Every operation needs the leaf, so all of them must fail. */
+	uint64_t v = 0, isz, nint;
+	unit_err(zap_lookup_by_dnode(dn, "key3", sizeof (uint64_t), 1, &v),
+	    want);
+	unit_err(zap_length_by_dnode(dn, "key3", &isz, &nint), want);
+	unit_err(zap_update_by_dnode(dn, "key3", sizeof (uint64_t), 1, &v, tx),
+	    want);
+	unit_err(zap_add_by_dnode(dn, "new", sizeof (uint64_t), 1, &v, tx),
+	    want);
+	unit_err(zap_remove_by_dnode(dn, "key3", tx), want);
+
+	zap_cursor_t zc;
+	zap_attribute_t *za = zap_attribute_alloc();
+	uint64_t count = 0;
+	int err;
+	zap_cursor_init_by_dnode(&zc, dn);
+	while ((err = zap_cursor_retrieve(&zc, za)) == 0) {
+		count++;
+		zap_cursor_advance(&zc);
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+	unit_err(err, good ? ENOENT : EIO);
+	unit_eq(count, good ? LEAF_NENTRIES : 0);
+
+	/* zap_get_stats() skips unreadable leaves. */
+	zap_stats_t zs;
+	unit_ok(zap_get_stats_by_dnode(dn, &zs));
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
+static const MunitParameterEnum leaf_damage_params[] = {
+	UNIT_PARAM("damage", "none", "leak", "hash_range", "hash_free",
+	    "entry_range", "entry_loop", "entry_unlinked", "name_range",
+	    "name_next_range", "name_loop", "name_short", "name_shared",
+	    "value_range", "value_end", "value_intlen", "free_range",
+	    "free_loop", "free_short"),
+	{ 0 },
+};
 
 /* ========== */
 
@@ -1900,6 +2072,9 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("tinyzap_to_fatzap",		test_tinyzap_to_fatzap),
 	UNIT_TEST("tinyzap_lookup_errors",	test_tinyzap_lookup_errors),
 	UNIT_TEST("tinyzap_cursor_multi_int",	test_tinyzap_cursor_multi_int),
+
+	UNIT_TEST("fatzap_damaged_leaf",
+	    test_fatzap_damaged_leaf, leaf_damage_params),
 
 	UNIT_TEST_ZAP_TYPES("cursor",		test_cursor),
 	UNIT_TEST_ZAP_TYPES("cursor_serialize",	test_cursor_serialize),
