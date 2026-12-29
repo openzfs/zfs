@@ -239,6 +239,7 @@ extern void zfsvfs_vfs_free(vfs_t *vfsp);
 extern boolean_t zfs_is_readonly(zfsvfs_t *zfsvfs);
 extern int zfs_domount(struct super_block *sb, const char *osname,
     vfs_t *mntopts, int silent);
+extern void zfs_writeback_dirty_files(zfsvfs_t *zfsvfs);
 extern void zfs_preumount(struct super_block *sb);
 extern int zfs_umount(struct super_block *sb);
 extern int zfs_remount(struct super_block *sb, vfs_t *mntopts, int flags);

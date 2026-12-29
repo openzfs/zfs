@@ -1600,6 +1600,79 @@ out:
 	return (error);
 }
 
+static boolean_t
+zfs_has_dirty_pages(znode_t *zp)
+{
+	struct address_space *mapping = ZTOI(zp)->i_mapping;
+
+	return (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) ||
+	    mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK));
+}
+
+/*
+ * Write the pages that are dirty now to the DMU, for a filesystem that has
+ * just become read-only.  The caller has a reference on the superblock.
+ *
+ * Programs can go on storing to files that they had mapped before, so each
+ * file gets a single pass.  sync_inodes_sb() would write what they dirty
+ * meanwhile as well, with a zil_commit() for each page, and not return for
+ * a long time.  Such late stores are left to the flusher, or to
+ * zfs_preumount().
+ */
+void
+zfs_writeback_dirty_files(zfsvfs_t *zfsvfs)
+{
+	struct inode **ips = NULL;
+	size_t size = 0, count;
+	znode_t *zp;
+
+	/*
+	 * Take references in one go: zfs_prune() reorders the list.  Memory
+	 * can't be allocated under the lock, as reclaim may need it.
+	 */
+	for (;;) {
+		count = 0;
+		mutex_enter(&zfsvfs->z_znodes_lock);
+		for (zp = list_head(&zfsvfs->z_all_znodes); zp != NULL;
+		    zp = list_next(&zfsvfs->z_all_znodes, zp)) {
+			if (zfs_has_dirty_pages(zp))
+				count++;
+		}
+		if (count <= size)
+			break;
+		mutex_exit(&zfsvfs->z_znodes_lock);
+
+		if (ips != NULL)
+			vmem_free(ips, size * sizeof (*ips));
+		size = count + 64;
+		ips = vmem_alloc(size * sizeof (*ips), KM_SLEEP);
+	}
+	count = 0;
+	for (zp = list_head(&zfsvfs->z_all_znodes); zp != NULL && count < size;
+	    zp = list_next(&zfsvfs->z_all_znodes, zp)) {
+		if (zfs_has_dirty_pages(zp) &&
+		    (ips[count] = igrab(ZTOI(zp))) != NULL)
+			count++;
+	}
+	mutex_exit(&zfsvfs->z_znodes_lock);
+
+	for (size_t i = 0; i < count; i++) {
+		struct address_space *mapping = ips[i]->i_mapping;
+
+		/*
+		 * filemap_flush() skips pages that are being written, which
+		 * may have been dirtied again since.  Afterwards, wait for
+		 * the pages that the flusher has taken.
+		 */
+		(void) filemap_fdatawait_keep_errors(mapping);
+		(void) filemap_flush(mapping);
+		(void) filemap_fdatawait_keep_errors(mapping);
+		iput(ips[i]);
+	}
+	if (ips != NULL)
+		vmem_free(ips, size * sizeof (*ips));
+}
+
 /*
  * Called when an unmount is requested and certain sanity checks have
  * already passed.  At this point no dentries or inodes have been reclaimed
@@ -1614,6 +1687,24 @@ zfs_preumount(struct super_block *sb)
 
 	/* zfsvfs is NULL when zfs_domount fails during mount */
 	if (zfsvfs) {
+		/*
+		 * generic_shutdown_super() relies on sync_filesystem(), which
+		 * skips a read-only superblock, and then evicts the inodes
+		 * with their dirty pages.  The readonly property can set
+		 * SB_RDONLY while there are dirty pages, and a file that is
+		 * still mapped can dirty more of them afterwards, so write
+		 * them out here.  Don't check SB_RDONLY: the property can
+		 * still set it between here and sync_filesystem().
+		 *
+		 * As sync_filesystem() does, start with a pass that doesn't
+		 * ask for the data to be stable, as sync_inodes_sb() alone
+		 * would do a zil_commit() per file.
+		 */
+		if (!zfsvfs->z_issnap) {
+			writeback_inodes_sb(sb, WB_REASON_SYNC);
+			sync_inodes_sb(sb);
+		}
+
 		zfs_unlinked_drain_stop_wait(zfsvfs);
 		zfsctl_destroy(sb->s_fs_info);
 		/*

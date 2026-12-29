@@ -149,6 +149,16 @@ zfs_ioctl_update_mount_cache(const char *dsname)
 	 */
 }
 
+/*
+ * Nothing to do: the VFS writes out a vnode's dirty pages when its last user
+ * goes away and when it is reclaimed, whether or not the mount is read-only.
+ */
+void
+zfs_ioctl_writeback_readonly(const char *dsname)
+{
+	(void) dsname;
+}
+
 uint64_t
 zfs_max_nvlist_src_size_os(void)
 {

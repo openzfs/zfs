@@ -2073,6 +2073,7 @@ ZTS_SCRIPT_FILES = \
 	functional/mmap/mmap_fadvise_readahead_subpage.ksh \
 	functional/mmap/mmap_fadvise_readahead_writer.ksh \
 	functional/mmap/mmap_fadvise_readahead_zero_partial.ksh \
+	functional/mmap/mmap_readonly_writeback.ksh \
 	functional/mmap/setup.ksh \
 	functional/mmp/cleanup.ksh \
 	functional/mmp/mmp_active_import.ksh \
