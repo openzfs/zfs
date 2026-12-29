@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: CDDL-1.0
+
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Will Rouesnel. All rights reserved.
+#
+
+. $STF_SUITE/tests/functional/zstream/zstream.kshlib
+
+#
+# Helpers for the tests of "zstream resume" with compound streams.  A test
+# that sources this sets map and names to the paths of two scratch files.
+#
+
+function populate # <fs>
+{
+	typeset fs
+	typeset -i i
+
+	for fs in $1 $1/a $1/a/b $1/c; do
+		[[ $fs == $1 ]] || log_must zfs create $fs
+		for ((i = 0; i < 3; i++)); do
+			log_must dd if=/dev/urandom \
+			    of=$(get_prop mountpoint $fs)/file$i bs=1M count=1 \
+			    status=none
+		done
+	done
+	log_must zfs set user:tag=top $1
+	log_must zfs set user:tag=child $1/a
+	log_must zfs snapshot -r $1@s1
+	for fs in $1 $1/a $1/c; do
+		log_must dd if=/dev/urandom of=$(get_prop mountpoint $fs)/file1 \
+		    bs=1M count=1 conv=notrunc status=none
+	done
+	log_must zfs snapshot -r $1@s2
+}
+
+#
+# Write "<stream offset> <type> <substream> <payload bytes>" for each record
+# to $map, then "TOTAL <bytes>", and "<substream> <snapshot>" for each
+# DRR_BEGIN record to $names.  The compound stream's own records are in
+# substream 0.
+#
+function record_map # <stream>
+{
+	zstream dump -v $1 | awk -v names=$names '
+	function val(k,   m) {
+		if (!match($0, "(^| )" k " = [0-9]+"))
+			return (0)
+		m = substr($0, RSTART, RLENGTH)
+		sub(/.* = /, "", m)
+		return (m + 0)
+	}
+	function r8(n) { return (int((n + 7) / 8) * 8) }
+	function rec(t, p) { print pos, t, s, p; pos += 312 + p }
+	/^BEGIN record/ { begin = 1; next }
+	begin && /^\ttoname = / { name = $3 }
+	begin && /^\tpayloadlen = / {
+		s = nbegin++
+		print s, name > names
+		rec("BEGIN", $3)
+		begin = 0
+	}
+	/^OBJECT object = / {
+		p = val("raw_bonuslen")
+		if (p == 0)
+			p = r8(val("bonuslen"))
+		rec("OBJECT", p)
+	}
+	/^FREEOBJECTS / { rec("FREEOBJECTS", 0) }
+	/^WRITE object = / { rec("WRITE", val("payload_size")) }
+	/^FREE object = / { rec("FREE", 0) }
+	/^SPILL block / { rec("SPILL", val("payload_size")) }
+	/^WRITE_EMBEDDED / { rec("WRITE_EMBEDDED", r8(val("psize"))) }
+	/^OBJECT_RANGE / { rec("OBJECT_RANGE", 0) }
+	/^END checksum/ { rec("END", 0) }
+	END { print "TOTAL", pos }' > $map
+}
+
+# Print a cut in the middle of the middle WRITE record of a substream.
+function write_cut # <substream>
+{
+	awk -v s=$1 '
+	$2 == "WRITE" && $3 == s { o[++n] = $1; p[n] = $4 }
+	END {
+		if (n == 0)
+			exit
+		i = int((n + 1) / 2)
+		print o[i] + 312 + int(p[i] / 2)
+	}' $map
+}
+
+#
+# The interrupted receive mounts nothing, and the resumed one mounts only the
+# file system it resumed and those below it, so mount <dst> and its
+# descendants again in order.
+#
+function remount_tree # <dst>
+{
+	typeset fs
+
+	for fs in $(zfs list -H -o name -r $1 | sort -r); do
+		ismounted $fs && log_must zfs unmount $fs
+	done
+	for fs in $(zfs list -H -o name -r $1 | sort); do
+		log_must zfs mount $fs
+	done
+}
+
+#
+# Check that each snapshot in the stream was received into <dst> with the
+# source's guid, and that each file system has the source's encryption root,
+# and its user:tag and contents where the stream carries them.
+#
+function verify_recv # <name> <srcfs> <dst> <props|-> <data|->
+{
+	typeset name=$1 src=$2 dst=$3 props=$4 data=$5
+	typeset s snap fs dfs root
+
+	[[ $data == "data" ]] && remount_tree $dst
+	while read -r s snap; do
+		((s == 0)) && continue
+		dfs=$dst${snap#$src}
+		[[ $(get_prop guid $snap) == $(get_prop guid $dfs) ]] ||
+		    log_fail "$name: $dfs was not received with ${snap}'s guid"
+		fs=${snap%@*}
+		root=$(get_prop encryptionroot $fs)
+		if [[ $root != "-" && \
+		    $(get_prop encryptionroot ${dfs%@*}) != $dst${root#$src} ]]
+		then
+			log_fail "$name: encryption root of ${dfs%@*} differs"
+		fi
+		if [[ $props == "props" ]]; then
+			[[ $(get_prop user:tag $fs) == \
+			    $(get_prop user:tag ${dfs%@*}) ]] ||
+			    log_fail "$name: user:tag of ${dfs%@*} differs"
+		fi
+		if [[ $data == "data" ]]; then
+			log_must directory_diff \
+			    $(get_prop mountpoint $fs)/.zfs/snapshot/${snap#*@} \
+			    $(get_prop mountpoint ${dfs%@*})/.zfs/snapshot/${snap#*@}
+		fi
+	done < $names
+}

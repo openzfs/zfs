@@ -56,6 +56,9 @@ typedef struct {
 	FILE		*ic_fp;
 	boolean_t	ic_for_reading;
 	off_t		ic_offset;
+	skip_func_t	ic_skip;	/* reading only */
+	void		*ic_skip_arg;
+	boolean_t	ic_skip_armed;	/* consult ic_skip before next read */
 } io_context_t;
 
 typedef struct {
@@ -343,6 +346,86 @@ read_payload(io_context_t *context, size_t size)
 	return (buff);
 }
 
+/*
+ * Payloads at least this large are skipped by seeking. Smaller ones are read
+ * and discarded, because seeking over them turns sequential reads into small
+ * random ones, which defeats readahead and is slower on most storage.
+ */
+#define	SKIP_SEEK_MIN	(1024 * 1024)
+
+/*
+ * Skip past the records that the skip function rejects. If the last record
+ * skipped is a DRR_END record, after which the stream checksum starts over,
+ * the stream is left positioned after it. Otherwise the stream is left
+ * positioned at the last record skipped, so that it is the next record read,
+ * and B_TRUE is returned: the stream checksum must be resynchronized from
+ * that record's header. Streams that cannot seek, such as pipes, are read
+ * normally.
+ */
+static boolean_t
+skip_records(io_context_t *context)
+{
+	static uint8_t discard[SKIP_SEEK_MIN];
+	FILE *fp = context->ic_fp;
+	skip_func_t skip = context->ic_skip;
+	off_t last = -1;
+	boolean_t last_end = B_FALSE;	/* the last record skipped is an END */
+
+	context->ic_skip_armed = B_FALSE;
+	if (fseeko(fp, 0, SEEK_CUR) != 0) {
+		context->ic_skip = NULL;
+		return (B_FALSE);
+	}
+
+	off_t here = context->ic_offset;
+	for (;;) {
+		dmu_replay_record_t drr;
+
+		here = context->ic_offset;
+		if (fread(&drr, sizeof (drr), 1, fp) != 1) {
+			if (ferror(fp)) {
+				err(1, "error reading record header at "
+				    "offset %llu", (u_longlong_t)here);
+			}
+			break;
+		}
+
+		size_t payload_size = calc_payload_size(&drr);
+		if (ATTR_IS_SET(CA_BYTESWAPPED))
+			byteswap_record(&drr, BSWAP_32(drr.drr_type));
+		if (drr.drr_type >= DRR_NUMTYPES ||
+		    payload_size > UINT32_MAX ||
+		    !skip(&drr, context->ic_skip_arg)) {
+			break;
+		}
+
+		if (payload_size >= SKIP_SEEK_MIN) {
+			if (fseeko(fp, payload_size, SEEK_CUR) != 0) {
+				err(1, "error seeking past record payload at "
+				    "offset %llu", (u_longlong_t)here);
+			}
+		} else if (payload_size > 0 &&
+		    fread(discard, payload_size, 1, fp) != 1) {
+			if (ferror(fp)) {
+				err(1, "error reading record payload at "
+				    "offset %llu", (u_longlong_t)here);
+			}
+			break;
+		}
+		last = here;
+		last_end = (drr.drr_type == DRR_END);
+		context->ic_offset += sizeof (drr) + payload_size;
+	}
+
+	boolean_t resync = (last >= 0 && !last_end);
+	context->ic_offset = resync ? last : here;
+	if (fseeko(fp, context->ic_offset, SEEK_SET) != 0) {
+		err(1, "error seeking to offset %llu",
+		    (u_longlong_t)context->ic_offset);
+	}
+	return (resync);
+}
+
 static disposition_t
 chain_read(void *item_in, void *context_in)
 {
@@ -359,6 +442,11 @@ chain_read(void *item_in, void *context_in)
 
 	item->dp_payload = NULL;
 	item->dp_payload_size = 0;
+	item->dp_cksum_resync = B_FALSE;
+
+	if (context->ic_skip != NULL && context->ic_skip_armed)
+		item->dp_cksum_resync = skip_records(context);
+
 	item->dp_stream_offset = context->ic_offset;
 
 	if (fread(drr, sizeof (dmu_replay_record_t), 1, context->ic_fp) != 1) {
@@ -370,8 +458,17 @@ chain_read(void *item_in, void *context_in)
 		return (D_EOF);
 	}
 
-	if (context->ic_offset == 0)
+	if (context->ic_offset == 0) {
 		set_stream_attributes(item);
+		if (context->ic_skip != NULL) {
+			/* Show the skip function the first record too */
+			dmu_replay_record_t first = *drr;
+			if (ATTR_IS_SET(CA_BYTESWAPPED))
+				byteswap_record(&first,
+				    BSWAP_32(first.drr_type));
+			(void) context->ic_skip(&first, context->ic_skip_arg);
+		}
+	}
 
 	uint32_t drr_type = ATTR_IS_SET(CA_BYTESWAPPED) ?
 	    BSWAP_32(drr->drr_type) : drr->drr_type;
@@ -395,6 +492,8 @@ chain_read(void *item_in, void *context_in)
 	}
 
 	context->ic_offset += sizeof (*drr) + item->dp_payload_size;
+	if (drr_type == DRR_BEGIN || drr_type == DRR_END)
+		context->ic_skip_armed = B_TRUE;
 
 	record_stats_t *stats = &chain_attrs->ca_stats_in[drr_type];
 	stats->rs_num_records++;
@@ -505,6 +604,17 @@ chain_step_t
 serial_read_stream(const char *filename)
 {
 	return (setup_io(filename, B_TRUE));
+}
+
+chain_step_t
+serial_read_stream_skip(const char *filename, skip_func_t skip, void *arg)
+{
+	chain_step_t step = setup_io(filename, B_TRUE);
+	io_context_t *context = step.cs_context;
+
+	context->ic_skip = skip;
+	context->ic_skip_arg = arg;
+	return (step);
 }
 
 chain_step_t

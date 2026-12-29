@@ -58,6 +58,7 @@ typedef struct {
 	uint8_t			*dp_payload;
 	uint32_t		dp_payload_size;
 	off_t			dp_stream_offset;
+	boolean_t		dp_cksum_resync;
 } drr_packet_t;
 
 /*
@@ -67,6 +68,29 @@ typedef struct {
 
 chain_step_t
 serial_read_stream(const char *filename);
+
+/*
+ * A skip function is shown the first record header, which is never skipped,
+ * then record headers after each DRR_BEGIN or DRR_END record the reader
+ * emits, until it returns B_FALSE. Headers are in native byte order.
+ * Records for which it returns B_TRUE, which may include DRR_BEGIN and
+ * DRR_END records, are discarded by seeking past them, without reading their
+ * payloads, provided the input is seekable; otherwise it is shown only the
+ * first record header. It
+ * must not depend on anything other than the headers it is shown and its
+ * argument, as it runs in the reader ahead of the rest of the chain.
+ *
+ * If the last record skipped is a DRR_END record, after which the stream
+ * checksum starts over, the skipped records are discarded entirely.
+ * Otherwise the last record skipped is not discarded. It is re-read and
+ * emitted with dp_cksum_resync set, so that checksum validation can take up
+ * the stream checksum from its header. Downstream steps must still discard
+ * it.
+ */
+typedef boolean_t (*skip_func_t)(const dmu_replay_record_t *drr, void *arg);
+
+chain_step_t
+serial_read_stream_skip(const char *filename, skip_func_t skip, void *arg);
 
 chain_step_t
 serial_write_stream(const char *filename);
