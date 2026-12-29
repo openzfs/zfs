@@ -365,6 +365,13 @@ The following property can be set only at import time:
 If set to
 .Sy on ,
 the pool will be imported in read-only mode.
+A pool imported read-only does not read its log space maps, so its
+.Sy allocated
+space omits allocations and frees that are recorded only there, as after
+a pool was not exported cleanly.
+It also counts no space in a metaslab whose space map header can't be read
+or fails validation, and it does not update
+.Sy fragmentation .
 This property can also be referred to by its shortened column name,
 .Sy rdonly .
 .El
