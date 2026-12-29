@@ -59,8 +59,8 @@ function cleanup
 # 13).  The changes are applied in order to each copy:
 #   length=N       set the length of the map in bytes
 #   tile_size=N    set the tile size
-#   append=E,...   append map entries, in hex: a skip is the count << 8,
-#                  a location 1 | disk << 8 | offset << 16
+#   append=E,...   append map entries, in hex: a skip is the count << 4,
+#                  a location 1 | disk << 4 | offset << 12
 #   truncate=N     drop the last N entries
 #   wrap           append skips that wrap the tile number to 0, then
 #                  the entries of tile 0
@@ -114,15 +114,15 @@ function craft_map # change...
 	    # Skips that take the tile number round to 0, then tile 0 again.
 	    tile, pat, first = 0, 0, []
 	    for e in entries(fd, m, n):
-	        if e & 0xff == 0:
-	            tile += e >> 8
+	        if e & 0xf == 0:
+	            tile += e >> 4
 	            continue
 	        tile += pat == 0
 	        pat ^= 1
 	        if tile == 1:
 	            first.append(e)
-	    assert tile < 256 and len(first) == 2
-	    return [0xffffff00] * 256 + [(256 - tile) << 8] + first
+	    assert tile < 16 and len(first) == 2
+	    return [0xfffffff0] * 16 + [(16 - tile) << 4] + first
 
 	for f in files:
 	    fd = os.open(f, os.O_RDWR)
@@ -208,8 +208,8 @@ log_must set_tunable64 ANYRAID_MIN_TILE_SIZE 67108864
 # tiles are numbered 1000 past the last one, which no I/O reaches.
 #
 for change in "length=0x4002000 chunk4" "int32_length" "tile_size=0" \
-    "tile_size=0x800000" "append=3e800,00070101,00070201" "truncate=1" \
-    "wrap" "append=3e800,00000301,00000101"; do
+    "tile_size=0x800000" "append=3e80,00007011,00007021" "truncate=1" \
+    "wrap" "append=3e80,00000031,00000011"; do
 	bad_map $change
 	log_must eval "timeout $TMO zpool import -d $DIR > $LISTING"
 	cat $LISTING
