@@ -1084,7 +1084,9 @@ static xattr_handler_t zpl_xattr_security_handler = {
  *   other bits are sampled from i_mode here, just before zfs_setattr(),
  *   not when the ACL's mode was worked out: a write by another user that
  *   completed before the sample has cleared the set-id bits there.  One
- *   that overlaps it can still have its clear undone.
+ *   that overlaps it has cleared them in z_mode only (zfs_write() under
+ *   z_acl_lock; i_mode catches up when the write ends), so zfs_setattr()
+ *   drops a set-id bit that z_mode no longer has, under z_acl_lock.
  *
  * - Its log record (ATTR_NOZIL), unless changes to xattrs kept as system
  *   attributes are logged.  Otherwise replay finds an ACL kept that way as
@@ -1109,9 +1111,12 @@ zpl_set_posix_acl_mode(struct inode *ip, umode_t mode, const zidmap_t *idmap)
 	mode = (ip->i_mode & ~S_IRWXUGO) | (mode & S_IRWXUGO);
 
 	if (!(zp->z_pflags & ZFS_ACL_TRIVIAL)) {
+		mutex_enter(&zp->z_acl_lock);
+		mode &= ~((S_ISUID | S_ISGID) & ~zp->z_mode);
 		zp->z_mode = ip->i_mode = mode;
 		zpl_inode_set_ctime_to_ts(ip, current_time(ip));
 		atomic_inc_64(&zp->z_seq);
+		mutex_exit(&zp->z_acl_lock);
 		zfs_mark_inode_dirty(ip);
 		return (0);
 	}
