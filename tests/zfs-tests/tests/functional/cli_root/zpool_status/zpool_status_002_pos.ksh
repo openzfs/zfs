@@ -42,7 +42,7 @@ else
 fi
 
 set -A args "" "-x" "-v" "-x $testpool" "-v $testpool" "-xv $testpool" \
-	"-vx $testpool" "-e $testpool" "-es $testpool"
+	"-vx $testpool" "-e $testpool" "-es $testpool" "$testpool $testpool"
 
 log_assert "Executing 'zpool status' with correct options succeeds"
 
