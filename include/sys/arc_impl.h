@@ -456,7 +456,7 @@ typedef struct l2arc_dev {
 	 * Per-device feed thread for parallel L2ARC writes
 	 */
 	kthread_t		*l2ad_feed_thread;	/* feed thread handle */
-	boolean_t		l2ad_thread_exit;	/* signal thread exit */
+	uint32_t		l2ad_thread_exit;	/* signal thread exit */
 	kmutex_t		l2ad_feed_thr_lock;	/* thread sleep/wake */
 	kcondvar_t		l2ad_feed_cv;		/* thread wakeup cv */
 	/*
