@@ -124,8 +124,8 @@ typedef void (sa_iterfunc_t)(void *hdr, void *addr, sa_attr_type_t,
 
 static int sa_build_index(sa_handle_t *hdl, sa_buf_type_t buftype);
 static void sa_idx_tab_hold(objset_t *os, sa_idx_tab_t *idx_tab);
-static sa_idx_tab_t *sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype,
-    sa_hdr_phys_t *hdr);
+static int sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype,
+    sa_hdr_phys_t *hdr, sa_idx_tab_t **idx_tabp);
 static void sa_idx_tab_rele(objset_t *os, void *arg);
 static void sa_copy_data(sa_data_locator_t *func, void *start, void *target,
     int buflen);
@@ -293,8 +293,11 @@ sa_get_spill(sa_handle_t *hdl)
 	int rc;
 	if (hdl->sa_spill == NULL) {
 		if ((rc = dmu_spill_hold_existing(hdl->sa_bonus, NULL,
-		    &hdl->sa_spill)) == 0)
-			VERIFY0(sa_build_index(hdl, SA_SPILL));
+		    &hdl->sa_spill)) == 0 &&
+		    (rc = sa_build_index(hdl, SA_SPILL)) != 0) {
+			dmu_buf_rele(hdl->sa_spill, NULL);
+			hdl->sa_spill = NULL;
+		}
 	} else {
 		rc = 0;
 	}
@@ -1164,24 +1167,28 @@ sa_build_idx_tab(void *hdr, void *attr_addr, sa_attr_type_t attr,
 	    (uint32_t)((uintptr_t)attr_addr - (uintptr_t)hdr));
 }
 
+/*
+ * Find the layout an SA header refers to.  The layout number comes from
+ * disk, so it may not be a registered one, in which case return NULL.
+ */
+static sa_lot_t *
+sa_hdr_layout(sa_os_t *sa, sa_hdr_phys_t *hdr, dmu_object_type_t type)
+{
+	sa_lot_t search;
+
+	search.lot_num = SA_LAYOUT_NUM(hdr, type);
+	return (avl_find(&sa->sa_layout_num_tree, &search, NULL));
+}
+
 static void
 sa_attr_iter(objset_t *os, sa_hdr_phys_t *hdr, dmu_object_type_t type,
-    sa_iterfunc_t func, sa_lot_t *tab, void *userp)
+    sa_iterfunc_t func, sa_lot_t *tb, void *userp)
 {
 	void *data_start;
-	sa_lot_t *tb = tab;
-	sa_lot_t search;
-	avl_index_t loc;
 	sa_os_t *sa = os->os_sa;
 	int i;
 	uint16_t *length_start = NULL;
 	uint8_t length_idx = 0;
-
-	if (tab == NULL) {
-		search.lot_num = SA_LAYOUT_NUM(hdr, type);
-		tb = avl_find(&sa->sa_layout_num_tree, &search, &loc);
-		ASSERT(tb);
-	}
 
 	if (IS_SA_BONUSTYPE(type)) {
 		data_start = (void *)P2ROUNDUP(((uintptr_t)hdr +
@@ -1225,18 +1232,30 @@ sa_byteswap_cb(void *hdr, void *attr_addr, sa_attr_type_t attr,
 	sa_bswap_table[sa->sa_attr_table[attr].sa_byteswap](attr_addr, length);
 }
 
-static void
+static int
 sa_byteswap(sa_handle_t *hdl, sa_buf_type_t buftype)
 {
 	sa_hdr_phys_t *sa_hdr_phys = SA_GET_HDR(hdl, buftype);
+	sa_hdr_phys_t hdr;
 	dmu_buf_impl_t *db;
 	int num_lengths = 1;
 	int i;
-	sa_os_t *sa __maybe_unused = hdl->sa_os->os_sa;
+	sa_os_t *sa = hdl->sa_os->os_sa;
+	sa_lot_t *tb;
 
 	ASSERT(MUTEX_HELD(&sa->sa_lock));
 	if (sa_hdr_phys->sa_magic == SA_MAGIC)
-		return;
+		return (0);
+
+	/*
+	 * Find the layout before changing the buffer.  The attributes can't be
+	 * swapped without it, and a buffer with only its header swapped would
+	 * be taken for a native one the next time.
+	 */
+	hdr.sa_layout_info = BSWAP_16(sa_hdr_phys->sa_layout_info);
+	tb = sa_hdr_layout(sa, &hdr, DMU_OT_SA);
+	if (tb == NULL)
+		return (SET_ERROR(EIO));
 
 	db = SA_GET_DB(hdl, buftype);
 
@@ -1265,12 +1284,13 @@ sa_byteswap(sa_handle_t *hdl, sa_buf_type_t buftype)
 		    BSWAP_16(sa_hdr_phys->sa_lengths[i]);
 
 	sa_attr_iter(hdl->sa_os, sa_hdr_phys, DMU_OT_SA,
-	    sa_byteswap_cb, NULL, hdl);
+	    sa_byteswap_cb, tb, hdl);
 
 	if (buftype == SA_SPILL)
 		arc_buf_freeze(db->db_buf);
 
 	mutex_exit(&db->db_mtx);
+	return (0);
 }
 
 static int
@@ -1281,6 +1301,7 @@ sa_build_index(sa_handle_t *hdl, sa_buf_type_t buftype)
 	dmu_object_type_t bonustype = SA_BONUSTYPE_FROM_DB(db);
 	sa_os_t *sa = hdl->sa_os->os_sa;
 	sa_idx_tab_t *idx_tab;
+	int error = 0;
 
 	sa_hdr_phys = SA_GET_HDR(hdl, buftype);
 
@@ -1298,10 +1319,21 @@ sa_build_index(sa_handle_t *hdl, sa_buf_type_t buftype)
 			    (u_longlong_t)db->db.db_object);
 			return (SET_ERROR(EIO));
 		}
-		sa_byteswap(hdl, buftype);
+		error = sa_byteswap(hdl, buftype);
 	}
 
-	idx_tab = sa_find_idx_tab(hdl->sa_os, bonustype, sa_hdr_phys);
+	if (error == 0) {
+		error = sa_find_idx_tab(hdl->sa_os, bonustype, sa_hdr_phys,
+		    &idx_tab);
+	}
+	if (error != 0) {
+		mutex_exit(&sa->sa_lock);
+		zfs_dbgmsg("unknown SA layout: magic=%#x layout_info=%#x "
+		    "object=%#llx", sa_hdr_phys->sa_magic,
+		    sa_hdr_phys->sa_layout_info,
+		    (u_longlong_t)db->db.db_object);
+		return (error);
+	}
 
 	if (buftype == SA_BONUS)
 		hdl->sa_bonus_tab = idx_tab;
@@ -1421,6 +1453,15 @@ sa_handle_get_from_db(objset_t *os, dmu_buf_t *db, void *userp,
 		handle->sa_spill_tab = NULL;
 
 		error = sa_build_index(handle, SA_BONUS);
+		if (error != 0) {
+			/*
+			 * Don't attach an unusable handle to the dbuf.  The
+			 * caller still owns its hold on db.
+			 */
+			kmem_cache_free(sa_cache, handle);
+			*handlepp = NULL;
+			return (error);
+		}
 
 		if (hdl_type == SA_HDL_SHARED) {
 			dmu_buf_init_user(&handle->sa_dbu, sa_evict_sync, NULL,
@@ -1448,8 +1489,11 @@ sa_handle_get(objset_t *objset, uint64_t objid, void *userp,
 	if ((error = dmu_bonus_hold(objset, objid, NULL, &db)))
 		return (error);
 
-	return (sa_handle_get_from_db(objset, db, userp, hdl_type,
-	    handlepp));
+	error = sa_handle_get_from_db(objset, db, userp, hdl_type, handlepp);
+	if (error != 0)
+		dmu_buf_rele(db, NULL);
+
+	return (error);
 }
 
 int
@@ -1750,13 +1794,13 @@ out:
 }
 #endif
 
-static sa_idx_tab_t *
-sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype, sa_hdr_phys_t *hdr)
+static int
+sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype, sa_hdr_phys_t *hdr,
+    sa_idx_tab_t **idx_tabp)
 {
 	sa_idx_tab_t *idx_tab;
 	sa_os_t *sa = os->os_sa;
-	sa_lot_t *tb, search;
-	avl_index_t loc;
+	sa_lot_t *tb;
 
 	/*
 	 * Deterimine layout number.  If SA node and header == 0 then
@@ -1767,12 +1811,11 @@ sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype, sa_hdr_phys_t *hdr)
 	 * doesn't write any attributes to the bonus buffer.
 	 */
 
-	search.lot_num = SA_LAYOUT_NUM(hdr, bonustype);
-
-	tb = avl_find(&sa->sa_layout_num_tree, &search, &loc);
+	tb = sa_hdr_layout(sa, hdr, bonustype);
+	if (tb == NULL)
+		return (SET_ERROR(EIO));
 
 	/* Verify header size is consistent with layout information */
-	ASSERT(tb);
 	ASSERT((IS_SA_BONUSTYPE(bonustype) &&
 	    SA_HDR_SIZE_MATCH_LAYOUT(hdr, tb)) || !IS_SA_BONUSTYPE(bonustype) ||
 	    (IS_SA_BONUSTYPE(bonustype) && hdr->sa_layout_info == 0));
@@ -1798,7 +1841,8 @@ sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype, sa_hdr_phys_t *hdr)
 		}
 		if (valid_idx) {
 			sa_idx_tab_hold(os, idx_tab);
-			return (idx_tab);
+			*idx_tabp = idx_tab;
+			return (0);
 		}
 	}
 
@@ -1817,7 +1861,8 @@ sa_find_idx_tab(objset_t *os, dmu_object_type_t bonustype, sa_hdr_phys_t *hdr)
 	sa_idx_tab_hold(os, idx_tab);   /* one hold for consumer */
 	sa_idx_tab_hold(os, idx_tab);	/* one for layout */
 	list_insert_tail(&tb->lot_idx_tab, idx_tab);
-	return (idx_tab);
+	*idx_tabp = idx_tab;
+	return (0);
 }
 
 void
