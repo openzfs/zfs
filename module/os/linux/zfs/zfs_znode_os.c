@@ -1897,6 +1897,8 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	sa_bulk_attr_t bulk[4];
 	int count = 0;
 	int error;
+	boolean_t size_changed = B_FALSE;
+	boolean_t shrunk = B_FALSE;
 
 	if ((error = sa_lookup(zp->z_sa_hdl, SA_ZPL_MODE(zfsvfs), &mode,
 	    sizeof (mode))) != 0)
@@ -1921,18 +1923,32 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	}
 
 	if (off > zp->z_size) {
-		error =  zfs_extend_locked(zp, lr, off+len, B_FALSE);
-		if (error == 0 && log)
-			goto log;
+		error = zfs_extend_locked(zp, lr, off + len, B_FALSE);
+		if (error == 0) {
+			size_changed = B_TRUE;
+			if (log)
+				goto log;
+		}
 		goto out;
 	}
 
 	if (len == 0) {
-		error = zfs_trunc(zp, off);
+		if (off < zp->z_size) {
+			error = zfs_trunc(zp, off);
+			if (error == 0) {
+				size_changed = B_TRUE;
+				shrunk = B_TRUE;
+			}
+		} else {
+			error = 0;
+		}
 	} else {
 		if ((error = zfs_free_range(zp, off, len)) == 0 &&
-		    off + len > zp->z_size)
-			error = zfs_extend_locked(zp, lr, off+len, B_FALSE);
+		    off + len > zp->z_size) {
+			error = zfs_extend_locked(zp, lr, off + len, B_FALSE);
+			if (error == 0)
+				size_changed = B_TRUE;
+		}
 	}
 	if (error || !log)
 		goto out;
@@ -1961,17 +1977,24 @@ log:
 	dmu_tx_commit(tx);
 
 	zfs_znode_update_vfs(zp);
+	size_changed = B_FALSE;
 	error = 0;
 
 out:
+	if (size_changed)
+		zfs_znode_update_vfs(zp);
 	zfs_rangelock_exit(lr);
 
 	/*
-	 * Truncate the page cache - for file truncate operations, use
-	 * the purpose-built API for truncations.  For punching operations,
-	 * the truncation is handled under a range lock in zfs_free_range.
+	 * Truncate the page cache - for file truncate operations that shrunk
+	 * the file, use the purpose-built API for truncations after dropping
+	 * the range lock to avoid lock inversion with writeback.  For
+	 * extensions, zfs_zero_eof_page() and zfs_znode_update_vfs() have
+	 * already updated the EOF page and i_size under the range lock.  For
+	 * punching operations, the truncation is handled under a range lock in
+	 * zfs_free_range().
 	 */
-	if (len == 0)
+	if (shrunk)
 		truncate_setsize(ZTOI(zp), off);
 	return (error);
 }
