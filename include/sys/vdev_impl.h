@@ -688,6 +688,11 @@ int param_set_max_auto_ashift(ZFS_MODULE_PARAM_ARGS);
  */
 extern uint_t zfs_vdev_direct_write_verify;
 
+/*
+ * Max gap between reads to still aggregate them
+ */
+extern uint_t zfs_vdev_read_gap_limit;
+
 #ifdef	__cplusplus
 }
 #endif
