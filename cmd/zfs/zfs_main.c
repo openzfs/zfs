@@ -126,7 +126,8 @@ static int zfs_do_unzone(int argc, char **argv);
 static int zfs_do_help(int argc, char **argv);
 
 enum zfs_options {
-	ZFS_OPTION_JSON_NUMS_AS_INT = 1024
+	ZFS_OPTION_JSON_NUMS_AS_INT = 1024,
+	ZFS_OPTION_ALLOW_ENCRYPTION_CHANGE
 };
 
 typedef enum {
@@ -300,11 +301,11 @@ get_usage(zfs_help_t idx)
 	case HELP_PROMOTE:
 		return ("\tpromote <clone-filesystem>\n");
 	case HELP_RECEIVE:
-		return ("\treceive [-vMnsFhu] "
-		    "[-o <property>=<value>] ... [-x <property>] ...\n"
+		return ("\treceive [-vMnsFhu] [--allow-encryption-change]\n"
+		    "\t    [-o <property>=<value>] ... [-x <property>] ...\n"
 		    "\t    <filesystem|volume|snapshot>\n"
-		    "\treceive [-vMnsFhu] [-o <property>=<value>] ... "
-		    "[-x <property>] ... \n"
+		    "\treceive [-vMnsFhu] [--allow-encryption-change]\n"
+		    "\t    [-o <property>=<value>] ... [-x <property>] ...\n"
 		    "\t    [-d | -e] <filesystem>\n"
 		    "\treceive -A <filesystem|volume>\n");
 	case HELP_RENAME:
@@ -5169,11 +5170,18 @@ zfs_do_receive(int argc, char **argv)
 	boolean_t abort_resumable = B_FALSE;
 	nvlist_t *props;
 
+	static const struct option long_options[] = {
+		{"allow-encryption-change", no_argument, NULL,
+		    ZFS_OPTION_ALLOW_ENCRYPTION_CHANGE},
+		{0, 0, 0, 0}
+	};
+
 	if (nvlist_alloc(&props, NV_UNIQUE_NAME, 0) != 0)
 		nomem();
 
 	/* check options */
-	while ((c = getopt(argc, argv, ":o:x:dehMnuvFsAc")) != -1) {
+	while ((c = getopt_long(argc, argv, ":o:x:dehMnuvFsAc",
+	    long_options, NULL)) != -1) {
 		switch (c) {
 		case 'o':
 			if (!parseprop(props, optarg)) {
@@ -5232,6 +5240,9 @@ zfs_do_receive(int argc, char **argv)
 		case 'c':
 			flags.heal = B_TRUE;
 			break;
+		case ZFS_OPTION_ALLOW_ENCRYPTION_CHANGE:
+			flags.allow_enc_change = B_TRUE;
+			break;
 		case ':':
 			(void) fprintf(stderr, "missing argument for "
 			    "'%c' option\n", optopt);
@@ -5251,6 +5262,13 @@ zfs_do_receive(int argc, char **argv)
 	if (flags.istail)
 		flags.isprefix = B_TRUE;
 
+	/* --allow-encryption-change only applies to a forced (-F) receive */
+	if (flags.allow_enc_change && !flags.force) {
+		(void) fprintf(stderr, "invalid option combination: "
+		    "--allow-encryption-change requires -F\n");
+		usage(B_FALSE);
+	}
+
 	/* check number of arguments */
 	if (argc < 1) {
 		(void) fprintf(stderr, "missing snapshot argument\n");
@@ -5263,7 +5281,8 @@ zfs_do_receive(int argc, char **argv)
 
 	if (abort_resumable) {
 		if (flags.isprefix || flags.istail || flags.dryrun ||
-		    flags.resumable || flags.nomount) {
+		    flags.resumable || flags.nomount ||
+		    flags.allow_enc_change) {
 			(void) fprintf(stderr, "invalid option\n");
 			usage(B_FALSE);
 		}
