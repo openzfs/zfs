@@ -111,6 +111,14 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_to_lua
 scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_unterminated
 %C%_nvlist_unterminated_LDADD = libnvpair.la
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/removal_suspended_load
+%C%_removal_suspended_load_CFLAGS = $(AM_CFLAGS) $(KERNEL_CFLAGS)
+%C%_removal_suspended_load_CPPFLAGS = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS)
+%C%_removal_suspended_load_LDADD = \
+	libzpool.la \
+	libzfs_core.la \
+	libnvpair.la
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/rm_lnkcnt_zero_file
 
 scripts_zfs_tests_bin_PROGRAMS += %D%/send_doall
