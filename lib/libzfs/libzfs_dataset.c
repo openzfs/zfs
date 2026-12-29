@@ -2537,7 +2537,8 @@ zcp_check(zfs_handle_t *zhp, zfs_prop_t prop, uint64_t intval,
 /*
  * Retrieve a property from the given object.  If 'literal' is specified, then
  * numbers are left as exact values.  Otherwise, numbers are converted to a
- * human-readable form.
+ * human-readable form.  'propbuf' may be NULL when only the return value is
+ * needed.
  *
  * Returns 0 on success, or -1 on error.
  */
@@ -2550,6 +2551,13 @@ zfs_prop_get(zfs_handle_t *zhp, zfs_prop_t prop, char *propbuf, size_t proplen,
 	const char *str;
 	const char *strval;
 	boolean_t received = zfs_is_recvd_props_mode(zhp);
+	char nobuf[1];
+
+	/* strlcpy() must not be given a NULL buffer, even of size 0 */
+	if (propbuf == NULL) {
+		propbuf = nobuf;
+		proplen = sizeof (nobuf);
+	}
 
 	/*
 	 * Check to see if this property applies to our object
