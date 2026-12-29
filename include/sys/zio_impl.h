@@ -53,6 +53,23 @@ extern "C" {
  * and is used to coordinate the dependencies between I/Os that are being
  * issued (i.e. the parent/child relationship).
  *
+ * Errors at READY:
+ * A zio is READY once its block pointer is final, and its parents may then
+ * use it: a write waits for its logical children to be READY before it
+ * computes its checksum, so that the block pointers in its data (such as
+ * those of the dmu_sync() writes in a ZIL block) are filled in.  So every
+ * zio reports errors to its parents at READY the same way it does at DONE:
+ * its own error, or else the first of its gang, DDT and logical children's
+ * errors.  A zio that has failed by READY does no I/O of its own (it
+ * switches to the interlock pipeline).  So does one whose logical child has
+ * failed, as its data may hold that child's incomplete block pointer, unless
+ * it is allocating: a write that has allocated needs its vdev children to
+ * release its allocation throttle accounting (zio_dva_throttle_done()), and
+ * its blocks are freed in zio_done().  A child's error still becomes the
+ * zio's own (io_error) only in zio_done(), where it did before.  An error
+ * reported at READY is final, unless the tree is reexecuted, which clears
+ * every io_child_error[] (zio_reexecute()), as for errors reported at DONE.
+ *
  * Vdev child Pipeline:
  * The vdev child pipeline is responsible for performing the physical I/O.
  * It is in this pipeline where the I/O are queued and possibly cached.
