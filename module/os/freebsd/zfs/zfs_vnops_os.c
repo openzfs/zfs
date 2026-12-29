@@ -570,8 +570,13 @@ mappedread_sf(znode_t *zp, int nbytes, zfs_uio_t *uio)
  * On Read:	We "read" preferentially from memory mapped pages,
  *		else we default from the dmu buffer.
  *
- * NOTE: We will always "break up" the IO into PAGESIZE uiomoves when
- *	 the file is memory mapped.
+ * NOTE: Resident pages are copied one PAGESIZE uiomove at a time.  A run
+ *	 of non-resident pages is read from the dmu in a single call.  A
+ *	 page may become resident between the lookup and the read, but that
+ *	 is safe: zfs_read() holds the rangelock as reader, so the dmu
+ *	 contents of the range are stable (writes, truncation and
+ *	 zfs_putpages() take the writer lock) and zfs_getpages() fills a
+ *	 concurrently faulted page from those same contents.
  */
 int
 mappedread(znode_t *zp, int nbytes, zfs_uio_t *uio)
@@ -603,6 +608,15 @@ mappedread(znode_t *zp, int nbytes, zfs_uio_t *uio)
 			zfs_unmap_page(sf);
 			page_unhold(pp);
 		} else {
+			/*
+			 * Extend the read over the following pages that are
+			 * not in the object, so they take one dmu call.
+			 */
+			while (bytes < len && vm_page_lookup_unlocked(obj,
+			    OFF_TO_IDX(start + PAGESIZE)) == NULL) {
+				bytes += MIN(PAGESIZE, len - bytes);
+				start += PAGESIZE;
+			}
 			error = dmu_read_uio_dbuf(sa_get_db(zp->z_sa_hdl),
 			    uio, bytes, DMU_READ_PREFETCH);
 		}
