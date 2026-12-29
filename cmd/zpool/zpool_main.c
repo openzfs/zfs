@@ -46,6 +46,7 @@
 #include <unistd.h>
 #include <pwd.h>
 #include <zone.h>
+#include <sys/atomic.h>
 #include <sys/wait.h>
 #include <zfs_prop.h>
 #include <sys/fs/zfs.h>
@@ -3944,15 +3945,15 @@ typedef struct import_parameters {
 	nvlist_t *ip_props;
 	int ip_flags;
 	uint_t ip_mntthreads;
-	int *ip_err;
+	uint_t *ip_err;
 } import_parameters_t;
 
 static void
 do_import_task(void *arg)
 {
 	import_parameters_t *ip = arg;
-	*ip->ip_err |= do_import(ip->ip_config, NULL, ip->ip_mntopts,
-	    ip->ip_props, ip->ip_flags, ip->ip_mntthreads);
+	atomic_or_uint(ip->ip_err, do_import(ip->ip_config, NULL,
+	    ip->ip_mntopts, ip->ip_props, ip->ip_flags, ip->ip_mntthreads));
 	free(ip);
 }
 
@@ -3983,6 +3984,7 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 	 * duplicate names.
 	 */
 	int err = 0;
+	uint_t task_err = 0;
 	nvpair_t *elem = NULL;
 	boolean_t first = B_TRUE;
 	if (!pool_specified && import->do_all) {
@@ -4020,7 +4022,7 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 				ip->ip_props = props;
 				ip->ip_flags = flags;
 				ip->ip_mntthreads = mount_tp_nthr / npools;
-				ip->ip_err = &err;
+				ip->ip_err = &task_err;
 
 				(void) taskq_dispatch(tq, do_import_task,
 				    (void *)ip, TQ_SLEEP);
@@ -4074,6 +4076,7 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 	if (import->do_all) {
 		taskq_wait(tq);
 		taskq_destroy(tq);
+		err |= task_err;
 	}
 
 	/*
