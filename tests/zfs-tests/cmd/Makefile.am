@@ -113,6 +113,8 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_unterminated
 
 scripts_zfs_tests_bin_PROGRAMS += %D%/rm_lnkcnt_zero_file
 
+scripts_zfs_tests_bin_PROGRAMS += %D%/seek_expect
+
 scripts_zfs_tests_bin_PROGRAMS += %D%/send_doall
 %C%_send_doall_LDADD = \
 	libzfs_core.la \

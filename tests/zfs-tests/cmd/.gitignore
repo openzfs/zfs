@@ -58,6 +58,7 @@
 /renameat2
 /rename_dir
 /rm_lnkcnt_zero_file
+/seek_expect
 /send_doall
 /statx
 /statfs_nomount
