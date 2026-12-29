@@ -382,7 +382,7 @@ get_usage(zfs_help_t idx)
 	case HELP_HOLD:
 		return ("\thold [-r] <tag> <snapshot> ...\n");
 	case HELP_HOLDS:
-		return ("\tholds [-rHp] <snapshot> ...\n");
+		return ("\tholds [-rHp] <snapshot|dataset> ...\n");
 	case HELP_RELEASE:
 		return ("\trelease [-r] <tag> <snapshot> ...\n");
 	case HELP_DIFF:
@@ -6855,8 +6855,15 @@ holds_callback(zfs_handle_t *zhp, void *data)
 		if (delim == NULL)
 			return (0);
 
+		/*
+		 * A NULL cb_snapname means the argument was a
+		 * dataset, so list the holds on all of its
+		 * snapshots.  Otherwise only list holds on
+		 * snapshots with the named snapname.
+		 */
 		snapname = delim + 1;
-		if (strcmp(cbp->cb_snapname, snapname))
+		if (cbp->cb_snapname != NULL &&
+		    strcmp(cbp->cb_snapname, snapname) != 0)
 			return (0);
 	}
 
@@ -6877,9 +6884,12 @@ holds_callback(zfs_handle_t *zhp, void *data)
 }
 
 /*
- * zfs holds [-rHp] <snap> ...
+ * zfs holds [-rHp] <snapshot|dataset> ...
  *
- *	-r	Lists holds that are set on the named snapshots recursively.
+ *	-r	Lists holds recursively.  Given a snapshot, lists
+ *		holds on descendant snapshots with the same name.
+ *		Given a dataset, lists holds on all snapshots of
+ *		the dataset and its descendants.
  *	-H	Scripted mode; elide headers and separate columns by tabs.
  *	-p	Display values in parsable (literal) format.
  */
@@ -6938,14 +6948,14 @@ zfs_do_holds(int argc, char **argv)
 		const char *snapname;
 
 		delim = strchr(snapshot, '@');
-		if (delim == NULL) {
+		if (delim == NULL && !recursive) {
 			(void) fprintf(stderr,
 			    "'%s' is not a snapshot\n", snapshot);
 			errors = B_TRUE;
 			continue;
 		}
-		snapname = delim + 1;
-		if (recursive)
+		snapname = (delim == NULL) ? NULL : delim + 1;
+		if (recursive && delim != NULL)
 			snapshot[delim - snapshot] = '\0';
 
 		cb.cb_recursive = recursive;

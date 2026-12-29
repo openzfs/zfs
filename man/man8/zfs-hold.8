@@ -35,7 +35,7 @@
 .Nm zfs
 .Cm holds
 .Op Fl rHp
-.Ar snapshot Ns …
+.Ar snapshot Ns | Ns Ar dataset Ns …
 .Nm zfs
 .Cm release
 .Op Fl r
@@ -68,13 +68,21 @@ of all descendent file systems.
 .Nm zfs
 .Cm holds
 .Op Fl rHp
-.Ar snapshot Ns …
+.Ar snapshot Ns | Ns Ar dataset Ns …
 .Xc
-Lists all existing user references for the given snapshot or snapshots.
+Lists all existing user references for the given snapshot or
+snapshots.
+With
+.Fl r ,
+the argument may instead be a dataset, in which case holds on
+all snapshots of the dataset and its descendants are listed.
 .Bl -tag -width "-r"
 .It Fl r
-Lists the holds that are set on the named descendent snapshots, in addition to
-listing the holds on the named snapshot.
+Recursively list holds.
+If the argument is a snapshot, list holds on descendant
+snapshots with the same name, in addition to the named snapshot.
+If the argument is a dataset, list holds on all snapshots of
+the dataset and its descendants.
 .It Fl H
 Do not print headers, use tab-delimited output.
 .It Fl p
