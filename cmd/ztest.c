@@ -7007,6 +7007,23 @@ ztest_scrub(ztest_ds_t *zd, uint64_t id)
 }
 
 /*
+ * Return a leaf that ztest_fault_inject() has made unwritable, or NULL.
+ */
+static vdev_t *
+ztest_unwritable_leaf(vdev_t *vd)
+{
+	if (vd->vdev_ops->vdev_op_leaf)
+		return (vd->vdev_cant_write ? vd : NULL);
+
+	for (uint64_t c = 0; c < vd->vdev_children; c++) {
+		vdev_t *lvd = ztest_unwritable_leaf(vd->vdev_child[c]);
+		if (lvd != NULL)
+			return (lvd);
+	}
+	return (NULL);
+}
+
+/*
  * Change the guid for the pool.
  */
 void
@@ -7017,6 +7034,7 @@ ztest_reguid(ztest_ds_t *zd, uint64_t id)
 	uint64_t orig, load;
 	int error;
 	ztest_shared_t *zs = ztest_shared;
+	vdev_t *lvd;
 
 	if (ztest_opts.zo_mmp_test)
 		return;
@@ -7025,6 +7043,27 @@ ztest_reguid(ztest_ds_t *zd, uint64_t id)
 	load = spa_load_guid(spa);
 
 	(void) pthread_rwlock_wrlock(&ztest_name_lock);
+
+	/*
+	 * A leaf that ztest_fault_inject() made unwritable stays HEALTHY,
+	 * so spa_change_guid() accepts the pool, but its labels can't be
+	 * written: the leaf would keep the old pool guid and the next
+	 * import would reject it.  The kernel faults a leaf whose probe
+	 * can't write, so only ztest gets here.  Fault injection holds
+	 * ztest_name_lock as reader while it sets the flag.
+	 */
+	spa_config_enter(spa, SCL_STATE, FTAG, RW_READER);
+	lvd = ztest_unwritable_leaf(spa->spa_root_vdev);
+	if (lvd != NULL && ztest_opts.zo_verbose >= 4) {
+		(void) printf("Not changing the guid: %s can't be written\n",
+		    lvd->vdev_path != NULL ? lvd->vdev_path : "a leaf");
+	}
+	spa_config_exit(spa, SCL_STATE, FTAG);
+	if (lvd != NULL) {
+		(void) pthread_rwlock_unlock(&ztest_name_lock);
+		return;
+	}
+
 	error = spa_change_guid(spa, NULL);
 	zs->zs_guid = spa_guid(spa);
 	(void) pthread_rwlock_unlock(&ztest_name_lock);
