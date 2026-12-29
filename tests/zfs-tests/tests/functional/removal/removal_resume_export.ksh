@@ -50,7 +50,8 @@ function callback
 	# Inject an error so export fails after having just suspended
 	# the removal thread. [spa_inject_ref gets incremented]
 	#
-	log_must zinject -d $REMOVEDISK -D 10:1 $TESTPOOL
+	typeset id=$(zinject -q -d $REMOVEDISK -D 10:1 $TESTPOOL)
+	log_must test -n "$id"
 
 	#
 	# Because of the above error export should fail.
@@ -58,9 +59,10 @@ function callback
 	log_mustnot zpool export $TESTPOOL
 
 	#
-	# Let the removal finish.
+	# Clear the delay.  attempt_during_removal() still holds the removal,
+	# with its own handler.
 	#
-	log_must zinject -c all
+	log_must zinject -c $id
 
 	return 0
 }

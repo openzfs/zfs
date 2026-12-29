@@ -159,16 +159,19 @@ static int zfs_removal_ignore_errors = 0;
  */
 uint_t vdev_removal_max_span = 32 * 1024;
 
-/*
- * This is used by the test suite so that it can ensure that certain
- * actions happen while in the middle of a removal.
- */
-static int zfs_removal_suspend_progress = 0;
-
 #define	VDEV_REMOVAL_ZAP_OBJS	"lzap"
 
 static __attribute__((noreturn)) void spa_vdev_remove_thread(void *arg);
 static int spa_vdev_remove_cancel_impl(spa_t *spa);
+
+/* A pause at "vdev_removal:copy" ends when this is true. */
+static boolean_t
+vdev_remove_exiting(void *arg)
+{
+	spa_vdev_removal_t *svr = arg;
+
+	return (svr->svr_thread_exit);
+}
 
 static void
 spa_sync_removing_state(spa_t *spa, dmu_tx_t *tx)
@@ -387,9 +390,9 @@ spa_vdev_remove_aux(nvlist_t *config, const char *name, nvlist_t **dev,
 static spa_vdev_removal_t *
 spa_vdev_removal_create(vdev_t *vd)
 {
-	spa_vdev_removal_t *svr = kmem_zalloc(sizeof (*svr), KM_SLEEP);
-	mutex_init(&svr->svr_lock, NULL, MUTEX_DEFAULT, NULL);
-	cv_init(&svr->svr_cv, NULL, CV_DEFAULT, NULL);
+	spa_vdev_removal_t *svr = &vd->vdev_spa->spa_vdev_removal_state;
+
+	ASSERT0P(svr->svr_thread);
 	svr->svr_allocd_segs = zfs_range_tree_create_flags(
 	    NULL, ZFS_RANGE_SEG64, NULL, 0, 0,
 	    ZFS_RT_F_DYN_NAME, vdev_rt_name(vd, "svr_allocd_segs"));
@@ -418,9 +421,6 @@ spa_vdev_removal_destroy(spa_vdev_removal_t *svr)
 	}
 
 	zfs_range_tree_destroy(svr->svr_allocd_segs);
-	mutex_destroy(&svr->svr_lock);
-	cv_destroy(&svr->svr_cv);
-	kmem_free(svr, sizeof (*svr));
 }
 
 /*
@@ -870,7 +870,7 @@ spa_finish_removal(spa_t *spa, dsl_scan_state_t state, dmu_tx_t *tx)
 	spa_vdev_removal_t *svr = spa->spa_vdev_removal;
 	ASSERT3U(dmu_tx_get_txg(tx), ==, spa_syncing_txg(spa));
 
-	/* Ensure the removal thread has completed before we free the svr. */
+	/* Ensure the removal thread has completed before we clear the svr. */
 	spa_vdev_remove_suspend(spa);
 
 	ASSERT(state == DSS_FINISHED || state == DSS_CANCELED);
@@ -1408,6 +1408,7 @@ vdev_remove_complete(spa_t *spa)
 	 * vdev_metaslab_fini()
 	 */
 	txg_wait_synced(spa->spa_dsl_pool, 0);
+	(void) ZINJECT_POINT(spa, "vdev_remove_complete:start", NULL);
 	txg = spa_vdev_enter(spa);
 	vdev_t *vd = vdev_lookup_top(spa, spa->spa_vdev_removal->svr_vdev_id);
 	ASSERT0P(vd->vdev_initialize_thread);
@@ -1772,13 +1773,14 @@ again:
 			spa_config_exit(spa, SCL_CONFIG, FTAG);
 
 			/*
-			 * This delay will pause the removal around the point
-			 * specified by zfs_removal_suspend_progress. We do this
-			 * solely from the test suite or during debugging.
+			 * Injection point for tests, before each copy:
+			 * "zinject -n vdev_removal:copy" can delay or pause
+			 * the removal here.  An error has no effect.  A pause
+			 * ends once the removal is suspended, as for an export
+			 * or a cancel, and the thread then exits.
 			 */
-			while (zfs_removal_suspend_progress &&
-			    !svr->svr_thread_exit)
-				delay(hz);
+			(void) ZINJECT_POINT_STOP(spa, "vdev_removal:copy",
+			    vdev_remove_exiting, svr, NULL);
 
 			mutex_enter(&vca.vca_lock);
 			while (vca.vca_outstanding_bytes >
@@ -1887,10 +1889,15 @@ spa_vdev_remove_suspend(spa_t *spa)
 	if (svr == NULL)
 		return;
 
+	/* The sync that ends a removal comes here too: don't hold it. */
+	(void) (!dsl_pool_sync_context(spa_get_dsl(spa)) &&
+	    ZINJECT_POINT(spa, "vdev_removal:suspend", NULL));
+
 	mutex_enter(&svr->svr_lock);
-	svr->svr_thread_exit = B_TRUE;
-	while (svr->svr_thread != NULL)
+	while (svr->svr_thread != NULL) {
+		svr->svr_thread_exit = B_TRUE;
 		cv_wait(&svr->svr_cv, &svr->svr_lock);
+	}
 	svr->svr_thread_exit = B_FALSE;
 	mutex_exit(&svr->svr_lock);
 }
@@ -2682,10 +2689,6 @@ ZFS_MODULE_PARAM(zfs_vdev, zfs_, remove_max_segment, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_vdev, vdev_, removal_max_span, UINT, ZMOD_RW,
 	"Largest span of free chunks a remap segment can span");
-
-ZFS_MODULE_PARAM(zfs_vdev, zfs_, removal_suspend_progress, UINT, ZMOD_RW,
-	"Pause device removal after this many bytes are copied "
-	"(debug use only - causes removal to hang)");
 
 EXPORT_SYMBOL(free_from_removing_vdev);
 EXPORT_SYMBOL(spa_removal_get_stats);
