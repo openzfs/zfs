@@ -472,7 +472,8 @@ zfs_log_symlink(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
 
 static void
 do_zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
-    const char *sname, znode_t *tdzp, const char *dname, znode_t *szp)
+    const char *sname, znode_t *tdzp, const char *dname, znode_t *szp,
+    znode_t *tzp)
 {
 	itx_t *itx;
 	_lr_rename_t *lr;
@@ -482,6 +483,13 @@ do_zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
 
 	if (zil_replaying(zilog, tx))
 		return;
+
+	/*
+	 * An exchange moves the target too: commit its data before the
+	 * exchange, as zil_itx_assign() does for the source.
+	 */
+	if (tzp != NULL)
+		zil_async_to_sync(zilog, tzp->z_id);
 
 	itx = zil_itx_create(txtype, sizeof (*lr) + snamesize + dnamesize);
 	lrr = (lr_rename_t *)&itx->itx_lr;
@@ -503,7 +511,8 @@ zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
     const char *sname, znode_t *tdzp, const char *dname, znode_t *szp)
 {
 	txtype |= TX_RENAME;
-	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp);
+	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp,
+	    NULL);
 }
 
 /*
@@ -512,10 +521,11 @@ zfs_log_rename(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype, znode_t *sdzp,
 void
 zfs_log_rename_exchange(zilog_t *zilog, dmu_tx_t *tx, uint64_t txtype,
     znode_t *sdzp, const char *sname, znode_t *tdzp, const char *dname,
-    znode_t *szp)
+    znode_t *szp, znode_t *tzp)
 {
 	txtype |= TX_RENAME_EXCHANGE;
-	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp);
+	do_zfs_log_rename(zilog, tx, txtype, sdzp, sname, tdzp, dname, szp,
+	    tzp);
 }
 
 /*

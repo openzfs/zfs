@@ -3328,7 +3328,7 @@ top:
 	case RENAME_EXCHANGE:
 		zfs_log_rename_exchange(zilog, tx,
 		    (flags & FIGNORECASE ? TX_CI : 0), sdzp, sdl->dl_name,
-		    tdzp, tdl->dl_name, szp);
+		    tdzp, tdl->dl_name, szp, tzp);
 		break;
 	case RENAME_WHITEOUT:
 		zfs_log_rename_whiteout(zilog, tx,

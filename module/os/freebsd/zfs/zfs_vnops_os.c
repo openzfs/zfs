@@ -3605,7 +3605,7 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 		    tx);
 		if (error == 0) {
 			zfs_log_rename_exchange(zilog, tx, TX_RENAME_EXCHANGE,
-			    sdzp, snm, tdzp, tnm, szp);
+			    sdzp, snm, tdzp, tnm, szp, tzp);
 			/*
 			 * Both vnodes have a new name, and a directory has
 			 * a new "..".  Drop the old entries and enter the
