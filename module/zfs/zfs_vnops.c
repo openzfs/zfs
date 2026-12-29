@@ -950,14 +950,20 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 			/*
 			 * On FreeBSD, EFAULT should be propagated back to the
 			 * VFS, which will handle faulting and will retry.
+			 *
+			 * Any other error ends the write.  If part of this
+			 * chunk was written before it, as when the unaligned
+			 * start of an O_DIRECT write went through the ARC and
+			 * the rest failed, the caller is told how much, so
+			 * update the znode and the ZIL for that part below.
 			 */
-			if (error != 0 && error != EFAULT) {
+			tx_bytes -= zfs_uio_resid(uio);
+			if (error != 0 && error != EFAULT && tx_bytes == 0) {
 				zfs_clear_setid_bits_if_necessary(zfsvfs, zp,
 				    cr, &clear_setid_bits_txg, tx);
 				dmu_tx_commit(tx);
 				break;
 			}
-			tx_bytes -= zfs_uio_resid(uio);
 		} else {
 			/*
 			 * Thus, we're writing a full block at a block-aligned
@@ -1037,7 +1043,6 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		while ((end_size = zp->z_size) < zfs_uio_offset(uio)) {
 			(void) atomic_cas_64(&zp->z_size, end_size,
 			    zfs_uio_offset(uio));
-			ASSERT(error == 0 || error == EFAULT);
 		}
 		/*
 		 * If we are replaying and eof is non zero then force
