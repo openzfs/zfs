@@ -39,6 +39,9 @@ extern int zfs_setsecattr(znode_t *, vsecattr_t *, int, cred_t *);
 
 extern int zfs_get_direct_alignment(znode_t *, uint64_t *);
 
+extern uint64_t zfs_rename_unreplayable_txg(znode_t *, znode_t *, dmu_tx_t *);
+extern void zfs_rename_wait_synced(znode_t *, uint64_t);
+
 extern int mappedread(znode_t *, int, zfs_uio_t *);
 extern int mappedread_sf(znode_t *, int, zfs_uio_t *);
 extern void update_pages(znode_t *, int64_t, int, objset_t *);

@@ -2902,6 +2902,7 @@ zfs_rename_idmap(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
 	int		error = 0;
 	int		zflg = 0;
 	boolean_t	waited = B_FALSE;
+	uint64_t	wait_txg = 0;
 	/* Needed for whiteout inode creation. */
 	boolean_t	fuid_dirtied;
 	zfs_acl_ids_t	acl_ids;
@@ -3100,9 +3101,26 @@ top:
 	 * would otherwise not be renameable within the very directory that
 	 * holds them -- which breaks "ln -sfn", implemented as
 	 * create-under-a-temporary-name-then-rename.
+	 *
+	 * A rename from the log was allowed when it was logged, and versions
+	 * differ in what they allow for symlinks.  Replay it as it was done:
+	 * an error here would lose the rest of the log.
 	 */
-	if (sdzp != tdzp && tdzp->z_pflags & ZFS_PROJINHERIT &&
+	if (!zfsvfs->z_replay && sdzp != tdzp &&
+	    tdzp->z_pflags & ZFS_PROJINHERIT &&
 	    tdzp->z_projid != szp->z_projid) {
+		error = SET_ERROR(EXDEV);
+		goto out;
+	}
+
+	/*
+	 * An exchange moves the target into the source directory as well.
+	 * Older versions didn't check that direction, so an exchange from the
+	 * log is replayed as it was done.
+	 */
+	if ((rflags & RENAME_EXCHANGE) && tzp != NULL && !zfsvfs->z_replay &&
+	    sdzp != tdzp && sdzp->z_pflags & ZFS_PROJINHERIT &&
+	    sdzp->z_projid != tzp->z_projid) {
 		error = SET_ERROR(EXDEV);
 		goto out;
 	}
@@ -3341,6 +3359,7 @@ top:
 		    sdzp, sdl->dl_name, tdzp, tdl->dl_name, szp);
 		break;
 	}
+	wait_txg = zfs_rename_unreplayable_txg(tdzp, szp, tx);
 
 commit:
 	dmu_tx_commit(tx);
@@ -3372,6 +3391,7 @@ out:
 	zfs_dirent_unlock(sdl);
 	zfs_dirent_unlock(tdl);
 
+	zfs_rename_wait_synced(tdzp, wait_txg);
 	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 		error = zil_commit(zilog, 0);
 
@@ -3501,7 +3521,8 @@ top:
 		return (error);
 	}
 
-	if (zfs_acl_ids_overquota(zfsvfs, &acl_ids, zfs_inherit_projid(dzp))) {
+	/* Symlinks have no project ID, see SA_SYMLINK_OFFSET. */
+	if (zfs_acl_ids_overquota(zfsvfs, &acl_ids, ZFS_DEFAULT_PROJID)) {
 		zfs_acl_ids_free(&acl_ids);
 		zfs_dirent_unlock(dl);
 		zfs_exit(zfsvfs, FTAG);
@@ -3699,9 +3720,10 @@ zfs_link(znode_t *tdzp, znode_t *szp, char *name, cred_t *cr,
 	 * ZFS_PROJINHERIT set, then its descendant directories will inherit
 	 * not only the project ID, but also the ZFS_PROJINHERIT flag. Under
 	 * such case, we only allow hard link creation in our tree when the
-	 * project IDs are the same.
+	 * project IDs are the same.  A link from the log is replayed as it was
+	 * done, see zfs_rename().
 	 */
-	if (tdzp->z_pflags & ZFS_PROJINHERIT &&
+	if (!zfsvfs->z_replay && tdzp->z_pflags & ZFS_PROJINHERIT &&
 	    tdzp->z_projid != szp->z_projid) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EXDEV));

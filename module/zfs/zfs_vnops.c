@@ -3073,6 +3073,55 @@ zfs_clone_range_replay(znode_t *zp, uint64_t off, uint64_t len, uint64_t blksz,
 	return (error);
 }
 
+/*
+ * Versions before 2.4.5 refuse to rename a symlink in a directory that has
+ * ZFS_PROJINHERIT set and another project ID than the symlink, even within that
+ * directory, also when they replay the log.  Symlinks have no project ID (see
+ * SA_SYMLINK_OFFSET).  So if such a version is the first to import the pool
+ * after a crash, its replay stops at the record of the rename, and everything
+ * that was logged later is lost.
+ *
+ * Return the txg that has to sync so that the record isn't needed, or 0 if
+ * there is nothing to wait for.  A symlink that was created in the same txg is
+ * left out: those versions create it again from the log and then have the
+ * problem even if 2.4.5 wrote the log, and waiting would make each "ln -sfn"
+ * slow.
+ */
+uint64_t
+zfs_rename_unreplayable_txg(znode_t *dzp, znode_t *zp, dmu_tx_t *tx)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	dmu_buf_impl_t *db = (dmu_buf_impl_t *)sa_get_db(zp->z_sa_hdl);
+	boolean_t new;
+
+	if (!Z_ISLNK(ZTOTYPE(zp)) || !(dzp->z_pflags & ZFS_PROJINHERIT) ||
+	    dzp->z_projid == zp->z_projid)
+		return (0);
+	if (zfsvfs->z_replay || zfsvfs->z_os->os_sync == ZFS_SYNC_DISABLED)
+		return (0);
+
+	/* ZPL_GEN doesn't tell: a received symlink has another pool's txg. */
+	DB_DNODE_ENTER(db);
+	new = (DB_DNODE(db)->dn_allocated_txg == dmu_tx_get_txg(tx));
+	DB_DNODE_EXIT(db);
+
+	return (new ? 0 : dmu_tx_get_txg(tx));
+}
+
+/*
+ * Wait for the txg that zfs_rename_unreplayable_txg() returned.  This has to
+ * come before zil_commit(), which would write the record.  Don't hang if the
+ * pool is suspended: the rename is done, and the log can't be written either.
+ */
+void
+zfs_rename_wait_synced(znode_t *dzp, uint64_t txg)
+{
+	if (txg != 0) {
+		(void) txg_wait_synced_flags(
+		    dmu_objset_pool(ZTOZSB(dzp)->z_os), txg, TXG_WAIT_SUSPEND);
+	}
+}
+
 EXPORT_SYMBOL(zfs_access);
 EXPORT_SYMBOL(zfs_fsync);
 EXPORT_SYMBOL(zfs_holey);

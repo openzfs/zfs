@@ -691,22 +691,26 @@ zfs_mknode(znode_t *dzp, vattr_t *vap, dmu_tx_t *tx, cred_t *cr,
 	/*
 	 * With ZFS_PROJID flag, we can easily know whether there is
 	 * project ID stored on disk or not. See zpl_get_file_info().
+	 *
+	 * Symlinks don't get one: it would move the target away from where
+	 * boot loaders read it.  See SA_SYMLINK_OFFSET.
 	 */
-	if (obj_type != DMU_OT_ZNODE &&
+	if (obj_type != DMU_OT_ZNODE && vap->va_type != VLNK &&
 	    dmu_objset_projectquota_enabled(zfsvfs->z_os))
 		pflags |= ZFS_PROJID;
 
 	/*
-	 * Inherit project ID from parent if required.  Every object type
-	 * takes part, as ext4 and XFS do: an object that carried no project
-	 * ID of its own would be treated as belonging to a different project
-	 * than the directory holding it, so zfs_rename() and zfs_link()
-	 * would refuse it with EXDEV even within its own project.
+	 * Inherit project ID from parent if required.  Every object type but
+	 * symlinks takes part, as in ext4 and XFS: an object that carried no
+	 * project ID of its own would be treated as belonging to a different
+	 * project than the directory holding it, so zfs_rename() and
+	 * zfs_link() would refuse it with EXDEV even within its own project.
 	 *
 	 * The ZFS_PROJINHERIT flag itself keeps passing to regular files and
 	 * directories only, as before, so that lsattr(1) output is unchanged.
 	 */
-	projid = zfs_inherit_projid(dzp);
+	if (vap->va_type != VLNK)
+		projid = zfs_inherit_projid(dzp);
 	if ((vap->va_type == VREG || vap->va_type == VDIR) &&
 	    (dzp_pflags & ZFS_PROJINHERIT))
 		pflags |= ZFS_PROJINHERIT;

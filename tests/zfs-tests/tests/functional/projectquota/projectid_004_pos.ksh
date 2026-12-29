@@ -19,8 +19,8 @@
 
 #
 # DESCRIPTION:
-#	Every object type inherits the project ID, and renaming within a
-#	project directory is always allowed
+#	Every object type but symlinks inherits the project ID, and renaming
+#	within a project directory is always allowed
 #
 #
 # STRATEGY:
@@ -32,11 +32,11 @@
 #	3. Rename a regular file and a symlink created after the directory was
 #	   tagged, and replace a symlink with "ln -sfn", which creates the new
 #	   symlink under a temporary name and renames it into place
-#	4. Check that a new symlink and a new FIFO are accounted to the
-#	   directory's project, which they only are if they inherited its
-#	   project ID
-#	5. Rename a symlink into a different directory carrying the same
-#	   project ID, which rename(2) only permits if the symlink carries
+#	4. Check that a new FIFO is accounted to the directory's project,
+#	   which it only is if it inherited its project ID.  Symlinks don't
+#	   have one, see projectid_007_pos.
+#	5. Rename a FIFO into a different directory carrying the same
+#	   project ID, which rename(2) only permits if the FIFO carries
 #	   that project ID too
 #	6. Check that a rename into a different project is still refused,
 #	   and that a symlink carrying no project ID cannot be renamed into
@@ -60,8 +60,8 @@ fi
 
 log_onexit cleanup
 
-log_assert "Every object type inherits the project ID, and renaming within" \
-    "a project directory is always allowed"
+log_assert "Every object type but symlinks inherits the project ID, and" \
+    "renaming within a project directory is always allowed"
 
 log_must mkdir $PRJDIR1
 
@@ -98,42 +98,41 @@ log_must ln -s target $PRJDIR1/subdir/tlink3
 log_must renameat2 $PRJDIR1/subdir/tlink3 $PRJDIR1/subdir/tlink4
 
 #
-# A symlink and a FIFO are not regular files or directories, and used to be
-# left at the default project ID. Creating one now adds an object to the
-# directory's project.
+# A FIFO is not a regular file or directory, and used to be left at the
+# default project ID. Creating one now adds an object to the directory's
+# project.
 #
 sync_pool
 typeset prj_bef=$(project_obj_count $QFS $PRJID1)
 
-log_must ln -s target $PRJDIR1/tlink5
 log_must mkfifo $PRJDIR1/tfifo1
 
 sync_pool
 typeset prj_aft=$(project_obj_count $QFS $PRJID1)
 
-[[ $prj_aft -eq $((prj_bef + 2)) ]] ||
-	log_fail "new value ($prj_aft) is NOT 2 larger than old one ($prj_bef)"
+[[ $prj_aft -eq $((prj_bef + 1)) ]] ||
+	log_fail "new value ($prj_aft) is NOT 1 larger than old one ($prj_bef)"
 
 #
 # rename(2) into a different directory is allowed only when the project IDs
-# match, so this passes only if the symlink really did inherit one.
+# match, so this passes only if the FIFO really did inherit one.
 #
 log_must mkdir $PRJDIR2
 log_must chattr +P -p $PRJID1 $PRJDIR2
-log_must renameat2 $PRJDIR1/tlink5 $PRJDIR2/tlink5
+log_must renameat2 $PRJDIR1/tfifo1 $PRJDIR2/tfifo1
 
 # Crossing into a different project is still refused.
 log_must mkdir $PRJDIR3
 log_must chattr +P -p $PRJID2 $PRJDIR3
-log_mustnot renameat2 $PRJDIR2/tlink5 $PRJDIR3/tlink5
+log_mustnot renameat2 $PRJDIR2/tfifo1 $PRJDIR3/tfifo1
 
 # And a symlink created outside any project carries no project ID, so it
 # cannot be renamed into one. This is what makes the check above meaningful:
 # it shows the cross-project test is reached and enforced, so the rename that
-# succeeded did so because the symlink had inherited a project ID.
+# succeeded did so because the FIFO had inherited a project ID.
 log_must ln -s target $TESTDIR/tlink6
 log_mustnot renameat2 $TESTDIR/tlink6 $PRJDIR1/tlink6
 log_must rm -f $TESTDIR/tlink6
 
-log_pass "Every object type inherits the project ID, and renaming within" \
-    "a project directory is always allowed"
+log_pass "Every object type but symlinks inherits the project ID, and" \
+    "renaming within a project directory is always allowed"

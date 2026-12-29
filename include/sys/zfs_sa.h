@@ -83,6 +83,20 @@ typedef enum zpl_attr {
 #define	SA_FLAGS_OFFSET		48
 #define	SA_PROJID_OFFSET	128
 
+/*
+ * Boot loaders read a symlink's target at this fixed offset after the SA
+ * header instead of looking up the layout: GRUB, illumos' loader and FreeBSD's
+ * up to 15.  It is where ZPL_SYMLINK lands behind the attributes above,
+ * ZPL_DACL_COUNT and the three entries of a trivial ACL.
+ *
+ * So nothing else may be stored ahead of ZPL_SYMLINK, or systems that reach
+ * their kernel or boot configuration through a symlink stop booting.  An
+ * attribute that a symlink needs has to be added after the target.  ZPL_PROJID
+ * can't be, since it has a fixed offset of its own for quota accounting, and
+ * therefore symlinks have no project ID.
+ */
+#define	SA_SYMLINK_OFFSET	160
+
 extern const sa_attr_reg_t zfs_attr_table[ZPL_END + 1];
 
 /*

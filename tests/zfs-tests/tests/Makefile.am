@@ -402,6 +402,8 @@ ZTS_DATA_FILES = \
 	functional/online_offline/online_offline.cfg \
 	functional/pool_checkpoint/pool_checkpoint.kshlib \
 	functional/projectquota/projectquota.cfg \
+	functional/projectquota/projectid_symlink.dat.bz2 \
+	functional/projectquota/projectid_symlink_log.dat.bz2 \
 	functional/projectquota/projectquota_common.kshlib \
 	functional/quota/quota.cfg \
 	functional/quota/quota.kshlib \
@@ -675,6 +677,7 @@ ZTS_SCRIPT_FILES = \
 	functional/bootfs/bootfs_006_pos.ksh \
 	functional/bootfs/bootfs_007_pos.ksh \
 	functional/bootfs/bootfs_008_pos.ksh \
+	functional/bootfs/bootfs_symlink_offset.ksh \
 	functional/bootfs/cleanup.ksh \
 	functional/bootfs/setup.ksh \
 	functional/btree/btree_negative.ksh \
@@ -2184,6 +2187,10 @@ ZTS_SCRIPT_FILES = \
 	functional/projectquota/projectid_003_pos.ksh \
 	functional/projectquota/projectid_004_pos.ksh \
 	functional/projectquota/projectid_005_pos.ksh \
+	functional/projectquota/projectid_006_pos.ksh \
+	functional/projectquota/projectid_007_pos.ksh \
+	functional/projectquota/projectid_008_pos.ksh \
+	functional/projectquota/projectid_009_pos.ksh \
 	functional/projectquota/projectquota_001_pos.ksh \
 	functional/projectquota/projectquota_002_pos.ksh \
 	functional/projectquota/projectquota_003_pos.ksh \
