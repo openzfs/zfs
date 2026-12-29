@@ -814,6 +814,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zinject/zinject_point_pause.ksh \
 	functional/cli_root/zinject/zinject_point_reflow.ksh \
 	functional/cli_root/zinject/zinject_point_stop.ksh \
+	functional/cli_root/zinject/zinject_pool_delay.ksh \
 	functional/cli_root/zinject/zinject_probe.ksh \
 	functional/cli_root/zinject/zinject_wait.ksh \
 	functional/cli_root/zdb/zdb_002_pos.ksh \
