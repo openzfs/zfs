@@ -48,6 +48,19 @@ for ((i=1; i<=VMs; i++)); do
   sudo zfs clone zpool/openzfs@now zpool/vm$i-system
   sudo zfs create -ps -b 64k -V 64g zpool/vm$i-tests
 
+  # Present one partitioned LUN through two SAS HBAs for vdev_id.
+  sas=()
+  if [[ "$OS" == debian12 && "$i" == 1 ]]; then
+    lun=/var/lib/libvirt/images/vdev_id.raw
+    sudo truncate -s 64M "$lun"
+    echo ',,L' | sudo sfdisk "$lun"
+    disk="$lun,bus=scsi,format=raw,readonly=on,wwn=5000c50012345678"
+    for hba in 0 1; do
+      sas+=(--controller "scsi,index=$hba,model=lsisas1068"
+        --disk "$disk,address.type=drive,address.controller=$hba,address.unit=0")
+    done
+  fi
+
   cat <<EOF > /tmp/user-data
 #cloud-config
 
@@ -93,7 +106,7 @@ EOF
     --network bridge=virbr0,model=$NIC,mac="52:54:00:83:79:0$i" \
     --disk $DISK-system,bus=virtio,cache=none,format=$FORMAT,driver.discard=unmap \
     --disk $DISK-tests,bus=virtio,cache=none,format=$FORMAT,driver.discard=unmap \
-    --import --noautoconsole ${OPTS[0]} ${OPTS[1]}
+    "${sas[@]}" --import --noautoconsole ${OPTS[0]} ${OPTS[1]}
 done
 
 # generate some memory stats

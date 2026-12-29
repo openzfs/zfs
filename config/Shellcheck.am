@@ -10,6 +10,7 @@
 # In POSIX sh, 'local' is undefined. [SC3043] # newer ShellCheck versions
 
 SHELLCHECKSCRIPTS =
+CHECKBASHISMSSCRIPTS = $(SHELLCHECKSCRIPTS)
 
 JUST_SHELLCHECK_OPTS    = $(addprefix shellcheck-here-,$(subst /,^,$(1)))
 JUST_CHECKBASHISMS_OPTS = $(addprefix checkbashisms-here-,$(subst /,^,$(1)))
@@ -48,4 +49,4 @@ else
 	@echo "skipping checkbashisms of" $(_BTGT) "because checkbashisms is not installed"
 endif
 
-checkbashisms: $(SHELLCHECKSCRIPTS) $(call JUST_CHECKBASHISMS_OPTS,$(SHELLCHECKSCRIPTS))
+checkbashisms: $(CHECKBASHISMSSCRIPTS) $(call JUST_CHECKBASHISMS_OPTS,$(CHECKBASHISMSSCRIPTS))
