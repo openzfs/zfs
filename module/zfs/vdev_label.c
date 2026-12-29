@@ -779,7 +779,12 @@ vdev_config_generate_impl(spa_t *spa, vdev_t *vd, nvlist_t *nv,
 			break;
 
 		case VDEV_AUX_EXTERNAL:
-			aux = "external";
+			/*
+			 * "external" faults the vdev at the next import, so
+			 * only write it for a vdev that is faulted, not for
+			 * one that vdev_fault() degraded instead.
+			 */
+			aux = vd->vdev_faulted ? "external" : "err_exceeded";
 			break;
 		}
 
