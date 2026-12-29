@@ -429,6 +429,166 @@ mount_fs()
 	return 0
 }
 
+# Try one secret against every passphrase slot of an encryption root.
+#
+# $1 = encryption root, $2 = the secret. Without $2 the secret is read from
+# standard input, so a prompter's output can be piped in; the console path
+# passes it as an argument instead, which keeps one prompt to one secret.
+#
+# The enumeration is the only source of slot facts: a slot that is not listed
+# is skipped, never guessed at. -L prompt is required, otherwise a slot with a
+# stored source would read that file instead of the typed secret. A failed
+# attempt is silent, because a wrong secret fails once per slot; the caller
+# reports one failure per prompt.
+try_passphrase_slots()
+{
+	_root="${1}"
+
+	# An empty secret is still a secret, so only a missing argument means
+	# there is one to read; that keeps a blank console entry from turning
+	# into a second read. IFS is cleared so the secret keeps its own leading
+	# and trailing spaces, which load-key would have preserved.
+	if [ ${#} -ge 2 ]
+	then
+		_secret="${2}"
+	else
+		IFS= read -r _secret
+	fi
+
+	_pass_slots="$("${ZFS}" keyslot list -Hp "${_root}" 2>/dev/null |
+	    awk -F'\t' '$2 == 3 { print $1 }')"
+	[ -n "${_pass_slots}" ] || return 1
+
+	for _n in ${_pass_slots}
+	do
+		printf '%s\n' "${_secret}" |
+		    "${ZFS}" load-key -L prompt -S "${_n}" "${_root}" \
+		    2>/dev/null && return 0
+	done
+
+	return 1
+}
+
+# Read one secret from the console with echo disabled.
+#
+# $1 = encryption root, for the prompt. The secret is left in _secret.
+#
+# The passphrase must not be echoed, so a missing stty, or one that cannot turn
+# echo off, refuses to prompt rather than falling back to a read that would
+# echo it.
+#
+# The read runs in a child whose command line carries _zfs_secret. That is the
+# token zfsunlock matches to stop this prompt when the root is unlocked from
+# another console: killing the child ends the read, and the caller sees a
+# failed read and checks keystatus.
+read_secret()
+{
+	if ! command -v stty >/dev/null 2>&1
+	then
+		echo "Cannot read the passphrase for '${1}': stty is missing." >&2
+		return 1
+	fi
+
+	printf 'Encrypted ZFS password for %s: ' "${1}"
+	if ! stty -echo
+	then
+		printf '\n'
+		echo "Cannot disable echo to read the passphrase for '${1}'." >&2
+		return 1
+	fi
+	_secret=$(/bin/sh -c \
+	    'IFS= read -r _zfs_secret && printf %s "${_zfs_secret}"')
+	_read_status="${?}"
+	stty echo
+	printf '\n'
+
+	return "${_read_status}"
+}
+
+# Unlock an encryption root that has key slots beyond the primary one.
+#
+# $1 = encryption root, $2 = the output of `zfs keyslot list -Hp $1`.
+#
+# Slots whose stored source is a file or an URL are tried first, ascending, and
+# then one secret is offered to every passphrase slot. Only the enumeration
+# decides which slots exist and what each one holds; the prompt text is the one
+# this script already uses and never names a slot.
+decrypt_slots()
+{
+	_root="${1}"
+	_slot_list="${2}"
+
+	_stored_slots="$(printf '%s\n' "${_slot_list}" |
+	    awk -F'\t' '$5 ~ /^(file|https?):\/\// { print $1 }')"
+	for _n in ${_stored_slots}
+	do
+		"${ZFS}" load-key -S "${_n}" "${_root}"
+		KEYSTATUS="$(get_fs_value "${_root}" keystatus)"
+		[ "${KEYSTATUS}" = "unavailable" ] || return 0
+	done
+
+	# Only a passphrase slot can use a typed secret.
+	_passphrase_slots="$(printf '%s\n' "${_slot_list}" |
+	    awk -F'\t' '$2 == 3 { print $1 }')"
+
+	# With no passphrase slot there is nothing to prompt for: report success
+	# only if the stored pass above already loaded the key, and never mask a
+	# still-unavailable root as success.
+	if [ -z "${_passphrase_slots}" ]; then
+		KEYSTATUS="$(get_fs_value "${_root}" keystatus)"
+		[ "${KEYSTATUS}" = "unavailable" ] && return 1
+		return 0
+	fi
+
+	if /bin/plymouth --ping 2>/dev/null
+	then
+		echo "plymouth" > /run/zfs_console_askpwd_cmd
+		for _attempt in 1 2 3
+		do
+			plymouth ask-for-password --prompt \
+					 "Encrypted ZFS password for ${_root}" | \
+				try_passphrase_slots "${_root}" && break
+		done
+	elif [ -e /run/systemd/system ]
+	then
+		echo "systemd-ask-password" > /run/zfs_console_askpwd_cmd
+		for _attempt in 1 2 3
+		do
+			systemd-ask-password \
+				--no-tty \
+				"Encrypted ZFS password for ${_root}" | \
+				try_passphrase_slots "${_root}" && break
+		done
+	else
+		# Temporarily setting "printk" to "7" allows the prompt to appear
+		# even when the "quiet" kernel option has been used.
+		#
+		# The token, not a command name, is what zfsunlock matches: the
+		# prompt is this shell blocked in a read, so there is no load-key
+		# process for it to find.
+		echo "_zfs_secret" > /run/zfs_console_askpwd_cmd
+		read -r storeprintk _ < /proc/sys/kernel/printk
+		echo 7 > /proc/sys/kernel/printk
+		for _attempt in 1 2 3
+		do
+			read_secret "${_root}" || break
+			# An unlock from another console may have landed
+			# meanwhile; the key is loaded or it is not.
+			KEYSTATUS="$(get_fs_value "${_root}" keystatus)"
+			[ "${KEYSTATUS}" = "unavailable" ] || break
+			try_passphrase_slots "${_root}" "${_secret}" && break
+		done
+		echo "${storeprintk}" > /proc/sys/kernel/printk
+	fi
+
+	# A failing slot says nothing about the secret: the key is loaded or it is
+	# not.
+	KEYSTATUS="$(get_fs_value "${_root}" keystatus)"
+	[ "${KEYSTATUS}" = "unavailable" ] || return 0
+
+	return 1
+}
+
 # Unlock a ZFS native encrypted filesystem.
 decrypt_fs()
 {
@@ -463,6 +623,25 @@ decrypt_fs()
 					[ "${KEYSTATUS}" = "unavailable" ] || return 0
 				}
 			done
+
+			# A root with key slots beyond the primary one is unlocked by
+			# the enumeration; a root without them keeps the single-slot
+			# path below unchanged, as does one whose userspace cannot
+			# list slots at all.
+			_slot_list="$("${ZFS}" keyslot list -Hp \
+			    "${ENCRYPTIONROOT}" 2>/dev/null)"
+			_extra_slots="$(printf '%s\n' "${_slot_list}" |
+			    awk -F'\t' 'NR > 1 { print "yes"; exit }')"
+			if [ -n "${_extra_slots}" ]
+			then
+				# decrypt_slots reports whether the key ended up
+				# available; return that rather than claiming
+				# success. The mount that follows is the real
+				# gate and this stub has no set -e, but the
+				# status should still be true.
+				decrypt_slots "${ENCRYPTIONROOT}" "${_slot_list}"
+				return $?
+			fi
 
 			# Do not prompt if key is stored noninteractively,
 			if [ "${KEYLOCATION}" != "prompt" ]

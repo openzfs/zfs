@@ -55,6 +55,37 @@ ask_for_password() {
     return "$ret"
 }
 
+# unlock_root_with_stdin ROOT
+#   Reads one secret and tries it against the root's passphrase slots. This is
+#   ask_for_password's command: plymouth pipes the secret in, while on the
+#   console path standard input is the tty, where echo is turned off around
+#   the read.
+unlock_root_with_stdin() {
+    _root="${1}"
+    _tty=no
+    if [ -t 0 ]; then
+        # Refuse to read rather than echo the passphrase if echo cannot be
+        # turned off (stty missing, or unable to change the tty).
+        if ! command -v stty >/dev/null 2>&1 || ! stty -echo; then
+            printf "Cannot disable echo to read the passphrase for %s.\n" \
+                "${_root}" >&2
+            return 1
+        fi
+        _tty=yes
+    fi
+    IFS= read -r _secret
+    _ret=$?
+    if [ "${_tty}" = yes ]; then
+        stty echo
+        printf '\n' >&2
+    fi
+    [ "${_ret}" -eq 0 ] || return 1
+    try_passphrase_slots "${_root}" "${_secret}"
+    # Success is keystatus, not the exit status alone.
+    [ "$(zfs get -Ho value keystatus "${_root}")" = "unavailable" ] && return 1
+    return 0
+}
+
 
 # Delay until all required block devices are present.
 modprobe zfs 2>/dev/null
@@ -102,10 +133,26 @@ if [ "$(zpool get -Ho value feature@encryption "${ZFS_POOL}")" = 'active' ]; the
 		# if the key needs to be loaded
 		if [ "$KEYSTATUS" = "unavailable" ]; then
 			# decrypt them
-			ask_for_password \
-				5 \
-				"Encrypted ZFS password for ${ENCRYPTIONROOT}: " \
-				"zfs load-key '${ENCRYPTIONROOT}'"
+			# A slotted root is unlocked from its stored locations
+			# first and is only prompted if it has a passphrase slot;
+			# one without extra slots keeps the single load-key it
+			# always ran.
+			SLOTS="$(zfs keyslot list -Hp "${ENCRYPTIONROOT}" 2>/dev/null)" || SLOTS=""
+			if [ -n "$(printf '%s\n' "${SLOTS}" | awk -F"${TAB}" 'NR > 1 { print "yes"; exit }')" ]; then
+				if ! try_stored_slots "${ENCRYPTIONROOT}" "${SLOTS}"; then
+					if [ -n "$(printf '%s\n' "${SLOTS}" | awk -F"${TAB}" '$2 == 3 { print "yes"; exit }')" ]; then
+						ask_for_password \
+							5 \
+							"Encrypted ZFS password for ${ENCRYPTIONROOT}: " \
+							"unlock_root_with_stdin '${ENCRYPTIONROOT}'"
+					fi
+				fi
+			else
+				ask_for_password \
+					5 \
+					"Encrypted ZFS password for ${ENCRYPTIONROOT}: " \
+					"zfs load-key '${ENCRYPTIONROOT}'"
+			fi
 		fi
 	fi
 fi

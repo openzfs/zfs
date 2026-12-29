@@ -21,7 +21,7 @@
 .\" Copyright 2019 Joyent, Inc.
 .\" Copyright 2026 Oxide Computer Company
 .\"
-.Dd January 30, 2026
+.Dd November 23, 2026
 .Dt ZFS-LOAD-KEY 8
 .Os
 .
@@ -33,6 +33,7 @@
 .Cm load-key
 .Op Fl nr
 .Op Fl L Ar keylocation
+.Op Fl S Ar slot
 .Fl a Ns | Ns Ar filesystem
 .Nm zfs
 .Cm unload-key
@@ -59,6 +60,7 @@
 .Cm load-key
 .Op Fl nr
 .Op Fl L Ar keylocation
+.Op Fl S Ar slot
 .Fl a Ns | Ns Ar filesystem
 .Xc
 Load the key for
@@ -71,6 +73,9 @@ The key will be expected in the format specified by the
 and location specified by the
 .Sy keylocation
 property.
+Selecting another key slot with
+.Fl S
+uses that slot's own parameters and source instead; see below.
 Note that if the
 .Sy keylocation
 is set to
@@ -119,6 +124,50 @@ or
 .Ar keylocation
 may only be given as
 .Sy prompt .
+.It Fl S Ar slot
+Load the key from the given key slot.
+The default is slot 1, the primary slot, so existing command lines keep
+their meaning.
+Slots other than the first require the
+.Sy keyslots
+pool feature.
+The source is taken from
+.Fl L
+when given; otherwise slot 1 reads the
+.Sy keylocation
+property and any other slot reads the corresponding
+.Sy keylocation_ Ns Ar slot
+property, failing with a request to use
+.Fl L
+if no usable source is stored.
+Combined with
+.Fl n
+this verifies the slot's key without loading it.
+When used with either
+.Fl r
+or
+.Fl a ,
+the slot is opened on every encryption root visited, each from its own
+source and with its own secret, so a recursive run prompts once per root.
+A root that has no such slot counts as a failure, as a root whose key
+cannot be loaded does.
+A slot's secret can be replaced in place, without removing the slot, with
+.Nm zfs Cm keyslot Cm rewrap Fl S Ar slot
+.Pq see Xr zfs-keyslot 8 .
+.Pp
+Loading a slot that does not exist fails with
+.Dv ENOENT ,
+an incorrect key for an existing slot fails with
+.Dv EACCES ,
+an existing slot without a stored source fails with
+.Dv EINVAL ,
+and a slot whose encryption suite this system does not support fails with
+.Dv ZFS_ERR_CRYPTO_NOTSUP .
+Only
+.Cm load-key
+accepts this option;
+.Cm unload-key
+does not take it.
 .El
 .It Xo
 .Nm zfs
@@ -173,6 +222,16 @@ Alternatively, the
 flag may be provided to cause an encryption root to inherit the parent's key
 instead.
 .Pp
+Changing the key on an encryption root that holds extra key slots
+.Pq n >= 2
+is refused, including with
+.Fl i ,
+because each slot wraps the encryption root's wrapping key and replacing that
+key would make every slot unusable.
+Remove the extra slots first with
+.Nm zfs Cm keyslot Cm remove Fl S Ar n
+.Pq see Xr zfs-keyslot 8 .
+.Pp
 If the user's key is compromised,
 .Nm zfs Cm change-key
 does not necessarily protect existing or newly-written data from attack.
@@ -184,6 +243,10 @@ Currently,
 .Nm zfs Cm change-key
 does not overwrite the previous wrapped master key on disk, so it is
 accessible via forensic analysis for an indeterminate length of time.
+A key that belongs to one of the extra slots is replaced with
+.Nm zfs Cm keyslot Cm rewrap Fl S Ar n
+instead, which leaves the root's wrapping key and the other slots untouched
+.Pq see Xr zfs-keyslot 8 .
 .Pp
 In the event of a master key compromise, ideally the drives should be securely
 erased to remove all the old data (which is readable using the compromised
@@ -199,6 +262,9 @@ if supported by your hardware, otherwise
 Ensures the key is loaded before attempting to change the key.
 This is effectively equivalent to running
 .Nm zfs Cm load-key Ar filesystem ; Nm zfs Cm change-key Ar filesystem
+in sequence, except that the slot check described above runs before the load,
+so an encryption root that holds extra key slots is refused without prompting
+for the old key.
 .It Fl o Ar property Ns = Ns Ar value
 Allows the user to set encryption key properties
 .Pq Sy keyformat , keylocation , No and Sy pbkdf2iters
