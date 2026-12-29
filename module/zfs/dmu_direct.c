@@ -22,13 +22,15 @@
 
 static abd_t *
 make_abd_for_dbuf(dmu_buf_impl_t *db, abd_t *data, uint64_t offset,
-    uint64_t size)
+    uint64_t size, uint64_t blksz)
 {
 	size_t buf_size = db->db.db_size;
+	size_t post_size = blksz - buf_size;
 	abd_t *pre_buf = NULL, *post_buf = NULL, *mbuf = NULL;
 	size_t buf_off = 0;
 
 	ASSERT(MUTEX_HELD(&db->db_mtx));
+	ASSERT3U(blksz, >=, db->db.db_size);
 
 	if (offset > db->db.db_offset) {
 		size_t pre_size = offset - db->db.db_offset;
@@ -41,10 +43,11 @@ make_abd_for_dbuf(dmu_buf_impl_t *db, abd_t *data, uint64_t offset,
 	}
 
 	if (size < buf_size) {
-		size_t post_size = buf_size - size;
-		post_buf = abd_alloc_for_io(post_size, B_TRUE);
-		buf_size -= post_size;
+		post_size += buf_size - size;
+		buf_size = size;
 	}
+	if (post_size > 0)
+		post_buf = abd_alloc_for_io(post_size, B_TRUE);
 
 	ASSERT3U(buf_size, >, 0);
 	abd_t *buf = abd_get_offset_size(data, buf_off, buf_size);
@@ -337,7 +340,14 @@ dmu_read_abd(dnode_t *dn, uint64_t offset, uint64_t size,
 			continue;
 		}
 
-		mbuf = make_abd_for_dbuf(db, data, offset, size);
+		/*
+		 * receive_write_embedded() used to store blocks larger than
+		 * the block size of the object.  Read the whole block, but
+		 * only return the first db_size bytes.
+		 */
+		uint64_t blksz = MAX(BP_GET_LSIZE(bp), db->db.db_size);
+
+		mbuf = make_abd_for_dbuf(db, data, offset, size, blksz);
 		ASSERT3P(mbuf, !=, NULL);
 
 		/*
@@ -351,7 +361,7 @@ dmu_read_abd(dnode_t *dn, uint64_t offset, uint64_t size,
 		 * dbuf could be freed in dbuf_write_done() resulting in garbage
 		 * being set for the zio BP.
 		 */
-		zio_t *cio = zio_read(rio, spa, bp, mbuf, db->db.db_size,
+		zio_t *cio = zio_read(rio, spa, bp, mbuf, blksz,
 		    dmu_read_abd_done, NULL, ZIO_PRIORITY_SYNC_READ,
 		    ZIO_FLAG_CANFAIL | ZIO_FLAG_DIO_READ, &zb);
 		mutex_exit(&db->db_mtx);
