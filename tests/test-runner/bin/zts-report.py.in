@@ -170,8 +170,6 @@ else:
 known = {
     'casenorm/mixed_none_lookup_ci': ['FAIL', 7633],
     'casenorm/mixed_formd_lookup_ci': ['FAIL', 7633],
-    'cli_user/misc/zfs_share_001_neg': ['SKIP', na_reason],
-    'cli_user/misc/zfs_unshare_001_neg': ['SKIP', na_reason],
     'privilege/setup': ['SKIP', na_reason],
     'rootpool/setup': ['SKIP', na_reason],
     'rsend/rsend_008_pos': ['SKIP', 6066],
@@ -182,6 +180,8 @@ if sys.platform.startswith('freebsd'):
         'cli_root/zfs_receive/receive-o-x_props_override':
             ['FAIL', known_reason],
         'zoned_uid/setup': ['SKIP', na_reason],
+        'cli_user/misc/zfs_share_001_neg': ['SKIP', na_reason],
+        'cli_user/misc/zfs_unshare_001_neg': ['SKIP', na_reason],
         'cli_root/zfs_unshare/zfs_unshare_008_pos': ['SKIP', na_reason],
         'cp_files/cp_files_002_pos': ['SKIP', na_reason],
         'link_count/link_count_001': ['SKIP', na_reason],
