@@ -518,6 +518,7 @@ struct zio {
 	void		*io_private;
 	int64_t		io_prev_space_delta;	/* DMU private */
 	blkptr_t	io_bp_orig;
+	blkptr_t	*io_bp_failed;	/* reexecuted write: failed blocks */
 	/* io_lsize != io_orig_size iff this is a raw write */
 	uint64_t	io_lsize;
 
