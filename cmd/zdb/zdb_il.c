@@ -165,7 +165,32 @@ zil_prt_rec_write(zilog_t *zilog, int txtype, const void *arg)
 	if (txtype == TX_WRITE2 || verbose < 4)
 		return;
 
-	if (lr->lr_common.lrc_reclen == sizeof (lr_write_t)) {
+	/*
+	 * The data shown must be in the record or its block: replay refuses
+	 * a record whose length doesn't fit (zil_replay_write_valid()).
+	 */
+	uint64_t reclen = lr->lr_common.lrc_reclen;
+	uint64_t room = 0;
+	if (reclen == sizeof (lr_write_t) && !BP_IS_HOLE(bp) &&
+	    BP_GET_LSIZE(bp) > SPA_MAXBLOCKSIZE) {
+		(void) printf("%s<bad blkptr, LSIZE 0x%llx>\n", tab_prefix,
+		    (u_longlong_t)BP_GET_LSIZE(bp));
+		return;
+	}
+	if (reclen > sizeof (lr_write_t))
+		room = reclen - sizeof (lr_write_t);
+	else if (reclen == sizeof (lr_write_t) && !BP_IS_HOLE(bp))
+		room = BP_GET_LSIZE(bp) - lr->lr_offset % BP_GET_LSIZE(bp);
+	else if (reclen == sizeof (lr_write_t))
+		room = SPA_MAXBLOCKSIZE;
+	if (lr->lr_length > room) {
+		(void) printf("%s<bad length 0x%llx, record or block holds "
+		    "0x%llx>\n", tab_prefix, (u_longlong_t)lr->lr_length,
+		    (u_longlong_t)room);
+		return;
+	}
+
+	if (reclen == sizeof (lr_write_t)) {
 		(void) printf("%shas blkptr, %s\n", tab_prefix,
 		    !BP_IS_HOLE(bp) && BP_GET_BIRTH(bp) >=
 		    spa_min_claim_txg(zilog->zl_spa) ?
@@ -202,6 +227,8 @@ zil_prt_rec_write(zilog_t *zilog, int txtype, const void *arg)
 			return;
 
 		/* data is stored after the end of the lr_write record */
+		if (lr->lr_length == 0)
+			return;
 		data = abd_alloc(lr->lr_length, B_FALSE);
 		abd_copy_from_buf(data, &lr->lr_data[0], lr->lr_length);
 	}

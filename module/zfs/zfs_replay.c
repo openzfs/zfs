@@ -278,6 +278,45 @@ zfs_replay_swap_attrs(lr_attr_t *lrattr)
 }
 
 /*
+ * Replay takes the lengths of a record's parts from the log as they are.
+ * A damaged length must not make replay read past the record, or copy
+ * more than fits: check each part against the room the record has left
+ * (ROOM), with the record header already in native byte order.
+ *
+ * An xvattr has lr_attr_masksize bitmap words, which are copied into an
+ * xvattr_t holding XVA_MAPSIZE, and the attributes after them.  If the
+ * record is byteswapped, the xvattr isn't yet.  Return its length, or 0.
+ */
+static size_t
+zfs_replay_xvattr_len(const lr_attr_t *lrattr, uint64_t room,
+    boolean_t byteswap)
+{
+	uint32_t masksize;
+
+	if (room < sizeof (*lrattr))
+		return (0);
+	masksize = lrattr->lr_attr_masksize;
+	if (byteswap)
+		masksize = BSWAP_32(masksize);
+	if (masksize == 0 || masksize > XVA_MAPSIZE ||
+	    ZIL_XVAT_SIZE(masksize) > room)
+		return (0);
+	return (ZIL_XVAT_SIZE(masksize));
+}
+
+/*
+ * An ACL's ACEs (lr_acl_bytes, padded) and the FUIDs after them must fit.
+ */
+static boolean_t
+zfs_replay_acl_fits(uint64_t room, uint64_t acl_bytes, uint64_t fuidcnt)
+{
+	if (acl_bytes > room || ZIL_ACE_LENGTH(acl_bytes) > room)
+		return (B_FALSE);
+	return (fuidcnt <=
+	    (room - ZIL_ACE_LENGTH(acl_bytes)) / sizeof (uint64_t));
+}
+
+/*
  * Replay file create with optional ACL, xvattr information as well
  * as option FUID information.
  */
@@ -302,11 +341,25 @@ zfs_replay_create_acl(void *arg1, void *arg2, boolean_t byteswap)
 	uint64_t dnodesize;
 	int error;
 
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lracl));
-
 	txtype = (lr->lr_common.lrc_txtype & ~TX_CI);
-	if (byteswap) {
+	if (byteswap)
 		byteswap_uint64_array(lracl, sizeof (*lracl));
+
+	if (lr->lr_common.lrc_reclen < sizeof (*lracl))
+		return (SET_ERROR(EINVAL));
+	uint64_t room = lr->lr_common.lrc_reclen - sizeof (*lracl);
+	if (txtype == TX_CREATE_ACL_ATTR || txtype == TX_MKDIR_ACL_ATTR) {
+		xvatlen = zfs_replay_xvattr_len(
+		    (lr_attr_t *)&lracl->lr_data[0], room, byteswap);
+		if (xvatlen == 0)
+			return (SET_ERROR(EINVAL));
+	}
+	if (!zfs_replay_acl_fits(room - xvatlen, lracl->lr_acl_bytes,
+	    lracl->lr_fuidcnt))
+		return (SET_ERROR(EINVAL));
+	xvatlen = 0;
+
+	if (byteswap) {
 		if (txtype == TX_CREATE_ACL_ATTR ||
 		    txtype == TX_MKDIR_ACL_ATTR) {
 			lrattr = (lr_attr_t *)&lracl->lr_data[0];
@@ -453,14 +506,20 @@ zfs_replay_create(void *arg1, void *arg2, boolean_t byteswap)
 	uint64_t dnodesize;
 	int error;
 
-	ASSERT3U(lr->lr_common.lrc_reclen, >, sizeof (*lr));
-
 	txtype = (lr->lr_common.lrc_txtype & ~TX_CI);
-	if (byteswap) {
+	if (byteswap)
 		byteswap_uint64_array(lrc, sizeof (*lrc));
-		if (txtype == TX_CREATE_ATTR || txtype == TX_MKDIR_ATTR)
-			zfs_replay_swap_attrs((lr_attr_t *)&lrc->lr_data[0]);
-	}
+
+	if (lr->lr_common.lrc_reclen <= sizeof (*lrc))
+		return (SET_ERROR(EINVAL));
+	if ((txtype == TX_CREATE_ATTR || txtype == TX_MKDIR_ATTR) &&
+	    zfs_replay_xvattr_len((lr_attr_t *)&lrc->lr_data[0],
+	    lr->lr_common.lrc_reclen - sizeof (*lrc), byteswap) == 0)
+		return (SET_ERROR(EINVAL));
+
+	if (byteswap &&
+	    (txtype == TX_CREATE_ATTR || txtype == TX_MKDIR_ATTR))
+		zfs_replay_swap_attrs((lr_attr_t *)&lrc->lr_data[0]);
 
 
 	if ((error = zfs_zget(zfsvfs, lr->lr_doid, &dzp)) != 0)
@@ -962,16 +1021,20 @@ zfs_replay_setattr(void *arg1, void *arg2, boolean_t byteswap)
 	int error;
 	void *start;
 
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr));
-
 	xva_init(&xva);
-	if (byteswap) {
+	if (byteswap)
 		byteswap_uint64_array(lr, sizeof (*lr));
 
-		if ((lr->lr_mask & ATTR_XVATTR) &&
-		    zfsvfs->z_version >= ZPL_VERSION_INITIAL)
-			zfs_replay_swap_attrs((lr_attr_t *)&lr->lr_data[0]);
-	}
+	if (lr->lr_common.lrc_reclen < sizeof (*lr))
+		return (SET_ERROR(EINVAL));
+	if ((lr->lr_mask & ATTR_XVATTR) &&
+	    zfs_replay_xvattr_len((lr_attr_t *)&lr->lr_data[0],
+	    lr->lr_common.lrc_reclen - sizeof (*lr), byteswap) == 0)
+		return (SET_ERROR(EINVAL));
+
+	if (byteswap && (lr->lr_mask & ATTR_XVATTR) &&
+	    zfsvfs->z_version >= ZPL_VERSION_INITIAL)
+		zfs_replay_swap_attrs((lr_attr_t *)&lr->lr_data[0]);
 
 	if ((error = zfs_zget(zfsvfs, lr->lr_foid, &zp)) != 0)
 		return (error);
@@ -1022,13 +1085,18 @@ zfs_replay_setsaxattr(void *arg1, void *arg2, boolean_t byteswap)
 	size_t size;
 	int error = 0;
 
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr));
-	ASSERT3U(lr->lr_common.lrc_reclen, >, sizeof (*lr) + lr->lr_size);
-
 	ASSERT(spa_feature_is_active(zfsvfs->z_os->os_spa,
 	    SPA_FEATURE_ZILSAXATTR));
 	if (byteswap)
 		byteswap_uint64_array(lr, sizeof (*lr));
+
+	/* The name, its NUL and lr_size bytes of value must fit. */
+	if (lr->lr_common.lrc_reclen <= sizeof (*lr))
+		return (SET_ERROR(EINVAL));
+	size = lr->lr_common.lrc_reclen - sizeof (*lr);
+	size -= strnlen((char *)&lr->lr_data[0], size);
+	if (size == 0 || lr->lr_size > size - 1)
+		return (SET_ERROR(EINVAL));
 
 	if ((error = zfs_zget(zfsvfs, lr->lr_foid, &zp)) != 0)
 		return (error);
@@ -1102,14 +1170,16 @@ zfs_replay_acl_v0(void *arg1, void *arg2, boolean_t byteswap)
 	znode_t *zp;
 	int error;
 
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr));
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr) +
-	    sizeof (ace_t) * lr->lr_aclcnt);
-
-	if (byteswap) {
+	if (byteswap)
 		byteswap_uint64_array(lr, sizeof (*lr));
+
+	if (lr->lr_common.lrc_reclen < sizeof (*lr) ||
+	    lr->lr_aclcnt > (lr->lr_common.lrc_reclen - sizeof (*lr)) /
+	    sizeof (ace_t))
+		return (SET_ERROR(EINVAL));
+
+	if (byteswap)
 		zfs_oldace_byteswap(ace, lr->lr_aclcnt);
-	}
 
 	if ((error = zfs_zget(zfsvfs, lr->lr_foid, &zp)) != 0)
 		return (error);
@@ -1151,11 +1221,15 @@ zfs_replay_acl(void *arg1, void *arg2, boolean_t byteswap)
 	znode_t *zp;
 	int error;
 
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr));
-	ASSERT3U(lr->lr_common.lrc_reclen, >=, sizeof (*lr) + lr->lr_acl_bytes);
+	if (byteswap)
+		byteswap_uint64_array(lr, sizeof (*lr));
+
+	if (lr->lr_common.lrc_reclen < sizeof (*lr) ||
+	    !zfs_replay_acl_fits(lr->lr_common.lrc_reclen - sizeof (*lr),
+	    lr->lr_acl_bytes, lr->lr_fuidcnt))
+		return (SET_ERROR(EINVAL));
 
 	if (byteswap) {
-		byteswap_uint64_array(lr, sizeof (*lr));
 		zfs_ace_byteswap(ace, lr->lr_acl_bytes, B_FALSE);
 		if (lr->lr_fuidcnt) {
 			byteswap_uint64_array(&lr->lr_data[
