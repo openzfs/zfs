@@ -86,11 +86,16 @@ done
 log_must zfs create $TESTPOOL/$TESTFS/renameme
 
 
-if is_global_zone && ! is_linux
+if is_global_zone
 then
 	# create a filesystem we can share
 	log_must zfs create $TESTPOOL/$TESTFS/unshared
-	log_must zfs set sharenfs=off $TESTPOOL/$TESTFS/unshared
+	if is_linux; then
+		# Enable NFS sharing without exporting the dataset.
+		log_must zfs set -u sharenfs=on $TESTPOOL/$TESTFS/unshared
+	else
+		log_must zfs set sharenfs=off $TESTPOOL/$TESTFS/unshared
+	fi
 
 	# create a filesystem that we can unshare
 	log_must zfs create $TESTPOOL/$TESTFS/shared
