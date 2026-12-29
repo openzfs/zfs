@@ -253,6 +253,7 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 			goto out;
 		}
 		length_needed = ciphertext->cd_length - aes_ctx.ac_tag_len;
+		aes_ctx.acu.acu_gcm.gcm_ct_len = length_needed;
 		break;
 	default:
 		__builtin_unreachable();
@@ -263,16 +264,6 @@ aes_decrypt_atomic(crypto_mechanism_t *mechanism,
 		plaintext->cd_length = length_needed;
 		ret = CRYPTO_BUFFER_TOO_SMALL;
 		goto out;
-	}
-
-	if (mechanism->cm_type == AES_GCM_MECH_INFO_TYPE) {
-		gcm_ctx_t *gcm = (gcm_ctx_t *)&aes_ctx;
-		gcm->gcm_pt_buf = vmem_alloc(ciphertext->cd_length, KM_SLEEP);
-		if (gcm->gcm_pt_buf == NULL) {
-			ret = CRYPTO_HOST_MEMORY;
-			goto out;
-		}
-		gcm->gcm_pt_buf_len = ciphertext->cd_length;
 	}
 
 	saved_offset = plaintext->cd_offset;
@@ -449,7 +440,7 @@ aes_common_init_ctx(aes_ctx_t *aes_ctx, crypto_spi_ctx_template_t *template,
 	switch (mechanism->cm_type) {
 	case AES_CCM_MECH_INFO_TYPE:
 		rv = ccm_init_ctx((ccm_ctx_t *)aes_ctx, mechanism->cm_param,
-		    kmflag, is_encrypt_init, AES_BLOCK_LEN, aes_encrypt_block,
+		    is_encrypt_init, AES_BLOCK_LEN, aes_encrypt_block,
 		    aes_xor_block);
 		break;
 	case AES_GCM_MECH_INFO_TYPE:

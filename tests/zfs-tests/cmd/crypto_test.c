@@ -821,9 +821,14 @@ decrypt_one(crypto_mechanism_t *mech,
 		memcpy(out + out_first, scattered + out_first + sizeof (guard),
 		    outlen - out_first);
 	}
+	/*
+	 * A failed decryption leaves a scattered output untouched. It may
+	 * have written to a contiguous one, and has zeroed it in that case.
+	 */
 	if (rv != CRYPTO_SUCCESS)
 		for (size_t n = 0; n < outlen; n++)
-			VERIFY3U(out[n], ==, 0xa5);
+			if (format == CRYPTO_DATA_UIO || out[n] != 0)
+				VERIFY3U(out[n], ==, 0xa5);
 
 	return (rv);
 }
