@@ -51,6 +51,18 @@
 .Op Fl s
 .Ar pool Ns | Ns Ar id
 .Op Ar newpool
+.Nm zpool
+.Cm import
+.Op Fl DMN
+.Op Fl -rewind-to-checkpoint
+.Op Fl d Ar dir Ns | Ns Ar device
+.Op Fl o Ar mntopts
+.Oo Fl o Ar property Ns = Ns Ar value Oc Ns …
+.Op Fl R Ar root
+.Op Fl s
+.Fl b
+.Ar pool Ns | Ns Ar id
+.Oo Ar pool Ns | Ns Ar id Oc Ns …
 .
 .Sh DESCRIPTION
 .Bl -tag -width Ds
@@ -412,6 +424,24 @@ Will also set
 .Fl o Sy cachefile Ns = Ns Sy none
 when not explicitly specified.
 .El
+.It Xo
+.Nm zpool
+.Cm import
+.Op Fl DMN
+.Op Fl -rewind-to-checkpoint
+.Op Fl d Ar dir Ns | Ns Ar device
+.Op Fl o Ar mntopts
+.Oo Fl o Ar property Ns = Ns Ar value Oc Ns …
+.Op Fl R Ar root
+.Op Fl s
+.Fl b
+.Ar pool Ns | Ns Ar id
+.Oo Ar pool Ns | Ns Ar id Oc Ns …
+.Xc
+Imports multiple pools in parallel by name or GUID.
+If any pool specified is already imported, the entire command aborts with an
+error.
+Most other options are allowed where they make sense.
 .El
 .
 .Sh EXAMPLES
