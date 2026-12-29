@@ -126,6 +126,8 @@ Compression can be turned on by running:
 .Nm zfs Cm set Sy compression Ns = Ns Sy on Ar dataset .
 The default value is
 .Sy off .
+This property can also be referred to by its shortened column name,
+.Sy ratio .
 .It Sy createtxg
 The transaction group (txg) in which the dataset was created.
 Bookmarks have the same
@@ -178,12 +180,16 @@ See the
 section of
 .Xr zfs-load-key 8
 for details.
+This property can also be referred to by its shortened column name,
+.Sy encroot .
 .It Sy filesystem_count
 The total number of filesystems and volumes that exist under this location in
 the dataset tree.
 This value is only available when a
 .Sy filesystem_limit
 has been set somewhere in the tree under which the dataset resides.
+This property can also be referred to by its shortened column name,
+.Sy fscount .
 .It Sy keystatus
 Indicates if an encryption key is currently loaded into ZFS.
 The possible values are
@@ -307,12 +313,16 @@ this opaque token can be provided to
 .Nm zfs Cm send Fl t
 to resume and complete the
 .Nm zfs Cm receive .
+This property can also be referred to by its shortened column name,
+.Sy resumetok .
 .It Sy redact_snaps
 For bookmarks, this is the list of snapshot GUIDs the bookmark contains a
 redaction
 list for.
 For snapshots, this is the list of snapshot GUIDs the snapshot is redacted with
 respect to.
+This property can also be referred to by its shortened column name,
+.Sy rsnaps .
 .It Sy referenced
 The amount of data that is accessible by this dataset, which may or may not be
 shared with other datasets in the pool.
@@ -329,12 +339,16 @@ space of this dataset, expressed as a multiplier.
 See also the
 .Sy compressratio
 property.
+This property can also be referred to by its shortened column name,
+.Sy refratio .
 .It Sy snapshot_count
 The total number of snapshots that exist under this location in the dataset
 tree.
 This value is only available when a
 .Sy snapshot_limit
 has been set somewhere in the tree under which the dataset resides.
+This property can also be referred to by its shortened column name,
+.Sy sscount .
 .It Sy type
 The type of dataset:
 .Sy filesystem ,
@@ -401,6 +415,8 @@ pools.
 .It Sy usedbychildren
 The amount of space used by children of this dataset, which would be freed if
 all the dataset's children were destroyed.
+This property can also be referred to by its shortened column name,
+.Sy usedchild .
 .It Sy usedbydataset
 The amount of space used by this dataset itself, which would be freed if the
 dataset were destroyed
@@ -408,12 +424,16 @@ dataset were destroyed
 .Sy refreservation
 and destroying any necessary snapshots or descendants
 .Pc .
+This property can also be referred to by its shortened column name,
+.Sy usedds .
 .It Sy usedbyrefreservation
 The amount of space used by a
 .Sy refreservation
 set on this dataset, which would be freed if the
 .Sy refreservation
 was removed.
+This property can also be referred to by its shortened column name,
+.Sy usedrefreserv .
 .It Sy usedbysnapshots
 The amount of space consumed by snapshots of this dataset.
 In particular, it is the amount of space that would be freed if all of this
@@ -421,6 +441,8 @@ dataset's snapshots were destroyed.
 Note that this is not simply the sum of the snapshots'
 .Sy used
 properties because space can be shared by multiple snapshots.
+This property can also be referred to by its shortened column name,
+.Sy usedsnap .
 .It Sy userused Ns @ Ns Ar user
 The amount of space consumed by the specified user in this dataset.
 Space is charged to the owner of each file, as displayed by
@@ -1347,6 +1369,8 @@ Please note that this property will be overridden by
 .Sy zvol_request_sync
 module parameter.
 This property is only applicable to Linux.
+This property can also be referred to by its shortened column name,
+.Sy volthread .
 .It Sy filesystem_limit Ns = Ns Ar count Ns | Ns Sy none
 Limits the number of filesystems and volumes that can exist under this point in
 the dataset tree.
@@ -1364,6 +1388,8 @@ This feature must be enabled to be used
 .Po see
 .Xr zpool-features 7
 .Pc .
+This property can also be referred to by its shortened column name,
+.Sy fslimit .
 .It Sy special_small_blocks Ns = Ns Ar size
 This value represents the threshold block size for including small file
 or zvol blocks into the special allocation class.
@@ -1491,6 +1517,8 @@ This feature must be enabled to be used
 .Po see
 .Xr zpool-features 7
 .Pc .
+This property can also be referred to by its shortened column name,
+.Sy sslimit .
 .It Sy userquota@ Ns Ar user Ns = Ns Ar size Ns | Ns Sy none
 Limits the amount of space consumed by the specified user.
 User space consumption is identified by the
@@ -1749,6 +1777,8 @@ If a single on-disk block is corrupt, an entire dataset can be lost.
 .Pp
 The default value is
 .Sy all .
+This property can also be referred to by its shortened column name,
+.Sy redund_md .
 .It Sy refquota Ns = Ns Ar size Ns | Ns Sy none
 Limits the amount of space a dataset can consume.
 This property enforces a hard limit on the amount of space used.
@@ -2343,6 +2373,8 @@ mixed behavior is limited to the SMB server product.
 For more information about the
 .Sy mixed
 value behavior, see the "ZFS Administration Guide".
+This property can also be referred to by its shortened column name,
+.Sy case .
 .It Xo
 .Sy normalization Ns = Ns Sy none Ns | Ns Sy formC Ns | Ns
 .Sy formD Ns | Ns Sy formKC Ns | Ns Sy formKD
