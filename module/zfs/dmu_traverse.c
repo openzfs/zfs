@@ -227,6 +227,7 @@ traverse_visitbp(traverse_data_t *td, const dnode_phys_t *dnp,
     const blkptr_t *bp, const zbookmark_phys_t *zb)
 {
 	int err = 0;
+	boolean_t children_done = B_FALSE;
 	arc_buf_t *buf = NULL;
 	prefetch_data_t *pd = td->td_pfd;
 
@@ -234,6 +235,13 @@ traverse_visitbp(traverse_data_t *td, const dnode_phys_t *dnp,
 	case RESUME_SKIP_ALL:
 		return (0);
 	case RESUME_SKIP_CHILDREN:
+		/*
+		 * After a read error, the resume point is a block that we
+		 * haven't visited, and which can be too old to be visited.
+		 */
+		if (BP_GET_LOGICAL_BIRTH(bp) != 0 &&
+		    get_birth_time(td, bp) <= td->td_min_txg)
+			return (0);
 		goto post;
 	case RESUME_SKIP_NONE:
 		break;
@@ -458,8 +466,10 @@ traverse_visitbp(traverse_data_t *td, const dnode_phys_t *dnp,
 		arc_buf_destroy(buf, &buf);
 
 post:
-	if (err == 0 && (td->td_flags & TRAVERSE_POST))
+	if (err == 0 && (td->td_flags & TRAVERSE_POST)) {
+		children_done = B_TRUE;
 		err = td->td_func(td->td_spa, NULL, bp, zb, dnp, td->td_arg);
+	}
 
 	if ((td->td_flags & TRAVERSE_HARD) && (err == EIO || err == ECKSUM)) {
 		/*
@@ -473,6 +483,16 @@ post:
 	 * If we are stopping here, set td_resume.
 	 */
 	if (td->td_resume != NULL && err != 0 && !td->td_paused) {
+		td->td_paused = B_TRUE;
+		/*
+		 * If we can't read a block above the old resume point, keep
+		 * that point, since the blocks before it have already been
+		 * visited.  It has no objset until we stop for the first time.
+		 */
+		if (!children_done &&
+		    td->td_resume->zb_objset == zb->zb_objset &&
+		    !zbookmark_subtree_tbd(dnp, zb, td->td_resume))
+			return (err);
 		td->td_resume->zb_objset = zb->zb_objset;
 		td->td_resume->zb_object = zb->zb_object;
 		td->td_resume->zb_level = 0;
@@ -491,7 +511,17 @@ post:
 			td->td_resume->zb_blkid <<= zb->zb_level *
 			    (dnp->dn_indblkshift - SPA_BLKPTRSHIFT);
 		}
-		td->td_paused = B_TRUE;
+		/*
+		 * Resuming from a dnode block skips its dnodes, see
+		 * resume_skip_check().  If they haven't been visited, resume
+		 * from the first one.  Object 0 is never allocated, and has
+		 * the same bookmark as the first dnode block.
+		 */
+		if (!children_done && zb->zb_object == DMU_META_DNODE_OBJECT) {
+			td->td_resume->zb_object = MAX(1,
+			    td->td_resume->zb_blkid * DNODES_PER_BLOCK);
+			td->td_resume->zb_blkid = 0;
+		}
 	}
 
 	return (err);
