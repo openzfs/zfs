@@ -4850,6 +4850,42 @@ recv_skip_begin(libzfs_handle_t *hdl, int infd, dmu_replay_record_t *drr,
 	return (err);
 }
 
+static int
+recv_snap_in_stream_cb(zfs_handle_t *zhp, void *arg)
+{
+	int found = fsavl_find(arg, zhp->zfs_dmustats.dds_guid, NULL) != NULL;
+
+	zfs_close(zhp);
+	return (found);
+}
+
+/*
+ * An incremental 'zfs receive -F' of a replication stream first destroys
+ * the datasets that have none of the stream's snapshots, see
+ * recv_incremental_replication().  A dry run leaves them alone, but must
+ * not take one of them for the destination of a new dataset.
+ */
+static boolean_t
+recv_dryrun_destroys(libzfs_handle_t *hdl, const char *name,
+    const recvflags_t *flags, nvlist_t *stream_nv, avl_tree_t *stream_avl)
+{
+	zfs_handle_t *zhp;
+	int found;
+
+	if (!flags->dryrun || !flags->force || stream_avl == NULL ||
+	    !nvlist_exists(stream_nv, "fromsnap") ||
+	    nvlist_exists(stream_nv, "not_recursive") ||
+	    !zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET))
+		return (B_FALSE);
+	zhp = zfs_open(hdl, name, ZFS_TYPE_DATASET);
+	if (zhp == NULL)
+		return (B_FALSE);
+	found = zfs_iter_snapshots_v2(zhp, 0, recv_snap_in_stream_cb,
+	    stream_avl, 0, 0);
+	zfs_close(zhp);
+	return (found == 0);
+}
+
 /*
  * Restores a backup of tosnap from the file descriptor specified by infd.
  */
@@ -5220,8 +5256,12 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			err = zfs_error(hdl, EZFS_WRONG_PARENT, errbuf);
 			goto out;
 		}
-	} else if (dryrun_base != NULL && originsnap == NULL) {
-		newfs = stream_wantsnewfs;
+	} else if (dryrun_base != NULL && originsnap == NULL &&
+	    !stream_wantsnewfs) {
+		newfs = B_FALSE;
+	} else if (stream_wantsnewfs && recv_dryrun_destroys(hdl, name, flags,
+	    stream_nv, stream_avl)) {
+		newfs = B_TRUE;
 	} else if (zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET)) {
 		zfs_cmd_t zc = {"\0"};
 		zfs_handle_t *zhp = NULL;
@@ -5347,6 +5387,19 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			    "encrypted filesystem or overwrite an "
 			    "unencrypted one with an encrypted one");
 			err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
+			goto out;
+		}
+
+		/*
+		 * The kernel receives a clone only as a new file system: with
+		 * an origin it refuses an existing one, even with -F.
+		 */
+		if (stream_wantsnewfs && origin[0] != '\0') {
+			zfs_close(zhp);
+			zfs_error_aux(hdl,
+			    "destination '%s' exists\n"
+			    "must destroy it to receive a clone", name);
+			err = zfs_error(hdl, EZFS_EXISTS, errbuf);
 			goto out;
 		}
 
