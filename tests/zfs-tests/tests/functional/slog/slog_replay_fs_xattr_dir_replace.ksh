@@ -34,11 +34,16 @@
 #	   fsync(2)ed in a loop, for a few tens of milliseconds.  Copy and
 #	   replay as above, and repeat.  A commit for another file that wrote
 #	   the truncate of a value without its write would leave it empty.
+#	   So would a txg synced between the truncate and the write, which is
+#	   the older gap of a sync(2): a round in which a txg synced is not
+#	   counted, an empty value in it is not a failure, and another round
+#	   is run in its place.
 #
 
 verify_runnable "global"
 
 typeset -r ROUNDS=20
+typeset -r MAX_ROUNDS=$((2 * ROUNDS))
 typeset -r DEV=$VDIR/x
 typeset -r FS=/$TESTPOOL/$TESTFS
 typeset -r VALUES=$TEST_BASE_DIR/xattr_values
@@ -83,6 +88,13 @@ function crash_and_replay
 	log_must zpool import -f -d $VDIR2 $TESTPOOL
 	got=$(get_xattr v $FS/file) || got="(no value)"
 	log_must zpool destroy $TESTPOOL
+}
+
+# The pool's open txg, the newest in its txgs kstat.
+function open_txg
+{
+	kstat_pool $TESTPOOL txgs |
+	    awk '$1 ~ /^[0-9]+$/ { t = $1 } END { print t }'
 }
 
 log_assert "Replay never gives an xattr=dir xattr a value it never had."
@@ -132,13 +144,17 @@ done
 ((tested == 1)) || log_fail "The fsync(2) returned before the xattr was set"
 
 # Step 4: values replaced in a loop while another file is fsync(2)ed.  The
-# txg must not sync while they run: replay is what is tested.
+# txg must not sync while they run: replay is what is tested.  A txg can
+# still sync, so read the open txg before and after the loops, and do not
+# count a round in which it moved.
 log_must save_tunable TXG_TIMEOUT
 log_must set_tunable64 TXG_TIMEOUT 3600
-typeset -i round
-for ((round = 1; round <= ROUNDS; round++)); do
+typeset -i round counted=0 skipped=0
+typeset txg0 txg1
+for ((round = 1; counted < ROUNDS && round <= MAX_ROUNDS; round++)); do
 	create_pool $v0
 	echo $v0 >$VALUES
+	txg0=$(open_txg)
 	python3 - $FS/other $FS/file $VALUES <<'EOF' || log_fail "The loops failed"
 import os
 import random
@@ -210,14 +226,30 @@ if errors:
     print(errors[0], file=sys.stderr)
     sys.exit(1)
 EOF
+	txg1=$(open_txg)
+	[[ -n $txg0 && -n $txg1 ]] || \
+	    log_fail "No txg in the txgs kstat of $TESTPOOL"
 	crash_and_replay
-	if ! grep -qxF -- "$got" $VALUES; then
-		log_note "Round $round: replayed a value it never had" \
-		    "(${#got} bytes, of $(wc -l <$VALUES) values set): $got"
-		((failed++))
+	if [[ $txg0 == "$txg1" ]]; then
+		((counted++))
+	else
+		log_note "Round $round: not counted, a txg synced during the" \
+		    "loops (open txg $txg0 -> $txg1)"
+		((skipped++))
 	fi
+	grep -qxF -- "$got" $VALUES && continue
+	if [[ $txg0 != "$txg1" && -z $got ]]; then
+		log_note "Round $round: replayed an empty value, which a txg" \
+		    "synced between a truncate and its write leaves"
+		continue
+	fi
+	log_note "Round $round: replayed a value it never had" \
+	    "(${#got} bytes, of $(wc -l <$VALUES) values set): $got"
+	((failed++))
 done
 
 ((failed == 0)) || log_fail "$failed values the xattr never had"
+((counted == ROUNDS)) || log_fail "A txg synced in $skipped of" \
+    "$((round - 1)) rounds, so only $counted of $ROUNDS rounds counted"
 
 log_pass "Replay never gives an xattr=dir xattr a value it never had."
