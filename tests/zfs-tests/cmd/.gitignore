@@ -31,13 +31,16 @@
 /mkfile
 /mkfiles
 /mktree
+/mmap_dirty
 /mmap_eof_extend
 /mmap_exec
 /mmap_fadvise_readahead_subpage
 /mmap_fadvise_readahead_writer
 /mmap_fadvise_readahead_zero_partial
+/mmap_fdatasync_pwrite
 /mmap_ftruncate
 /mmap_libaio
+/mmap_overwrite
 /mmap_read_truncate
 /mmap_stale_check
 /mmap_seek
