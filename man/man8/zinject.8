@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 19, 2026
+.Dd December 22, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -277,6 +277,25 @@ Listing the handlers shows how many times each point was reached
 .Pq Sy MATCH
 and how many times the action was taken
 .Pq Sy INJECT .
+.Pp
+Each ioctl that takes a pool or dataset name has two injection points:
+.Sy ioctl:\& Ns Ar name ,
+after the ioctl's checks and before it is carried out, and
+.Sy ioctl:\& Ns Ar name Ns Sy :return ,
+after it has been carried out and before the command sees the result.
+.Ar name
+is the ioctl's
+.Sy ZFS_IOC_
+constant in lower case, without that prefix:
+.Sy ioctl:set_prop
+for
+.Sy ZFS_IOC_SET_PROP .
+The thread holds nothing from the pool at either point, so a test can pause
+a command between its ioctls and export or destroy the pool there.
+An error injected at the first point fails that ioctl with the error;
+one injected at the second has no effect.
+While a handler is armed, each point reached is logged to the debug log
+with the dataset the ioctl was given, or at the second point its pool.
 .Pp
 Injection point handlers are matched by pool name, and hold no reference on
 the pool.
