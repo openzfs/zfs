@@ -12,7 +12,7 @@
 .\" Copyright (c) 2025 iXsystems, Inc.
 .\" Copyright (c) 2025, Klara, Inc.
 .\"
-.Dd November 3, 2026
+.Dd December 15, 2026
 .Dt ZFS-REWRITE 8
 .Os
 .
@@ -123,7 +123,27 @@ On a RAID-Z vdev, rewritten blocks use the width of the vdev once its
 expansion has completed, see
 .Xr zpool-attach 8 .
 Blocks rewritten while the expansion is in progress keep their old width.
-Blocks that are already deduplicated stay where they are, and keep their width.
+.Pp
+Blocks that are already deduplicated, and whose copies a rewrite finds again
+in the deduplication table, stay where they are, and keep their width, unless
+no other block references these copies and one of them is on a vdev whose
+.Sy allocating
+property is
+.Sy off ,
+see
+.Xr vdevprops 7 ,
+or that is being or has been removed, see
+.Xr zpool-remove 8 .
+If the deduplication table uses the
+.Sy fast_dedup
+format, such a block is written again on the other vdevs, and stays
+deduplicated.
+With a legacy table, it is written again without deduplication if one of its
+copies is on a vdev whose
+.Sy allocating
+property is
+.Sy off ,
+and stays where it is otherwise.
 .Pp
 If a
 .Fl l
@@ -151,6 +171,8 @@ format, or to the copies of other data with the same content, it gets a new
 logical birth time.
 .
 .Sh SEE ALSO
+.Xr vdevprops 7 ,
 .Xr zfsprops 7 ,
 .Xr zpool-features 7 ,
-.Xr zpool-attach 8
+.Xr zpool-attach 8 ,
+.Xr zpool-remove 8
