@@ -172,6 +172,7 @@ typedef struct taskq_thread {
 	taskqid_t		tqt_id;
 	taskq_ent_t		*tqt_task;
 	uintptr_t		tqt_flags;
+	boolean_t		tqt_bound;
 } taskq_thread_t;
 
 /* Global system-wide dynamic task queue available for all consumers */

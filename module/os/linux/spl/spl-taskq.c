@@ -1016,6 +1016,14 @@ taskq_thread(void *args)
 	ASSERT(tqt);
 	ASSERT(tqt->tqt_tq);
 	tq = tqt->tqt_tq;
+	/*
+	 * Kernels with kthread_affine_node() (6.14+) can apply default
+	 * node/housekeeping affinity on the first wake, overriding the
+	 * creation-time mask.  On 7.0+ preferred affinity normally skips
+	 * that path; keep this reapply as a fallback.
+	 */
+	if (!tqt->tqt_bound && !(current->flags & PF_NO_SETAFFINITY))
+		spl_housekeeping_affine_tsk(current);
 	current->flags |= PF_NOFREEZE;
 
 	(void) spl_fstrans_mark();
@@ -1166,6 +1174,7 @@ static taskq_thread_t *
 taskq_thread_create(taskq_t *tq)
 {
 	static int last_used_cpu = 0;
+	static DEFINE_SPINLOCK(last_used_cpu_lock);
 	taskq_thread_t *tqt;
 
 	tqt = kmem_alloc(sizeof (*tqt), KM_PUSHPAGE);
@@ -1173,6 +1182,7 @@ taskq_thread_create(taskq_t *tq)
 	INIT_LIST_HEAD(&tqt->tqt_active_list);
 	tqt->tqt_tq = tq;
 	tqt->tqt_id = TASKQID_INVALID;
+	tqt->tqt_bound = B_FALSE;
 
 	tqt->tqt_thread = spl_kthread_create(taskq_thread, tqt,
 	    "%s", tq->tq_name);
@@ -1182,9 +1192,45 @@ taskq_thread_create(taskq_t *tq)
 	}
 
 	if (spl_taskq_thread_bind) {
-		last_used_cpu = (last_used_cpu + 1) % num_online_cpus();
-		kthread_bind(tqt->tqt_thread, last_used_cpu);
+		cpumask_var_t mask;
+		boolean_t have_mask;
+		int cpu = nr_cpu_ids;
+
+		have_mask = zalloc_cpumask_var(&mask, GFP_KERNEL);
+		if (have_mask) {
+			spl_housekeeping_cpumask(mask);
+			spin_lock(&last_used_cpu_lock);
+			cpu = cpumask_next_and(last_used_cpu, mask,
+			    cpu_online_mask);
+			if (cpu >= nr_cpu_ids)
+				cpu = cpumask_first_and(mask,
+				    cpu_online_mask);
+			if (cpu < nr_cpu_ids)
+				last_used_cpu = cpu;
+			spin_unlock(&last_used_cpu_lock);
+			free_cpumask_var(mask);
+		} else {
+			pr_warn_once("spl: unable to allocate CPU mask "
+			    "for %s\n", tq->tq_name);
+		}
+		if (cpu < nr_cpu_ids) {
+			tqt->tqt_bound = B_TRUE;
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+			if (!spl_kthread_affine_cpu(tqt->tqt_thread, cpu))
+				kthread_bind(tqt->tqt_thread, cpu);
+#else
+			kthread_bind(tqt->tqt_thread, cpu);
+#endif
+		} else if (have_mask) {
+			pr_warn_once("spl: no online housekeeping CPUs "
+			    "for %s\n", tq->tq_name);
+		}
 	}
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+	if (!tqt->tqt_bound) {
+		spl_kthread_affine_housekeeping(tqt->tqt_thread);
+	}
+#endif
 
 	if (spl_taskq_thread_priority)
 		set_user_nice(tqt->tqt_thread, PRIO_TO_NICE(tq->tq_pri));
@@ -1358,7 +1404,8 @@ taskq_create(const char *name, int threads_arg, pri_t pri,
 		ASSERT(nthreads >= 0);
 		nthreads = MIN(threads_arg, 100);
 		nthreads = MAX(nthreads, 0);
-		nthreads = MAX((num_online_cpus() * nthreads) /100, 1);
+		nthreads = MAX((spl_housekeeping_cpu_count() * nthreads) / 100,
+		    1);
 	}
 
 	tq = kmem_alloc(sizeof (*tq), KM_PUSHPAGE);
@@ -1716,8 +1763,10 @@ spl_taskq_expand(unsigned int cpu, struct hlist_node *node)
 	taskq_t *tq = list_entry(node, taskq_t, tq_hp_cb_node);
 	unsigned long flags;
 	int err = 0;
+	int hk_cpus;
 
 	ASSERT(tq);
+	hk_cpus = spl_housekeeping_cpu_count();
 	spin_lock_irqsave_nested(&tq->tq_lock, flags, tq->tq_lock_class);
 
 	if (!(tq->tq_flags & TASKQ_ACTIVE)) {
@@ -1727,7 +1776,7 @@ spl_taskq_expand(unsigned int cpu, struct hlist_node *node)
 
 	ASSERT(tq->tq_flags & TASKQ_THREADS_CPU_PCT);
 	int nthreads = MIN(tq->tq_cpu_pct, 100);
-	nthreads = MAX(((num_online_cpus() + 1) * nthreads) / 100, 1);
+	nthreads = MAX((hk_cpus * nthreads) / 100, 1);
 	tq->tq_maxthreads = nthreads;
 
 	if (!((tq->tq_flags & TASKQ_DYNAMIC) && spl_taskq_thread_dynamic) &&
@@ -1752,8 +1801,10 @@ spl_taskq_prepare_down(unsigned int cpu, struct hlist_node *node)
 {
 	taskq_t *tq = list_entry(node, taskq_t, tq_hp_cb_node);
 	unsigned long flags;
+	int hk_cpus;
 
 	ASSERT(tq);
+	hk_cpus = spl_housekeeping_cpu_count();
 	spin_lock_irqsave_nested(&tq->tq_lock, flags, tq->tq_lock_class);
 
 	if (!(tq->tq_flags & TASKQ_ACTIVE))
@@ -1761,12 +1812,16 @@ spl_taskq_prepare_down(unsigned int cpu, struct hlist_node *node)
 
 	ASSERT(tq->tq_flags & TASKQ_THREADS_CPU_PCT);
 	int nthreads = MIN(tq->tq_cpu_pct, 100);
-	nthreads = MAX(((num_online_cpus()) * nthreads) / 100, 1);
+	nthreads = MAX((hk_cpus * nthreads) / 100, 1);
 	tq->tq_maxthreads = nthreads;
 
 	if (!((tq->tq_flags & TASKQ_DYNAMIC) && spl_taskq_thread_dynamic) &&
 	    tq->tq_maxthreads < tq->tq_nthreads) {
-		ASSERT3U(tq->tq_maxthreads, ==, tq->tq_nthreads - 1);
+		/*
+		 * The housekeeping CPU count also changes with cpuset
+		 * isolated partitions, so this can be more than one
+		 * thread over; stop one per hotplug event.
+		 */
 		taskq_thread_t *tqt = list_entry(tq->tq_thread_list.next,
 		    taskq_thread_t, tqt_thread_list);
 		struct task_struct *thread = tqt->tqt_thread;

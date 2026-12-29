@@ -28,6 +28,7 @@
 #include <linux/module.h>
 #include <linux/mm.h>
 #include <linux/spinlock.h>
+#include <linux/cpumask.h>
 #include <linux/kthread.h>
 #include <sys/types.h>
 #include <sys/sysmacros.h>
@@ -65,6 +66,13 @@ extern kthread_t *__thread_create(caddr_t stk, size_t  stksize,
     int state, pri_t pri);
 extern struct task_struct *spl_kthread_create(int (*func)(void *),
     void *data, const char namefmt[], ...);
+extern void spl_housekeeping_cpumask(cpumask_t *mask);
+extern void spl_housekeeping_affine_tsk(struct task_struct *tsk);
+extern int spl_housekeeping_cpu_count(void);
+#if defined(HAVE_KTHREAD_AFFINE_PREFERRED)
+extern void spl_kthread_affine_housekeeping(struct task_struct *tsk);
+extern boolean_t spl_kthread_affine_cpu(struct task_struct *tsk, int cpu);
+#endif
 
 static inline __attribute__((noreturn)) void
 spl_thread_exit(void)

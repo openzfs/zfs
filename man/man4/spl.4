@@ -154,11 +154,50 @@ This can be used if you find a rare
 deadlock occurs because one or more taskqs didn't spawn a thread when it should.
 .
 .It Sy spl_taskq_thread_bind Ns = Ns Sy 0 Pq int
-Bind taskq threads to specific CPUs.
+Prefer binding taskq threads to specific CPUs.
 When enabled all taskq threads will be distributed evenly
-across the available CPUs.
+across the online housekeeping CPUs.
+Housekeeping CPUs are the possible CPUs not excluded by the
+.Sy isolcpus Ns = Ns Sy domain ,
+.Sy isolcpus Ns = Ns Sy nohz ,
+.Sy isolcpus
+(without flags),
+or
+.Sy nohz_full
+kernel boot parameters and, where supported by the kernel, not part
+of a cpuset isolated partition.
+The
+.Sy isolcpus Ns = Ns Sy managed_irq
+flag does not exclude CPUs from ZFS threads.
+On newer kernels this binding is a preferred affinity that may be
+relaxed if the chosen CPU becomes isolated or offline.
 By default, this behavior is disabled to allow the Linux scheduler
 the maximum flexibility to determine where a thread should run.
+Kernel threads created by SPL and ZFS are restricted to the housekeeping
+CPUs regardless of this setting.
+If the
+.Sy isolcpus
+and
+.Sy nohz_full
+housekeeping CPU sets are disjoint, SPL logs a warning and uses the
+.Sy isolcpus
+housekeeping set.
+On kernels with preferred thread affinity, cpuset isolated partition
+changes are applied to existing threads.
+On kernels without preferred thread affinity, SPL excludes CPUs in
+isolated partitions when a thread is created or starts where the kernel
+exposes that state; unbound threads may still be narrowed by the
+kernel's cpuset propagation, while bound threads remain pinned to their
+chosen CPU.
+Affinity setup is best effort: if a mask cannot be allocated or applied,
+a one-time warning is logged and the existing affinity is left in place.
+When binding a taskq thread to a CPU and the preferred affinity cannot be
+set, SPL falls back to
+.Fn kthread_bind
+for that CPU.
+If the computed mask is empty, SPL falls back to all possible CPUs and
+logs a warning.
+Work queued on kernel workqueues is not affected.
 .
 .It Sy spl_taskq_thread_dynamic Ns = Ns Sy 1 Pq int
 Allow dynamic taskqs.
