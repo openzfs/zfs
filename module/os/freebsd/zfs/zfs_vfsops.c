@@ -2041,6 +2041,29 @@ zfs_fhtovp(vfs_t *vfsp, fid_t *fidp, int flags, vnode_t **vpp)
 }
 
 /*
+ * Cancel z_unlinked_drain_task, or wait until it is done with its current
+ * entry.
+ */
+static void
+zfs_unlinked_drain_stop_wait(zfsvfs_t *zfsvfs)
+{
+	uint_t pending;
+	int error;
+
+	ASSERT(zfsvfs->z_drain_cancel);
+
+	do {
+		error = taskqueue_cancel(zfsvfs_taskq->tq_queue,
+		    &zfsvfs->z_unlinked_drain_task, &pending);
+		if (pending != 0)
+			zfsvfs->z_drain_restart = B_TRUE;
+		if (error != 0)
+			taskqueue_drain(zfsvfs_taskq->tq_queue,
+			    &zfsvfs->z_unlinked_drain_task);
+	} while (error != 0);
+}
+
+/*
  * Block out VOPs and close zfsvfs_t::z_os
  *
  * Note, if successful, then we return with the 'z_teardown_lock' and
@@ -2053,8 +2076,20 @@ zfs_suspend_fs(zfsvfs_t *zfsvfs)
 {
 	int error;
 
+	/*
+	 * The task may need z_teardown_inactive_lock to finish an entry, so
+	 * wait for it before taking the lock.
+	 */
+	zfsvfs->z_drain_cancel = B_TRUE;
+	zfs_unlinked_drain_stop_wait(zfsvfs);
+
 	if ((error = zfsvfs_teardown(zfsvfs, B_FALSE)) != 0)
 		return (error);
+
+	/*
+	 * zfs_rmnode() may have queued the task again before we got the lock.
+	 */
+	zfs_unlinked_drain_stop_wait(zfsvfs);
 
 	return (0);
 }
@@ -2120,6 +2155,17 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 		(void) zfs_rezget(zp);
 	}
 	mutex_exit(&zfsvfs->z_znodes_lock);
+
+	/*
+	 * Restart the drain if zfs_suspend_fs() interrupted it, so that we
+	 * don't leak the space.
+	 */
+	zfsvfs->z_drain_cancel = B_FALSE;
+	if (zfsvfs->z_drain_restart && !zfs_is_readonly(zfsvfs)) {
+		zfsvfs->z_drain_restart = B_FALSE;
+		taskqueue_enqueue(zfsvfs_taskq->tq_queue,
+		    &zfsvfs->z_unlinked_drain_task);
+	}
 
 bail:
 	if (err != 0) {
