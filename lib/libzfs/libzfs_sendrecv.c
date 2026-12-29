@@ -5177,7 +5177,12 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		cp = strrchr(name, '/');
 		if (cp)
 			*cp = '\0';
-		if (cp &&
+		/*
+		 * Prefer a parent already received in a dry-run to a
+		 * matching snapshot GUID elsewhere in the pool.
+		 */
+		if (cp && (!flags->dryrun || state == NULL ||
+		    !nvlist_exists(state->rs_dryrun_datasets, name)) &&
 		    !zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET)) {
 			char suffix[ZFS_MAX_DATASET_NAME_LEN];
 			(void) strlcpy(suffix, strrchr(destsnap, '/'),
