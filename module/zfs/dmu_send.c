@@ -2080,11 +2080,7 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 		*featureflags |= DMU_BACKUP_FEATURE_LARGE_MICROZAP;
 	}
 
-	/*
-	 * TinyZAP is tracked at pool level (not per dataset), so tag
-	 * all sends from a pool that has TinyZAP objects active.
-	 */
-	if (spa_feature_is_active(dp->dp_spa, SPA_FEATURE_TINYZAP)) {
+	if (dsl_dataset_feature_is_active(to_ds, SPA_FEATURE_TINYZAP)) {
 		*featureflags |= DMU_BACKUP_FEATURE_TINYZAP;
 	}
 

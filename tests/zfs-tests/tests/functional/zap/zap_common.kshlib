@@ -163,24 +163,19 @@ zap_assert_chunk()
 }
 
 #
-# zap_wait_feature <pool> <state>
+# zap_assert_feature <pool> <state>
 #
-# Wait (bounded) for feature@tinyzap to reach <state>.  The refcount is
-# changed from a post-commit callback, so it trails the syscall by a txg.
+# Sync the pool, then fail the test if feature@tinyzap is not in <state>.
 #
-zap_wait_feature()
+zap_assert_feature()
 {
-    typeset pool=$1
-    typeset want=$2
-    typeset state=""
-    typeset -i i
+	typeset pool=$1
+	typeset want=$2
+	typeset state
 
-    for ((i = 0; i < 30; i++)); do
-        sync_pool $pool > /dev/null 2>&1
-        state=$(zpool get -H -o value feature@tinyzap $pool)
-        [[ "$state" == "$want" ]] && return 0
-        sleep 1
-    done
-    log_note "feature@tinyzap on $pool: wanted '$want', got '$state'"
-    return 1
+	sync_pool $pool
+	state=$(get_pool_prop feature@tinyzap $pool)
+	[[ "$state" == "$want" ]] || \
+	    log_fail "feature@tinyzap on $pool: expected '$want', got '$state'"
+	log_note "feature@tinyzap on $pool: $state  [OK]"
 }

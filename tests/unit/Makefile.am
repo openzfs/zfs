@@ -7,7 +7,6 @@ noinst_LTLIBRARIES += libunit.la
 libunit_la_SOURCES = \
 	%D%/mock_dmu.c \
 	%D%/mock_dmu.h \
-	%D%/mock_spa.c \
 	%D%/munit.c \
 	%D%/munit.h \
 	%D%/unit.c \

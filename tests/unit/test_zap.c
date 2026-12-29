@@ -19,7 +19,6 @@
 
 #include <sys/zap.h>
 #include <sys/btree.h>
-typedef struct spa spa_t;	/* forward decl for zap_impl.h */
 #include <sys/zap_impl.h>
 
 #include "mock_dmu.h"

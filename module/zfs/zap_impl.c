@@ -276,6 +276,28 @@ zap_hash(zap_name_t *zn)
 	return (h);
 }
 
+/*
+ * The dataset is about to hold a ZAP that needs this feature, so make sure
+ * the feature is active on it.  The caller has checked that it is enabled.
+ *
+ * We're in open context, so we can't activate it directly.  Flag it on the
+ * dataset instead: dsl_dataset_sync_done() activates it, no later than in the
+ * txg that writes the ZAP.
+ */
+void
+zap_flag_feature(zap_t *zap, spa_feature_t f, dmu_tx_t *tx)
+{
+	dsl_dataset_t *ds = dmu_objset_ds(zap->zap_objset);
+
+	if (dsl_dataset_feature_is_active(ds, f))
+		return;
+
+	dsl_dataset_dirty(ds, tx);
+	mutex_enter(&ds->ds_lock);
+	ds->ds_feature_activation[f] = (void *)B_TRUE;
+	mutex_exit(&ds->ds_lock);
+}
+
 static int
 zap_lock_impl(dnode_t *dn, dmu_buf_t *db, dmu_tx_t *tx,
     krw_t lti, boolean_t fatreader, boolean_t adding, zap_t **zapp)
@@ -353,30 +375,8 @@ zap_lock_impl(dnode_t *dn, dmu_buf_t *db, dmu_tx_t *tx,
 			    newsz / MZAP_ENT_LEN - 1;
 		}
 
-		if (newsz > SPA_OLD_MAXBLOCKSIZE) {
-			dsl_dataset_t *ds = dmu_objset_ds(os);
-			if (!dsl_dataset_feature_is_active(ds,
-			    SPA_FEATURE_LARGE_MICROZAP)) {
-				/*
-				 * A microzap just grew beyond the old limit
-				 * for the first time, so we have to ensure the
-				 * feature flag is activated.
-				 * zap_get_micro_max_size() won't let us get
-				 * here if the feature is not enabled, so we
-				 * don't need any other checks beforehand.
-				 *
-				 * Since we're in open context, we can't
-				 * activate the feature directly, so we instead
-				 * flag it on the dataset for next sync.
-				 */
-				dsl_dataset_dirty(ds, tx);
-				mutex_enter(&ds->ds_lock);
-				ds->ds_feature_activation
-				    [SPA_FEATURE_LARGE_MICROZAP] =
-				    (void *)B_TRUE;
-				mutex_exit(&ds->ds_lock);
-			}
-		}
+		if (newsz > SPA_OLD_MAXBLOCKSIZE)
+			zap_flag_feature(zap, SPA_FEATURE_LARGE_MICROZAP, tx);
 	}
 
 	*zapp = zap;

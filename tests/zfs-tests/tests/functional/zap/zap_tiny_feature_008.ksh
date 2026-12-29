@@ -55,8 +55,7 @@ typeset -r NAME51=$(awk 'BEGIN { s=""; for(i=0;i<51;i++) s=s"F"; print s }')
 log_must touch "$TDIR/$NAME51"
 
 # Step 3
-log_must zap_wait_feature $TESTPOOL active
-log_note "feature state after: $state  [OK]"
+zap_assert_feature $TESTPOOL active
 
 # Step 4
 zap_assert_type "$TDIR" "tinyzap"

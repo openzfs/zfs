@@ -25,6 +25,7 @@
 
 #include <sys/zap.h>
 #include <sys/zfs_context.h>
+#include <sys/zfeature.h>
 
 #ifdef	__cplusplus
 extern "C" {
@@ -445,25 +446,13 @@ boolean_t mzap_normalization_conflict(zap_t *zap, zap_name_t *zn,
 void mzap_addent(zap_name_t *zn, uint64_t value);
 void mzap_byteswap(mzap_phys_t *buf, size_t size);
 uint64_t zap_get_micro_max_size(spa_t *spa);
+void zap_flag_feature(zap_t *zap, spa_feature_t f, dmu_tx_t *tx);
 
 /*
  * MicroZAP in-memory tree helpers, also used by zap_tiny.c
  */
 uint32_t mze_find_unused_cd(zap_t *zap, uint64_t hash);
 void mze_insert(zap_t *zap, uint16_t chunkid, uint64_t hash);
-
-/*
- * Shared between zap_tiny.c and zap_micro.c for deferred
- * spa_feature_incr/decr via dsl_sync_task.
- */
-typedef struct {
-	spa_t *tfa_spa;
-} tzap_feature_arg_t;
-
-void tzap_feature_incr_sync(void *arg, dmu_tx_t *tx);
-void tzap_feature_decr_sync(void *arg, dmu_tx_t *tx);
-void tzap_feature_incr_cb(void *arg, int error);
-void tzap_feature_decr_cb(void *arg, int error);
 
 /*
  * tzap_try_promote() - stamp TinyZAP geometry on-disk and promote
