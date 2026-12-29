@@ -3704,7 +3704,7 @@ collect_dataset(zfs_handle_t *zhp, list_cbdata_t *cb)
 	boolean_t right_justify;
 	nvlist_t *item, *d, *props;
 	item = d = props = NULL;
-	zprop_source_t sourcetype = ZPROP_SRC_NONE;
+	zprop_source_t sourcetype;
 	char source[ZFS_MAX_DATASET_NAME_LEN];
 	if (cb->cb_json) {
 		d = fnvlist_lookup_nvlist(cb->cb_jsobj, "datasets");
@@ -3718,6 +3718,8 @@ collect_dataset(zfs_handle_t *zhp, list_cbdata_t *cb)
 	}
 
 	for (; pl != NULL; pl = pl->pl_next) {
+		sourcetype = ZPROP_SRC_NONE;
+
 		if (!cb->cb_json && !first) {
 			if (cb->cb_scripted)
 				(void) putchar('\t');
