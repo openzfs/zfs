@@ -179,7 +179,7 @@
  *	(path or vdev GUID) in <pool>.
  *
  *	-e	Device errno name (default nxio). From errstrtable:
- *		io, checksum, decompress, decrypt, nxio, dtl,
+ *		io, checksum, decompress, decrypt, encrypt, nxio, dtl,
  *		corrupt, noop. Device path effectively uses io, nxio,
  *		dtl, corrupt, or noop; corrupt also requires
  *		-T read and -f.
@@ -200,16 +200,16 @@
  *	spacemap, metaslab, errlog.
  *
  *	-e	Error name (default io). Typical data errors: io,
- *		checksum, decompress, decrypt.
+ *		checksum, decompress, decrypt, encrypt.
  *	-C	Comma-separated 0-based DVA indexes (e.g. 0,2). Not valid
- *		with decompress/decrypt.
+ *		with decompress/decrypt/encrypt.
  *	-l	Block level (default 0).
  *	-r	Logical byte range start[,end] (translated to blkid range).
  *	-q	Quiet: print only the new handler ID.
  *	-f	Same frequency semantics as device injection.
  *
  * Errno names (-e) are those in errstrtable: io, checksum, decompress,
- * decrypt, nxio, dtl, corrupt, noop. Which names are legal depends on
+ * decrypt, encrypt, nxio, dtl, corrupt, noop. Which names are legal depends on
  * the injection mode (device vs data vs raw bookmark).
  */
 
@@ -289,6 +289,7 @@ static const struct errstr {
 	{ ECKSUM,	"checksum" },
 	{ EINVAL,	"decompress" },
 	{ EACCES,	"decrypt" },
+	{ EPERM,	"encrypt" },
 	{ ENXIO,	"nxio" },
 	{ ECHILD,	"dtl" },
 	{ EILSEQ,	"corrupt" },
@@ -482,7 +483,8 @@ usage(void)
 	    "\n"
 	    "\t\t-q\tQuiet mode.  Only print out the handler number added.\n"
 	    "\t\t-e\tInject a specific error.  Must be one of 'io',\n"
-	    "\t\t\t'checksum', 'decompress', or 'decrypt'.  Default is 'io'.\n"
+	    "\t\t\t'checksum', 'decompress', 'decrypt' or 'encrypt'.\n"
+	    "\t\t\tDefault is 'io'.\n"
 	    "\t\t-C\tInject the given error only into specific DVAs. The\n"
 	    "\t\t\tDVAs should be specified as a list of 0-indexed DVAs\n"
 	    "\t\t\tseparated by commas (ex. '0,2').\n"
@@ -1198,7 +1200,7 @@ main(int argc, char **argv)
 			if (error < 0) {
 				(void) fprintf(stderr, "invalid error type "
 				    "'%s': must be one of: io decompress "
-				    "decrypt nxio dtl corrupt noop "
+				    "decrypt encrypt nxio dtl corrupt noop "
 				    "io-prefail\n",
 				    optarg);
 				usage();
@@ -1375,6 +1377,13 @@ main(int argc, char **argv)
 
 	argc -= optind;
 	argv += optind;
+
+	if (error == EPERM && type != TYPE_DATA) {
+		(void) fprintf(stderr, "encryption errors may only be "
+		    "injected for 'data' types\n");
+		libzfs_fini(g_zfs);
+		return (1);
+	}
 
 	if (delay_arg != NULL && record.zi_cmd == ZINJECT_FUNC_FAULT) {
 		unsigned long ms;
@@ -1748,10 +1757,11 @@ main(int argc, char **argv)
 		}
 
 		if (dvas != 0) {
-			if (error == EACCES || error == EINVAL) {
+			if (error == EACCES || error == EINVAL ||
+			    error == EPERM) {
 				(void) fprintf(stderr, "the '-C' option may "
 				    "not be used with logical data errors "
-				    "'decrypt' and 'decompress'\n");
+				    "'decrypt', 'encrypt' and 'decompress'\n");
 				libzfs_fini(g_zfs);
 				return (1);
 			}
@@ -1781,6 +1791,13 @@ main(int argc, char **argv)
 			 * not found.
 			 */
 			error = ECKSUM;
+		} else if (error == EPERM) {
+			record.zi_cmd = ZINJECT_ENCRYPT_FAULT;
+			/*
+			 * The write fails at ZIO_STAGE_ENCRYPT with EIO, as
+			 * when the cipher cannot take the block.
+			 */
+			error = EIO;
 		} else if (record.zi_cmd == ZINJECT_UNINITIALIZED) {
 			record.zi_cmd = ZINJECT_DATA_FAULT;
 			if (!error)

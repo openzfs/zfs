@@ -346,9 +346,10 @@ Inject the given error only into specific DVAs.
 The mask should be specified as a list of 0-indexed DVAs separated by commas
 .No (e.g . Ar 0,2 Ns No ).
 This option is not applicable to logical data errors such as
-.Sy decompress
+.Sy decompress ,
+.Sy decrypt
 and
-.Sy decrypt .
+.Sy encrypt .
 .It Fl d Ar vdev
 A vdev specified by path or GUID.
 .It Fl e Ar device_error
@@ -360,6 +361,9 @@ for an ECKSUM error,
 for a data decompression error,
 .It Sy decrypt
 for a data decryption error,
+.It Sy encrypt
+to fail a write of encrypted data at its encryption with EIO
+.Pq data types only ,
 .It Sy corrupt
 to flip a bit in the data after a read,
 .It Sy dtl

@@ -737,6 +737,8 @@ extern int zio_clear_fault(int id);
 
 extern void zio_handle_panic_injection(spa_t *spa, const char *tag,
     uint64_t type);
+extern int zio_handle_encrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
+    uint64_t type, int error);
 extern int zio_handle_decrypt_injection(spa_t *spa, const zbookmark_phys_t *zb,
     uint64_t type, int error);
 extern int zio_handle_fault_injection(zio_t *zio, int error);
