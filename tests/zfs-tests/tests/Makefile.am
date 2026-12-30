@@ -1955,6 +1955,7 @@ ZTS_SCRIPT_FILES = \
 	functional/features/large_dnode/setup.ksh \
 	functional/gang_blocks/cleanup.ksh \
 	functional/gang_blocks/gang_blocks_001_pos.ksh \
+	functional/gang_blocks/gang_blocks_copies_asize.ksh \
 	functional/gang_blocks/gang_blocks_ddt_copies.ksh \
 	functional/gang_blocks/gang_blocks_degraded_vdev.ksh \
 	functional/gang_blocks/gang_blocks_redundant.ksh \
