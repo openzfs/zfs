@@ -176,9 +176,12 @@ spa_write_cachefile(spa_t *target, boolean_t removing, boolean_t postsysevent,
 			 * is readonly. Since we cannot guarantee that a
 			 * readonly pool would successfully import upon reboot,
 			 * we don't allow them to be written to the cache file.
+			 *
+			 * Skip imports with pending properties. Reopens also
+			 * set spa_load_thread and must stay cached.
 			 */
 			if ((spa == target && removing) ||
-			    !spa_writeable(spa))
+			    spa->spa_is_importing || !spa_writeable(spa))
 				continue;
 
 			mutex_enter(&spa->spa_props_lock);

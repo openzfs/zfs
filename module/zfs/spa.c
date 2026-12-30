@@ -7746,6 +7746,7 @@ spa_import(char *pool, nvlist_t *config, nvlist_t *props, uint64_t flags)
 	if (policy.zlp_rewind & ZPOOL_DO_REWIND)
 		state = SPA_LOAD_RECOVER;
 
+	spa->spa_is_importing = B_TRUE;
 	spa->spa_config_source = SPA_CONFIG_SRC_TRYIMPORT;
 
 	if (state != SPA_LOAD_RECOVER) {
@@ -7794,6 +7795,7 @@ spa_import(char *pool, nvlist_t *config, nvlist_t *props, uint64_t flags)
 		return (error);
 	}
 
+	spa->spa_is_importing = B_FALSE;
 	spa_async_resume(spa);
 
 	/*
@@ -9832,6 +9834,7 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 	list_destroy(&vd_trim_list);
 
 	newspa->spa_config_source = SPA_CONFIG_SRC_SPLIT;
+	newspa->spa_is_importing = B_TRUE;
 	newspa->spa_is_splitting = B_TRUE;
 
 	/* create the new pool from the disks of the original pool */
@@ -9869,6 +9872,8 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 		if (error)
 			goto out;
 	}
+
+	newspa->spa_is_importing = B_FALSE;
 
 	/* flush everything */
 	txg = spa_vdev_config_enter(newspa);
