@@ -45,6 +45,10 @@ function wait_for_removal # pool
 # interact with device removal. After the callback is done,
 # the removal is unpaused and we wait for it to finish.
 #
+# The removal is held with 'zinject -n vdev_removal:copy -A pause', so
+# the test is skipped on a module without injection points, and the
+# callback must not clear that handler (as 'zinject -c all' would).
+#
 # Example usage:
 #
 #    attempt_during_removal $TESTPOOL $DISK dd if=/dev/urandom \
@@ -56,28 +60,32 @@ function attempt_during_removal # pool disk callback [args]
 	typeset disk=$2
 	typeset callback=$3
 
+	typeset id
+
 	shift 3
-	log_onexit_push set_tunable32 REMOVAL_SUSPEND_PROGRESS 0
-	set_tunable32 REMOVAL_SUSPEND_PROGRESS 1
+	verify_inject_points
+	id=$(zinject -q -n vdev_removal:copy -A pause $pool)
+	log_must test -n "$id"
+	log_onexit_push zinject -c $id
 
 	log_must zpool remove $pool $disk
 
 	#
-	# We want to make sure that the removal started
-	# before issuing the callback.
+	# Hold the removal before its first copy, so that the callback
+	# runs while it is in progress.
 	#
-	sync_pool $pool
+	log_must wait_inject_point $id
 	log_must is_pool_removing $pool
 
 	log_must $callback "$@"
 
 	#
-	# Ensure that we still haven't finished the removal
-	# as expected.
+	# The callback must not clear the handler: the removal is still
+	# held.
 	#
 	log_must is_pool_removing $pool
 
-	set_tunable32 REMOVAL_SUSPEND_PROGRESS 0
+	log_must zinject -c $id
 	log_onexit_pop
 
 	log_must wait_for_removal $pool

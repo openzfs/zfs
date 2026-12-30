@@ -24,7 +24,7 @@
 #
 # STRATEGY:
 # 1. Create a pool with two disks and some data.
-# 2. Modify a tunable to make sure removal won't complete while test is running.
+# 2. Hold the removal before its first copy with 'zinject -A pause'.
 # 3. Start removing one of the disks.
 # 4. Start 'zpool wait'.
 # 5. Sleep for a few seconds and check that the process is actually waiting.
@@ -35,21 +35,25 @@
 function cleanup
 {
 	kill_if_running $pid
-	log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 0
+	[[ -n $id ]] && zinject -c $id
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
 }
 
 log_onexit cleanup
 
-typeset pid
+verify_inject_points
+
+typeset pid id
 
 log_must zpool create -f $TESTPOOL $DISK1 $DISK2
 
 log_must dd if=/dev/urandom of="/$TESTPOOL/testfile" bs=1k count=16k
 
 # Start removal, but don't allow it to make any progress
-log_must set_tunable32 REMOVAL_SUSPEND_PROGRESS 1
+id=$(zinject -q -n vdev_removal:copy -A pause $TESTPOOL)
+log_must test -n "$id"
 log_must zpool remove $TESTPOOL $DISK1
+log_must wait_inject_point $id
 
 log_bkgrnd zpool wait -t remove $TESTPOOL
 pid=$!
