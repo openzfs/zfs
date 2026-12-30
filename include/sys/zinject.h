@@ -54,6 +54,8 @@ typedef struct zio_inject_point {
 	boolean_t	(*zp_stop)(void *);
 	void		*zp_stop_arg;
 	boolean_t	zp_stopped;
+	/* If not NULL, the point is a ZINJECT_POINT_HOLD() for this zio. */
+	struct zio	*zp_zio;
 } zio_inject_point_t;
 
 /*
@@ -74,6 +76,14 @@ typedef struct zio_inject_point {
  * the point's name, may be built at the call site: it is evaluated only
  * while a handler exists, and may be NULL for no point.
  *
+ * ZINJECT_POINT_HOLD(zio, name, fmt, ...) sits at the start of a zio
+ * pipeline stage, and returns B_TRUE if a device hold handler
+ * ("zinject -d DEV -A pause [-n name] [-T type] [-Q priority]") took the
+ * zio; the stage then returns NULL at once.  The zio is held, without
+ * blocking the thread, until the handler is removed, and the stage then
+ * runs again from the start.  Point handlers ("-n" alone) only count a
+ * match there.
+ *
  * When a handler for the point and pool exists, the point logs
  * "zinject: NAME in POOL", or the dataset name, followed by ": " and fmt
  * formatted if fmt isn't NULL; fmt and what follows say what the point was
@@ -87,6 +97,8 @@ extern boolean_t zinject_point_stop(spa_t *spa, const char *name,
     boolean_t (*stop)(void *), void *arg, const char *fmt, ...)
     __attribute__((format(__printf__, 5, 6)));
 extern int zinject_point_name(const char *dsname, const char *name,
+    const char *fmt, ...) __attribute__((format(__printf__, 3, 4)));
+extern boolean_t zinject_point_hold(struct zio *zio, const char *name,
     const char *fmt, ...) __attribute__((format(__printf__, 3, 4)));
 #ifdef ZFS_INJECT_POINTS
 extern int zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp,
@@ -104,6 +116,9 @@ extern int zio_handle_point_injection_name(const char *dsname,
 #define	ZINJECT_POINT_NAME(dsname, name, ...)				\
 	(unlikely(zio_injection_enabled) ?				\
 	    zinject_point_name((dsname), (name), __VA_ARGS__) : 0)
+#define	ZINJECT_POINT_HOLD(zio, name, ...)				\
+	(unlikely(zio_injection_enabled) ?				\
+	    zinject_point_hold((zio), (name), __VA_ARGS__) : B_FALSE)
 #else
 static inline int
 zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
@@ -133,6 +148,9 @@ zio_handle_point_injection_name(const char *dsname, zio_inject_point_t *zp,
 #define	ZINJECT_POINT_NAME(dsname, name, ...)				\
 	((void) sizeof (zinject_point_name((dsname), (name),		\
 	    __VA_ARGS__)), 0)
+#define	ZINJECT_POINT_HOLD(zio, name, ...)				\
+	((void) sizeof (zinject_point_hold((zio), (name),		\
+	    __VA_ARGS__)), B_FALSE)
 #endif
 
 #ifdef	__cplusplus

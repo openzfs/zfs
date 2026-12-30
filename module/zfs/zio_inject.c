@@ -71,8 +71,33 @@ typedef struct inject_handler {
 	zinject_record_t	zi_record;
 	uint64_t		*zi_lanes;
 	int			zi_next_lane;
+	list_t			zi_held;	/* zio_inject_held_t */
 	list_node_t		zi_link;
 } inject_handler_t;
+
+/*
+ * A zio held by a ZINJECT_DEVICE_HOLD handler at a ZINJECT_POINT_HOLD()
+ * point, on the handler's zi_held list, which inject_lock protects.
+ */
+typedef struct zio_inject_held {
+	zio_t		*zh_zio;
+	list_node_t	zh_link;
+} zio_inject_held_t;
+
+static boolean_t zio_match_iotype(zio_t *zio, uint32_t iotype);
+
+/*
+ * Whether zio has the priority a device handler picks ("-Q"): for device
+ * handlers, zi_level holds the zio priority plus one, or 0 for any.  An
+ * event without a zio, such as a device open, matches only 0.
+ */
+static boolean_t
+zio_match_priority(const zio_t *zio, const zinject_record_t *record)
+{
+	if (record->zi_level == 0)
+		return (B_TRUE);
+	return (zio != NULL && zio->io_priority == record->zi_level - 1);
+}
 
 /*
  * List of all zinject handlers registered on the system, protected by
@@ -354,7 +379,9 @@ zio_handle_point_injection_name(const char *name, zio_inject_point_t *zp,
 			continue;
 
 		handler->zi_record.zi_match_count++;
-		if (!freq_triggered(handler->zi_record.zi_freq))
+		/* At a hold point, device hold handlers act, not these. */
+		if (zp->zp_zio != NULL ||
+		    !freq_triggered(handler->zi_record.zi_freq))
 			continue;
 
 		handler->zi_record.zi_inject_count++;
@@ -384,6 +411,7 @@ zio_handle_point_injection_name(const char *name, zio_inject_point_t *zp,
 		if (handler->zi_spa_name != NULL)
 			spa_strfree(handler->zi_spa_name);
 
+		list_destroy(&handler->zi_held);
 		kmem_free(handler, sizeof (inject_handler_t));
 		break;
 	case ZINJECT_POINT_DELAY:
@@ -512,6 +540,107 @@ zinject_point_stop(spa_t *spa, const char *name,
 
 	return (zp.zp_stopped);
 }
+
+/*
+ * The ZINJECT_DEVICE_HOLD handler for zio at hold point name, if any.  The
+ * caller holds inject_lock.
+ */
+static inject_handler_t *
+zio_hold_handler(zio_t *zio, const char *name)
+{
+	inject_handler_t *handler;
+
+	if (zio->io_vd == NULL)
+		return (NULL);
+
+	for (handler = list_head(&inject_handlers); handler != NULL;
+	    handler = list_next(&inject_handlers, handler)) {
+		if (handler->zi_record.zi_cmd == ZINJECT_DEVICE_HOLD &&
+		    handler->zi_spa == zio->io_spa &&
+		    handler->zi_record.zi_guid == zio->io_vd->vdev_guid &&
+		    strcmp(name, handler->zi_record.zi_func) == 0 &&
+		    zio_match_iotype(zio, handler->zi_record.zi_iotype) &&
+		    zio_match_priority(zio, &handler->zi_record))
+			return (handler);
+	}
+	return (NULL);
+}
+
+/*
+ * If a device hold handler matches zio at hold point name, put zio on the
+ * handler's held list and return B_TRUE.  zio_clear_fault() lets it go.
+ */
+static boolean_t
+zio_handle_hold_injection(zio_t *zio, const char *name)
+{
+	inject_handler_t *handler;
+	zio_inject_held_t *zh;
+	int id = 0;
+	/* Once zio is held, zio_clear_fault() may resume and free it. */
+	zio_type_t type = zio->io_type;
+	zio_priority_t priority = zio->io_priority;
+	uint64_t offset = zio->io_offset;
+	uint64_t size = zio->io_size;
+
+	rw_enter(&inject_lock, RW_READER);
+	handler = zio_hold_handler(zio, name);
+	rw_exit(&inject_lock);
+	if (handler == NULL)
+		return (B_FALSE);
+
+	zh = kmem_alloc(sizeof (*zh), KM_SLEEP);
+	zh->zh_zio = zio;
+
+	rw_enter(&inject_lock, RW_WRITER);
+	handler = zio_hold_handler(zio, name);
+	if (handler != NULL) {
+		handler->zi_record.zi_match_count++;
+		if (freq_triggered(handler->zi_record.zi_freq)) {
+			handler->zi_record.zi_inject_count++;
+			list_insert_tail(&handler->zi_held, zh);
+			id = handler->zi_id;
+			zh = NULL;
+		}
+	}
+	rw_exit(&inject_lock);
+
+	if (handler != NULL)
+		zio_inject_notify();
+	if (zh != NULL) {
+		kmem_free(zh, sizeof (*zh));
+		return (B_FALSE);
+	}
+	zfs_dbgmsg("zinject: handler %d holds zio %p at %s: type %u "
+	    "priority %u offset %llu size %llu", id, zio, name, type,
+	    priority, (u_longlong_t)offset, (u_longlong_t)size);
+	return (B_TRUE);
+}
+
+/* See ZINJECT_POINT_HOLD(). */
+boolean_t
+zinject_point_hold(zio_t *zio, const char *name, const char *fmt, ...)
+{
+	zio_inject_point_t zp = {
+		.zp_name = name,
+		.zp_zio = zio,
+	};
+	va_list adx;
+
+	/*
+	 * An I/O the vdev queue has taken comes back to the start of the
+	 * stage when the queue issues it.  It already passed the point on
+	 * its way in, and now holds a queue slot, so it is neither counted
+	 * nor held again.
+	 */
+	if (zio->io_queue_state != ZIO_QS_NONE)
+		return (B_FALSE);
+
+	va_start(adx, fmt);
+	(void) zinject_point_va(spa_name(zio->io_spa), &zp, fmt, adx);
+	va_end(adx);
+
+	return (zio_handle_hold_injection(zio, name));
+}
 #endif	/* ZFS_INJECT_POINTS */
 
 /*
@@ -531,7 +660,12 @@ zio_handle_panic_injection(spa_t *spa, const char *tag, uint64_t type)
 	for (handler = list_head(&inject_handlers); handler != NULL;
 	    handler = list_next(&inject_handlers, handler)) {
 
-		if (spa != handler->zi_spa)
+		/*
+		 * A device hold also has a spa and a function name (its hold
+		 * point), so match on the command too.
+		 */
+		if (handler->zi_record.zi_cmd != ZINJECT_PANIC ||
+		    spa != handler->zi_spa)
 			continue;
 
 		if (handler->zi_record.zi_type == type &&
@@ -801,6 +935,9 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 			    handler->zi_record.zi_iotype))
 				continue;
 
+			if (!zio_match_priority(zio, &handler->zi_record))
+				continue;
+
 			if (handler->zi_record.zi_error == err1 ||
 			    handler->zi_record.zi_error == err2) {
 				atomic_inc_64(
@@ -1024,8 +1161,9 @@ zio_handle_io_delay(zio_t *zio)
 		if (vd->vdev_guid != handler->zi_record.zi_guid)
 			continue;
 
-		/* also match on I/O type (e.g., -T read) */
-		if (!zio_match_iotype(zio, handler->zi_record.zi_iotype))
+		/* also match on I/O type (e.g., -T read) and priority */
+		if (!zio_match_iotype(zio, handler->zi_record.zi_iotype) ||
+		    !zio_match_priority(zio, &handler->zi_record))
 			continue;
 
 		/*
@@ -1402,6 +1540,25 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 			spa = NULL;
 #endif
 		} else {
+			switch (record->zi_cmd) {
+			case ZINJECT_DEVICE_HOLD:
+#ifndef ZFS_INJECT_POINTS
+				/* No hold points in this module */
+				return (SET_ERROR(ENOTSUP));
+#endif
+				if (record->zi_func[0] == '\0' ||
+				    record->zi_guid == 0)
+					return (SET_ERROR(EINVAL));
+				zfs_fallthrough;
+			case ZINJECT_DEVICE_FAULT:
+			case ZINJECT_DELAY_IO:
+				/* zi_level is a zio priority plus one, or 0 */
+				if (record->zi_level > ZIO_PRIORITY_NOW + 1)
+					return (SET_ERROR(EINVAL));
+				break;
+			default:
+				break;
+			}
 			/*
 			 * spa_inject_ref() will add an injection reference,
 			 * which will prevent the pool from being removed
@@ -1415,6 +1572,8 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 		handler = kmem_alloc(sizeof (inject_handler_t), KM_SLEEP);
 		handler->zi_spa = spa;	/* note: can be NULL */
 		handler->zi_record = *record;
+		list_create(&handler->zi_held, sizeof (zio_inject_held_t),
+		    offsetof(zio_inject_held_t, zh_link));
 
 		if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO) {
 			handler->zi_lanes = kmem_zalloc(
@@ -1613,6 +1772,17 @@ zio_clear_fault(int id)
 	rw_exit(&inject_lock);
 
 	zio_inject_notify();
+
+	/*
+	 * Let go of the zios a device hold handler held at
+	 * ZINJECT_POINT_HOLD() points: each one runs its stage again.
+	 */
+	zio_inject_held_t *zh;
+	while ((zh = list_remove_head(&handler->zi_held)) != NULL) {
+		zio_inject_resume(zh->zh_zio);
+		kmem_free(zh, sizeof (*zh));
+	}
+	list_destroy(&handler->zi_held);
 
 	if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO) {
 		ASSERT3P(handler->zi_lanes, !=, NULL);

@@ -6873,18 +6873,29 @@ spa_inject_addref(char *name)
 		spa_namespace_exit(FTAG);
 		return (NULL);
 	}
-	spa->spa_inject_ref++;
+	atomic_inc_32(&spa->spa_inject_ref);
 	spa_namespace_exit(FTAG);
 
 	return (spa);
 }
 
+/*
+ * Dropping a reference doesn't take spa_namespace_lock.  A thread that
+ * holds it may be waiting for an I/O held by a device hold handler, or be
+ * paused at an injection point, such as an import at a spa_load point,
+ * and clearing a handler must not wait for that thread.
+ * The reference keeps the spa from being exported, so it is still there
+ * to be updated; spa_export_common() reads the count under the lock, and
+ * sees it either before or after the drop.  The exception is a pool left
+ * uninitialized (as by "zinject -u"), which is exported before the count
+ * is checked; the lock wouldn't help there, as the handler keeps its
+ * pointer.
+ */
 void
 spa_inject_delref(spa_t *spa)
 {
-	spa_namespace_enter(FTAG);
-	spa->spa_inject_ref--;
-	spa_namespace_exit(FTAG);
+	ASSERT3U(spa->spa_inject_ref, >, 0);
+	atomic_dec_32(&spa->spa_inject_ref);
 }
 
 /*

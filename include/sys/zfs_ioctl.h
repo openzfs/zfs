@@ -450,6 +450,7 @@ typedef enum zinject_type {
 	ZINJECT_DELAY_EXPORT,
 	ZINJECT_DELAY_READY,
 	ZINJECT_FUNC_FAULT,
+	ZINJECT_DEVICE_HOLD,
 } zinject_type_t;
 
 /*
