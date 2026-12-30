@@ -177,8 +177,6 @@ known = {
 
 if sys.platform.startswith('freebsd'):
     known.update({
-        'cli_root/zfs_receive/receive-o-x_props_override':
-            ['FAIL', known_reason],
         'zoned_uid/setup': ['SKIP', na_reason],
         'cli_user/misc/zfs_share_001_neg': ['SKIP', na_reason],
         'cli_user/misc/zfs_unshare_001_neg': ['SKIP', na_reason],
