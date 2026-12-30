@@ -3214,19 +3214,24 @@ function write_compressible
 }
 
 #
-# Skip the test unless the ZFS module has injection points ('zinject -n'),
+# Check whether the ZFS module has injection points ('zinject -n'),
 # which only debug builds and builds configured with --enable-inject-points
 # have.  The probe handler is for a pool that doesn't exist, which a point
 # handler may name, and is removed at once.
 #
-function verify_inject_points
+function has_inject_points
 {
 	typeset id
 
 	id=$(zinject -q -n zts:probe -e io zts_inject_probe 2>/dev/null)
-	[[ $id == +([0-9]) ]] || \
-	    log_unsupported "this ZFS module has no injection points"
+	[[ $id == +([0-9]) ]] || return 1
 	log_must zinject -c $id
+}
+
+function verify_inject_points
+{
+	has_inject_points ||
+	    log_unsupported "this ZFS module has no injection points"
 }
 
 #

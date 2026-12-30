@@ -29,13 +29,10 @@
 # 	Verify that admin commands to different pool are not blocked by import
 #
 # STRATEGY:
-#	1. Create 2 pools
-#	2. Export one of the pools
-#	4. Import the pool with an injected delay
-#	5. Once the import is in that delay, execute some admin commands
-#	   against both pools
-#	6. Verify that the admin commands to the non-imported pool finished
-#	   while the import was still in progress
+#	1. Export one of two pools and pause its import.
+#	2. With named injection points, rewrite the cache during the pause.
+#	3. Verify that commands on the other pool finish during import.
+#	4. Check that the imported pool is cached only after import.
 #
 
 verify_runnable "global"
@@ -43,6 +40,7 @@ verify_runnable "global"
 function cleanup
 {
 	zinject -c all
+	wait
 	destroy_pool $TESTPOOL1
 	destroy_pool $TESTPOOL2
 }
@@ -144,22 +142,29 @@ log_onexit cleanup
 #
 log_must zpool create $TESTPOOL1 $VDEV0
 log_must zpool export $TESTPOOL1
-log_must zpool create $TESTPOOL2 $VDEV1
+typeset id=
+if has_inject_points; then
+	log_must zpool create -o cachefile=none $TESTPOOL2 $VDEV1
+	id=$(zinject -q -n spa_load:vdev-metadata -A pause -D 60000 $TESTPOOL1)
+	log_must test -n "$id"
+else
+	log_must zpool create $TESTPOOL2 $VDEV1
+	log_must zinject -P import -s 10 $TESTPOOL1
+fi
 
-#
-# import pool asyncronously with an injected 10 second delay
-#
-log_must zinject -P import -s 10 $TESTPOOL1
 pool_import $DEVICE_DIR $TESTPOOL1 &
-
-#
-# wait until the import is in the injected delay
-#
-typeset -i tries=0
-until importing "injecting"; do
-	(( tries++ < 100 )) || log_fail "$TESTPOOL1 import never reached its delay"
-	sleep 0.1
-done
+if [[ -n $id ]]; then
+	log_must wait_inject_point $id 1 60
+	# Adding $TESTPOOL2 proves the cache was rewritten during import.
+	log_must zpool set cachefile= $TESTPOOL2
+	cache=$(zdb -C) || log_fail "Cannot read the default cache file"
+else
+	typeset -i tries=0
+	until importing "injecting"; do
+		(( tries++ < 100 )) || log_fail "Import never reached its delay"
+		sleep 0.1
+	done
+fi
 
 #
 # run some admin commands on the pools while the import is in progress
@@ -167,11 +172,22 @@ done
 
 pool_add_device $TESTPOOL1 $VDEV2 "log" &
 pool_add_device $TESTPOOL2 $VDEV3 "cache" &
+addpid=$!
 pool_stats "status" $TESTPOOL1 &
 pool_stats "status" $TESTPOOL2 &
+statuspid=$!
 pool_stats "list" $TESTPOOL1 &
 pool_stats "list" $TESTPOOL2 &
+listpid=$!
 pool_create $TESTPOOL1 $VDEV4 &
+
+if [[ -n $id ]]; then
+	log_must wait_for_children $addpid $statuspid $listpid
+	# A pause that timed out counts as another injection.
+	log_must test "$(inject_point_field $id MATCH)" = 1
+	log_must test "$(inject_point_field $id INJECT)" = 1
+	log_must zinject -c $id
+fi
 wait
 
 log_must zpool sync $TESTPOOL1 $TESTPOOL2
@@ -179,7 +195,15 @@ log_must zpool sync $TESTPOOL1 $TESTPOOL2
 zpool history $TESTPOOL1
 zpool history $TESTPOOL2
 
-log_must test "5" -lt $(<${DEVICE_DIR}/${TESTPOOL1}-import)
+if [[ -n $id ]]; then
+	[[ "$cache" == *"name: '$TESTPOOL2'"* ]] || log_fail "No $TESTPOOL2"
+	[[ "$cache" != *"name: '$TESTPOOL1'"* ]] || \
+	    log_fail "$TESTPOOL1 cached too soon"
+	cache=$(zdb -C) || log_fail "Cannot read the default cache file"
+	[[ "$cache" == *"name: '$TESTPOOL1'"* ]] || log_fail "No $TESTPOOL1"
+else
+	log_must test "5" -lt $(<${DEVICE_DIR}/${TESTPOOL1}-import)
+fi
 
 #
 # verify that commands to second pool did not wait for import to finish:

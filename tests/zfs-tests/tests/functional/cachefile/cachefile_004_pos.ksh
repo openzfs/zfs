@@ -30,7 +30,8 @@
 #
 # STRATEGY:
 #	1. Create two pools with one same cachefile1.
-#	2. Set cachefile of the two pools to another same cachefile2.
+#	2. Move both pools to cachefile2, checking that a reopening pool
+#	   stays cached if named injection points are available.
 #	3. Verify cachefile1 does not exist.
 #	4. Export the two pools.
 #	5. Verify cachefile2 not exist.
@@ -41,8 +42,14 @@
 
 verify_runnable "global"
 
+typeset -i pid=0
+typeset id=
+
 function cleanup
 {
+	[[ -n $id ]] && zinject -c $id
+	((pid != 0)) && wait $pid
+
 	poolexists $TESTPOOL1 && destroy_pool $TESTPOOL1
 	poolexists $TESTPOOL2 && destroy_pool $TESTPOOL2
 
@@ -80,14 +87,38 @@ while ((i < 2)); do
 	((i += 1))
 done
 
-log_must zpool create -o cachefile=$CPATH1 $TESTPOOL1 $vdev0
+log_must zpool create -m none -o cachefile=$CPATH1 $TESTPOOL1 $vdev0
 log_must pool_in_cache $TESTPOOL1 $CPATH1
 log_must zpool create -o cachefile=$CPATH1 $TESTPOOL2 $vdev1
 log_must pool_in_cache $TESTPOOL2 $CPATH1
 
 log_must zpool set cachefile=$CPATH2 $TESTPOOL1
 log_must pool_in_cache $TESTPOOL1 $CPATH2
+
+if has_inject_points; then
+	# Unload without exporting so the existing cache entry stays live.
+	log_must zinject -u $TESTPOOL1
+	id=$(zinject -q -n spa_load:vdev-metadata -A pause -D 30000 $TESTPOOL1)
+	log_must test -n "$id"
+	zpool status $TESTPOOL1 &
+	pid=$!
+	wait_inject_point $id 1 60 || log_fail "Reopen did not reach the pause"
+fi
+
 log_must zpool set cachefile=$CPATH2 $TESTPOOL2
+if [[ -n $id ]]; then
+	cache=$(zdb -C -U $CPATH2) || log_fail "Cannot read $CPATH2"
+	[[ "$cache" == *"name: '$TESTPOOL2'"* ]] || log_fail "No $TESTPOOL2"
+	[[ "$cache" == *"name: '$TESTPOOL1'"* ]] || log_fail "Lost $TESTPOOL1"
+	# A pause that timed out counts as another injection.
+	log_must test "$(inject_point_field $id MATCH)" = 1
+	log_must test "$(inject_point_field $id INJECT)" = 1
+	log_must zinject -c $id
+	id=
+	log_must wait $pid
+	pid=0
+	log_must pool_in_cache $TESTPOOL1 $CPATH2
+fi
 log_must pool_in_cache $TESTPOOL2 $CPATH2
 if [[ -s $CPATH1 ]]; then
 	log_fail "Verify set when cachefile is set on pool."
