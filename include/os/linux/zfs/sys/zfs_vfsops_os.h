@@ -235,6 +235,7 @@ extern int zfs_check_global_label(const char *dsname, const char *hexsl);
 
 extern vfs_t *zfsvfs_vfs_alloc(void);
 extern void zfsvfs_vfs_free(vfs_t *vfsp);
+extern void zfsvfs_vfs_copy_options(vfs_t *dst, const vfs_t *src);
 
 extern boolean_t zfs_is_readonly(zfsvfs_t *zfsvfs);
 extern int zfs_domount(struct super_block *sb, const char *osname,

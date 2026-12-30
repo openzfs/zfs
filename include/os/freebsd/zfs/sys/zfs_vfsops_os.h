@@ -61,6 +61,7 @@ struct zfsvfs {
 	boolean_t	z_utf8;		/* utf8-only */
 	int		z_norm;		/* normalization flags */
 	boolean_t	z_atime;	/* enable atimes mount option */
+	uint_t		z_tmpopts;	/* TMPOPT_*: temporary mount options */
 	boolean_t	z_relatime;	/* enable relatime mount option */
 	boolean_t	z_unmounted;	/* unmounted */
 	boolean_t	z_use_hold;	/* held via dmu_objset_hold */

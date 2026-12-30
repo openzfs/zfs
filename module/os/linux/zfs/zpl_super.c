@@ -959,8 +959,20 @@ zpl_get_tree(struct fs_context *fc)
 static int
 zpl_reconfigure(struct fs_context *fc)
 {
+	struct super_block *sb = fc->root->d_sb;
+	vfs_t *vfs = fc->fs_private;
 	fstrans_cookie_t cookie;
 	int error;
+
+	/*
+	 * The new options replace the old ones, so keep the file system
+	 * read-only or writable if this remount doesn't say which.
+	 */
+	vfs->vfs_do_readonly = B_TRUE;
+	if (fc->sb_flags_mask & SB_RDONLY)
+		vfs->vfs_readonly = !!(fc->sb_flags & SB_RDONLY);
+	else
+		vfs->vfs_readonly = !!(sb->s_flags & SB_RDONLY);
 
 	cookie = spl_fstrans_mark();
 	error = -zfs_remount(fc->root->d_sb, fc->fs_private, fc->sb_flags);
@@ -989,26 +1001,7 @@ zpl_dup_fc(struct fs_context *fc, struct fs_context *src_fc)
 	if (vfs == NULL)
 		return (-SET_ERROR(ENOMEM));
 
-	/*
-	 * This is annoying, but a straight memcpy() would require us to
-	 * reinitialise the lock.
-	 */
-	vfs->vfs_xattr = src_vfs->vfs_xattr;
-	vfs->vfs_readonly = src_vfs->vfs_readonly;
-	vfs->vfs_do_readonly = src_vfs->vfs_do_readonly;
-	vfs->vfs_setuid = src_vfs->vfs_setuid;
-	vfs->vfs_do_setuid = src_vfs->vfs_do_setuid;
-	vfs->vfs_exec = src_vfs->vfs_exec;
-	vfs->vfs_do_exec = src_vfs->vfs_do_exec;
-	vfs->vfs_devices = src_vfs->vfs_devices;
-	vfs->vfs_do_devices = src_vfs->vfs_do_devices;
-	vfs->vfs_do_xattr = src_vfs->vfs_do_xattr;
-	vfs->vfs_atime = src_vfs->vfs_atime;
-	vfs->vfs_do_atime = src_vfs->vfs_do_atime;
-	vfs->vfs_relatime = src_vfs->vfs_relatime;
-	vfs->vfs_do_relatime = src_vfs->vfs_do_relatime;
-	vfs->vfs_nbmand = src_vfs->vfs_nbmand;
-	vfs->vfs_do_nbmand = src_vfs->vfs_do_nbmand;
+	zfsvfs_vfs_copy_options(vfs, src_vfs);
 
 	mutex_enter(&src_vfs->vfs_mntpt_lock);
 	if (src_vfs->vfs_mntpoint != NULL)
