@@ -712,6 +712,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	 * If in append mode, set the io offset pointer to eof.
 	 */
 	zfs_locked_range_t *lr;
+relock:
 	if (ioflag & O_APPEND) {
 		/*
 		 * Obtain an appending range lock to guarantee file append
@@ -741,6 +742,20 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		 * so that we can re-write the block safely.
 		 */
 		lr = zfs_rangelock_enter(&zp->z_rangelock, woff, n, RL_WRITER);
+	}
+
+	/*
+	 * A just-published file's records first (zfs_tmpfile_settle()):
+	 * they take their data when a commit writes them, and this write's
+	 * record need not be part of that commit.
+	 */
+	if (zfs_tmpfile_unsettled(zp)) {
+		zfs_rangelock_exit(lr);
+		if ((error = zfs_tmpfile_settle(zp)) != 0) {
+			zfs_exit(zfsvfs, FTAG);
+			return (error);
+		}
+		goto relock;
 	}
 
 	if (zn_rlimit_fsize_uio(zp, uio)) {
@@ -2141,6 +2156,10 @@ zfs_clone_range(znode_t *inzp, uint64_t *inoffp, znode_t *outzp,
 	if (error != 0)
 		goto out;
 
+	/* A just-published destination's records first (see there). */
+	if ((error = zfs_tmpfile_settle(outzp)) != 0)
+		goto out;
+
 	/*
 	 * The range to clone must lie within the source file.  Clamp it to the
 	 * source EOF and treat an empty range as a no-op.
@@ -2191,6 +2210,7 @@ zfs_clone_range(znode_t *inzp, uint64_t *inoffp, znode_t *outzp,
 	if (zn_has_cached_data(inzp, inoff, inoff + len - 1))
 		zn_flush_cached_data(inzp, B_TRUE);
 
+relock:
 	/*
 	 * Maintain predictable lock order.
 	 */
@@ -2220,6 +2240,16 @@ zfs_clone_range(znode_t *inzp, uint64_t *inoffp, znode_t *outzp,
 		    RL_WRITER);
 		inlr = zfs_rangelock_enter(&inzp->z_rangelock, inoff, len,
 		    RL_READER);
+	}
+
+	/* Published since the check above: settle and start over. */
+	if (zfs_tmpfile_unsettled(outzp)) {
+		zfs_rangelock_exit(outlr);
+		if (inlr != NULL)
+			zfs_rangelock_exit(inlr);
+		if ((error = zfs_tmpfile_settle(outzp)) != 0)
+			goto out;
+		goto relock;
 	}
 
 	error = zfs_clone_range_locked(inzp, inoff, outzp, outoff, len, cr,
@@ -2804,6 +2834,10 @@ zfs_dedupe_range(znode_t *inzp, uint64_t inoff, znode_t *outzp, uint64_t outoff,
 	if (error != 0)
 		goto out;
 
+	/* A just-published destination's records first (see there). */
+	if ((error = zfs_tmpfile_settle(outzp)) != 0)
+		goto out;
+
 	/*
 	 * Deduplicating nothing trivially succeeds.
 	 */
@@ -2870,6 +2904,7 @@ zfs_dedupe_range(znode_t *inzp, uint64_t inoff, znode_t *outzp, uint64_t outoff,
 	if (zn_has_cached_data(outzp, outoff, outoff + len - 1))
 		zn_flush_cached_data(outzp, B_TRUE);
 
+relock:
 	/*
 	 * Maintain predictable lock order.
 	 */
@@ -2883,6 +2918,15 @@ zfs_dedupe_range(znode_t *inzp, uint64_t inoff, znode_t *outzp, uint64_t outoff,
 		    RL_WRITER);
 		inlr = zfs_rangelock_enter(&inzp->z_rangelock, inoff, len,
 		    RL_READER);
+	}
+
+	/* Published since the check above: settle and start over. */
+	if (zfs_tmpfile_unsettled(outzp)) {
+		zfs_rangelock_exit(outlr);
+		zfs_rangelock_exit(inlr);
+		if ((error = zfs_tmpfile_settle(outzp)) != 0)
+			goto out;
+		goto relock;
 	}
 
 	/*

@@ -123,6 +123,7 @@ zfs_znode_cache_constructor(void *buf, void *arg, int kmflags)
 
 	inode_init_once(ZTOI(zp));
 	list_link_init(&zp->z_link_node);
+	list_link_init(&zp->z_replay_node);
 
 	mutex_init(&zp->z_lock, NULL, MUTEX_DEFAULT, NULL);
 	rw_init(&zp->z_parent_lock, NULL, RW_DEFAULT, NULL);
@@ -148,6 +149,7 @@ zfs_znode_cache_destructor(void *buf, void *arg)
 	znode_t *zp = buf;
 
 	ASSERT(!list_link_active(&zp->z_link_node));
+	ASSERT(!list_link_active(&zp->z_replay_node));
 	mutex_destroy(&zp->z_lock);
 	rw_destroy(&zp->z_parent_lock);
 	rw_destroy(&zp->z_name_lock);
@@ -549,12 +551,14 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp->z_atime_dirty = B_FALSE;
 	zp->z_is_ctldir = B_FALSE;
 	zp->z_suspended = B_FALSE;
+	zp->z_replay_tmpfile = B_FALSE;
 	zp->z_xattr_dir_absent = B_FALSE;
 	zp->z_sa_hdl = NULL;
 	zp->z_mapcnt = 0;
 	zp->z_id = db->db_object;
 	zp->z_blksz = blksz;
 	zp->z_sync_cnt = 0;
+	zp->z_publish_txg = 0;
 
 	zfs_znode_sa_init(zfsvfs, zp, db, obj_type, hdl);
 
@@ -1908,6 +1912,7 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	 * the record is replayed after it.  A change of the size locks the
 	 * whole file.  The size cannot shrink while part of it is locked.
 	 */
+relock:
 	if (len != 0) {
 		lr = zfs_rangelock_enter(&zp->z_rangelock, off, len, RL_WRITER);
 		if (off + len > zp->z_size) {
@@ -1918,6 +1923,19 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	if (lr == NULL) {
 		lr = zfs_rangelock_enter(&zp->z_rangelock, 0, UINT64_MAX,
 		    RL_WRITER);
+	}
+
+	/*
+	 * A truncate below the size or a hole punched in it commits a
+	 * just-published file's records first (zfs_tmpfile_settle()),
+	 * without the range lock: the commit takes range locks of its own.
+	 */
+	if (off < zp->z_size && zfs_tmpfile_unsettled(zp)) {
+		zfs_rangelock_exit(lr);
+		lr = NULL;
+		if ((error = zfs_tmpfile_settle(zp)) != 0)
+			return (error);
+		goto relock;
 	}
 
 	if (off > zp->z_size) {
