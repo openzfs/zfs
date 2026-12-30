@@ -2227,7 +2227,6 @@ dmu_sync_late_arrival(zio_t *pio, objset_t *os, dmu_sync_cb_t *done, zgd_t *zgd,
 	dsa->dsa_done = done;
 	dsa->dsa_zgd = zgd;
 	dsa->dsa_tx = tx;
-	dsa->dsa_dio_verify_fails = NULL;
 
 	/*
 	 * Since we are currently syncing this txg, it's nontrivial to
@@ -2464,7 +2463,6 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 	dsa->dsa_done = done;
 	dsa->dsa_zgd = zgd;
 	dsa->dsa_tx = NULL;
-	dsa->dsa_dio_verify_fails = NULL;
 	list_create(&dsa->dsa_waiters, sizeof (dmu_sync_waiter_t),
 	    offsetof(dmu_sync_waiter_t, dsw_node));
 

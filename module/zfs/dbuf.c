@@ -3014,18 +3014,12 @@ dmu_buf_will_clone_or_dio(dmu_buf_t *db_fake, dmu_tx_t *tx)
 	 * undirty modifications done to this block so far in this txg. This
 	 * includes writes and clones into this block.
 	 *
-	 * If there dirty record associated with this txg from a previous Direct
-	 * I/O write then space accounting cleanup takes place. It is important
-	 * to go ahead free up the space accounting through dbuf_undirty() ->
-	 * dbuf_unoverride() -> zio_free(). Space accountiung for determining
-	 * if a write can occur in zfs_write() happens through dmu_tx_assign().
-	 * This can cause an issue with Direct I/O writes in the case of
-	 * overwriting the same block, because all DVA allocations are being
-	 * done in open-context. Constantly allowing Direct I/O overwrites to
-	 * the same block can exhaust the pools available space leading to
-	 * ENOSPC errors at the DVA allocation part of the ZIO pipeline, which
-	 * will eventually suspend the pool. By cleaning up sapce acccounting
-	 * now, the ENOSPC error can be avoided.
+	 * If this txg has a dirty record from a previous Direct I/O write, its
+	 * block is freed here, through dbuf_undirty() -> dbuf_unoverride() ->
+	 * zio_free(), and no longer counts as dirty data.  Its space becomes
+	 * available when the txg syncs.  A Direct I/O write has allocated and
+	 * written its new block before it gets here, so that the old one is
+	 * still there if the write fails.
 	 *
 	 * Since we are undirtying the record in open-context, we must have a
 	 * hold on the db, so it should never be evicted after calling
@@ -5009,10 +5003,6 @@ dbuf_sync_leaf(dbuf_dirty_record_t *dr, dmu_tx_t *tx)
 	/*
 	 * If this buffer is in the middle of an immediate write, wait for the
 	 * synchronous IO to complete.
-	 *
-	 * This is also valid even with Direct I/O writes setting a dirty
-	 * records override state into DR_IN_DMU_SYNC, because all
-	 * Direct I/O writes happen in open-context.
 	 */
 	while (dr->dt.dl.dr_override_state == DR_IN_DMU_SYNC) {
 		ASSERT(dn->dn_object != DMU_META_DNODE_OBJECT);

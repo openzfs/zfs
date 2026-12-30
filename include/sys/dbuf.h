@@ -151,7 +151,7 @@ typedef struct dbuf_dirty_record {
 			arc_buf_t *dr_data;
 			override_states_t dr_override_state;
 			/*
-			 * The dmu_sync() or Direct I/O write in progress, if
+			 * The dmu_sync() write in progress, if
 			 * dr_override_state is DR_IN_DMU_SYNC.
 			 */
 			struct dmu_sync_arg *dr_sync_arg;

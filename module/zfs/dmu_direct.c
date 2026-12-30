@@ -19,6 +19,7 @@
 #include <sys/zfs_racct.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dmu_objset.h>
+#include <sys/zio_checksum.h>
 
 static abd_t *
 make_abd_for_dbuf(dmu_buf_impl_t *db, abd_t *data, uint64_t offset,
@@ -69,82 +70,136 @@ dmu_read_abd_done(zio_t *zio)
 	abd_free(zio->io_abd);
 }
 
+/*
+ * One block of a Direct I/O write.  The dbuf isn't touched until all blocks
+ * of the write are on disk, so the state of the write is kept here.
+ */
+typedef struct dmu_direct_write {
+	blkptr_t	ddw_bp;		/* where the block was written */
+	uint32_t	ddw_lsize;
+	int		ddw_error;
+	uint8_t		ddw_copies;
+	uint8_t		ddw_gang_copies;
+	boolean_t	ddw_nopwrite;
+	boolean_t	ddw_verify_failed;
+} dmu_direct_write_t;
+
 static void
 dmu_write_direct_ready(zio_t *zio)
 {
-	dmu_sync_ready(zio, NULL, zio->io_private);
+	dmu_direct_write_t *ddw = zio->io_private;
+	blkptr_t *bp = zio->io_bp;
+
+	if (zio->io_error != 0)
+		return;
+
+	if (BP_IS_HOLE(bp)) {
+		/*
+		 * A block of zeros may compress to a hole, but the block
+		 * size still needs to be known for ZIL replay.
+		 */
+		BP_SET_LSIZE(bp, ddw->ddw_lsize);
+	} else if (!BP_IS_EMBEDDED(bp)) {
+		ASSERT0(BP_GET_LEVEL(bp));
+		BP_SET_FILL(bp, 1);
+	}
 }
 
 static void
 dmu_write_direct_done(zio_t *zio)
 {
-	dmu_sync_arg_t *dsa = zio->io_private;
-	dbuf_dirty_record_t *dr = dsa->dsa_dr;
-	dmu_buf_impl_t *db = dr->dr_dbuf;
-	dmu_tx_t *tx = dsa->dsa_tx;
+	dmu_direct_write_t *ddw = zio->io_private;
 
 	abd_free(zio->io_abd);
 
-	mutex_enter(&db->db_mtx);
-	ASSERT0P(db->db_buf);
-	ASSERT0P(dr->dt.dl.dr_data);
-	ASSERT0P(db->db.db_data);
-	db->db_state = DB_UNCACHED;
-	mutex_exit(&db->db_mtx);
-
-	if ((zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
-	    dsa->dsa_dio_verify_fails != NULL)
-		atomic_inc_32(dsa->dsa_dio_verify_fails);
-
-	/*
-	 * dmu_sync_done() owns dsa and frees it after publishing the final
-	 * override state.  The direct-I/O error path still needs the original
-	 * open-context tx to roll the dirty record back with dbuf_undirty().
-	 */
-	dmu_sync_done(zio, NULL, zio->io_private);
-
-	if (zio->io_error != 0) {
-		if (zio->io_post & ZIO_POST_DIO_CHKSUM_ERR)
-			ASSERT3U(zio->io_error, ==, EIO);
-
-		/*
-		 * In the event of an I/O error this block has been freed in
-		 * zio_done() through zio_dva_unallocate(). Calling
-		 * dmu_sync_done() above set dr_override_state to
-		 * DR_NOT_OVERRIDDEN. In this case when dbuf_undirty() calls
-		 * dbuf_unoverride(), it will skip doing zio_free() to free
-		 * this block as that was already taken care of.
-		 *
-		 * Since we are undirtying the record in open-context, we must
-		 * have a hold on the db, so it should never be evicted after
-		 * calling dbuf_undirty().
-		 */
-		mutex_enter(&db->db_mtx);
-		VERIFY3B(dbuf_undirty(db, tx), ==, B_FALSE);
-		mutex_exit(&db->db_mtx);
+	/* On error zio_done() has already freed what was allocated. */
+	ddw->ddw_error = zio->io_error;
+	ddw->ddw_copies = zio->io_prop.zp_copies;
+	ddw->ddw_gang_copies = zio->io_prop.zp_gang_copies;
+	ddw->ddw_nopwrite = !!(zio->io_flags & ZIO_FLAG_NOPWRITE);
+	if (zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) {
+		ASSERT3U(zio->io_error, ==, EIO);
+		ddw->ddw_verify_failed = B_TRUE;
 	}
 
-	kmem_free(zio->io_bp, sizeof (blkptr_t));
-	zio->io_bp = NULL;
+#ifdef ZFS_DEBUG
+	if (zio->io_error == 0 && ddw->ddw_nopwrite) {
+		uint8_t chksum = BP_GET_CHECKSUM(&zio->io_bp_orig);
+
+		ASSERT(BP_EQUAL(zio->io_bp, &zio->io_bp_orig));
+		ASSERT(zio->io_prop.zp_compress != ZIO_COMPRESS_OFF);
+		ASSERT(zio_checksum_table[chksum].ci_flags &
+		    ZCHECKSUM_FLAG_NOPWRITE);
+	}
+#endif
 }
 
-int
+/*
+ * Issue the write of one block as a child of pio.  This leaves the dbuf and
+ * its dirty records alone: until the write has succeeded, an earlier change
+ * to the block in this TXG is still the block's current contents.
+ */
+static void
 dmu_write_direct(zio_t *pio, dmu_buf_impl_t *db, abd_t *data, dmu_tx_t *tx,
-    uint32_t *verify_fails)
+    dmu_direct_write_t *ddw)
 {
 	objset_t *os = db->db_objset;
-	dsl_dataset_t *ds = dmu_objset_ds(os);
+	uint64_t txg = dmu_tx_get_txg(tx);
 	zbookmark_phys_t zb;
-	dbuf_dirty_record_t *dr_head;
+	zio_prop_t zp;
 
-	SET_BOOKMARK(&zb, ds->ds_object,
+	SET_BOOKMARK(&zb, dmu_objset_ds(os)->ds_object,
 	    db->db.db_object, db->db_level, db->db_blkid);
 
 	DB_DNODE_ENTER(db);
-	zio_prop_t zp;
 	dmu_write_policy(os, DB_DNODE(db), db->db_level,
 	    WP_DMU_SYNC | WP_DIRECT_WR, &zp);
+
+	mutex_enter(&db->db_mtx);
+
+	ASSERT3U(txg, >, spa_last_synced_txg(os->os_spa));
+	ASSERT3U(txg, >, spa_syncing_txg(os->os_spa));
+
+	/*
+	 * Disable nopwrite if the current block pointer could change
+	 * before this TXG syncs: by being dirty in an earlier TXG, or by
+	 * being freed (see dmu_sync()).  Check this before copying the
+	 * block pointer, as dmu_sync() does.  A dirty record of this TXG
+	 * doesn't matter, since this write will replace it.
+	 */
+	if (dbuf_find_dirty_lte(db, txg - 1) != NULL ||
+	    dnode_block_freed(DB_DNODE(db), db->db_blkid))
+		zp.zp_nopwrite = B_FALSE;
+
+	/*
+	 * Fill in the current block pointer so that the nopwrite code can
+	 * check if we're writing the same data that's already on disk.
+	 */
+	if (db->db_blkptr != NULL)
+		ddw->ddw_bp = *db->db_blkptr;
+	else
+		BP_ZERO(&ddw->ddw_bp);
+
+	mutex_exit(&db->db_mtx);
 	DB_DNODE_EXIT(db);
+
+	ddw->ddw_lsize = db->db.db_size;
+	zio_nowait(zio_write(pio, os->os_spa, txg, &ddw->ddw_bp, data,
+	    db->db.db_size, db->db.db_size, &zp,
+	    dmu_write_direct_ready, NULL, dmu_write_direct_done, ddw,
+	    ZIO_PRIORITY_SYNC_WRITE, ZIO_FLAG_CANFAIL, &zb));
+}
+
+/*
+ * The write is on disk: make it the block's contents in this TXG, in place
+ * of any earlier change.
+ */
+static void
+dmu_write_direct_install(dmu_buf_impl_t *db, dmu_direct_write_t *ddw,
+    dmu_tx_t *tx)
+{
+	dbuf_dirty_record_t *dr;
+	struct dirty_leaf *dl;
 
 	/*
 	 * Dirty this dbuf with DB_NOFILL since we will not have any data
@@ -154,77 +209,65 @@ dmu_write_direct(zio_t *pio, dmu_buf_impl_t *db, abd_t *data, dmu_tx_t *tx,
 
 	mutex_enter(&db->db_mtx);
 
-	uint64_t txg = dmu_tx_get_txg(tx);
-	ASSERT3U(txg, >, spa_last_synced_txg(os->os_spa));
-	ASSERT3U(txg, >, spa_syncing_txg(os->os_spa));
+	dr = list_head(&db->db_dirty_records);
+	ASSERT3U(dr->dr_txg, ==, dmu_tx_get_txg(tx));
+	dl = &dr->dt.dl;
+	ASSERT0P(db->db_buf);
+	ASSERT0P(db->db.db_data);
+	ASSERT0P(dl->dr_data);
+	ASSERT0(dl->dr_has_raw_params);
+	ASSERT3S(dl->dr_override_state, ==, DR_NOT_OVERRIDDEN);
 
-	dr_head = list_head(&db->db_dirty_records);
-	ASSERT3U(dr_head->dr_txg, ==, txg);
-	dr_head->dt.dl.dr_diowrite = B_TRUE;
-	dr_head->dr_accounted = db->db.db_size;
+	if (ddw->ddw_nopwrite)
+		VERIFY(BP_EQUAL(&ddw->ddw_bp, db->db_blkptr));
 
 	/*
-	 * Disable nopwrite if the current block pointer could change
-	 * before this TXG syncs: by being dirty in an earlier TXG, or by
-	 * being freed in one (see dmu_sync()).  Check this before copying
-	 * the block pointer, as dmu_sync() does.
+	 * Undo the BP_SET_LSIZE() of dmu_write_direct_ready() for an old
+	 * style hole, which is all zeros (see dmu_sync_done()).
 	 */
-	if (list_next(&db->db_dirty_records, dr_head) != NULL) {
-		zp.zp_nopwrite = B_FALSE;
-	} else {
-		DB_DNODE_ENTER(db);
-		if (dnode_block_freed(DB_DNODE(db), db->db_blkid))
-			zp.zp_nopwrite = B_FALSE;
-		DB_DNODE_EXIT(db);
-	}
+	if (BP_IS_HOLE(&ddw->ddw_bp) &&
+	    BP_GET_LOGICAL_BIRTH(&ddw->ddw_bp) == 0)
+		BP_ZERO(&ddw->ddw_bp);
 
-	blkptr_t *bp = kmem_alloc(sizeof (blkptr_t), KM_SLEEP);
-	if (db->db_blkptr != NULL) {
-		/*
-		 * Fill in bp with the current block pointer so that
-		 * the nopwrite code can check if we're writing the same
-		 * data that's already on disk.
-		 */
-		*bp = *db->db_blkptr;
-	} else {
-		memset(bp, 0, sizeof (blkptr_t));
-	}
-
-	ASSERT0(dr_head->dt.dl.dr_has_raw_params);
-	ASSERT3S(dr_head->dt.dl.dr_override_state, ==, DR_NOT_OVERRIDDEN);
-
-	dmu_sync_arg_t *dsa = kmem_zalloc(sizeof (dmu_sync_arg_t), KM_SLEEP);
-	dsa->dsa_dr = dr_head;
-	dsa->dsa_tx = tx;
-	dsa->dsa_dio_verify_fails = verify_fails;
-	list_create(&dsa->dsa_waiters, sizeof (dmu_sync_waiter_t),
-	    offsetof(dmu_sync_waiter_t, dsw_node));
-
-	dr_head->dt.dl.dr_override_state = DR_IN_DMU_SYNC;
-	dr_head->dt.dl.dr_sync_arg = dsa;
+	dr->dr_accounted = db->db.db_size;
+	dl->dr_overridden_by = ddw->ddw_bp;
+	dl->dr_copies = ddw->ddw_copies;
+	dl->dr_gang_copies = ddw->ddw_gang_copies;
+	dl->dr_nopwrite = ddw->ddw_nopwrite;
+	dl->dr_diowrite = B_TRUE;
+	dl->dr_override_state = DR_OVERRIDDEN;
+	db->db_state = DB_UNCACHED;
 
 	mutex_exit(&db->db_mtx);
 
-	dmu_objset_willuse_space(os, dr_head->dr_accounted, tx);
-
-	zio_t *zio = zio_write(pio, os->os_spa, txg, bp, data,
-	    db->db.db_size, db->db.db_size, &zp,
-	    dmu_write_direct_ready, NULL, dmu_write_direct_done, dsa,
-	    ZIO_PRIORITY_SYNC_WRITE, ZIO_FLAG_CANFAIL, &zb);
-
-	if (pio == NULL)
-		return (zio_wait(zio));
-
-	zio_nowait(zio);
-
-	return (0);
+	dmu_objset_willuse_space(db->db_objset, db->db.db_size, tx);
 }
 
+/*
+ * Write whole blocks with Direct I/O.  Either all of them are written, or on
+ * error none: every block then keeps the contents it had, including changes
+ * made earlier in this TXG, which the caller may have logged or reported as
+ * written.  The caller must keep others from changing or syncing out these
+ * blocks meanwhile (the ZPL holds the range lock), and tx keeps the TXG open.
+ *
+ * With copy, write from a private copy of the data, so the checksum covers the
+ * bytes written even if the caller changes its buffer meanwhile.
+ */
 static int
 dmu_write_abd_impl(dnode_t *dn, uint64_t offset, uint64_t size,
-    abd_t *data, dmu_flags_t flags, dmu_tx_t *tx, uint32_t *verify_fails)
+    abd_t *data, dmu_flags_t flags, dmu_tx_t *tx, boolean_t copy,
+    boolean_t *verify_failed)
 {
+	/*
+	 * abd_alloc_for_io() takes at most SPA_MAXBLOCKSIZE, so the copy of a
+	 * larger range consists of pieces of whole blocks.
+	 */
+	const uint64_t piece = (SPA_MAXBLOCKSIZE / dn->dn_datablksz) *
+	    dn->dn_datablksz;
+	const int npieces = copy ? DIV_ROUND_UP(size, piece) : 0;
+	abd_t **pieces = NULL;
 	dmu_buf_t **dbp;
+	dmu_direct_write_t *ddws;
 	spa_t *spa = dn->dn_objset->os_spa;
 	int numbufs, err;
 
@@ -235,25 +278,60 @@ dmu_write_abd_impl(dnode_t *dn, uint64_t offset, uint64_t size,
 	if (err)
 		return (err);
 
+	if (copy) {
+		pieces = kmem_alloc(npieces * sizeof (abd_t *), KM_SLEEP);
+		for (int i = 0; i < npieces; i++) {
+			uint64_t off = i * piece;
+			uint64_t len = MIN(piece, size - off);
+
+			pieces[i] = abd_alloc_for_io(len, B_FALSE);
+			abd_copy_off(pieces[i], data, 0, off, len);
+		}
+	}
+
+	ddws = vmem_zalloc(numbufs * sizeof (dmu_direct_write_t), KM_SLEEP);
 	zio_t *pio = zio_root(spa, NULL, NULL, ZIO_FLAG_CANFAIL);
 
-	for (int i = 0; i < numbufs && err == 0; i++) {
+	for (int i = 0; i < numbufs; i++) {
 		dmu_buf_impl_t *db = (dmu_buf_impl_t *)dbp[i];
 
-		abd_t *abd = abd_get_offset_size(data,
-		    db->db.db_offset - offset, dn->dn_datablksz);
+		uint64_t off = db->db.db_offset - offset;
+		abd_t *abd = copy ?
+		    abd_get_offset_size(pieces[off / piece], off % piece,
+		    dn->dn_datablksz) :
+		    abd_get_offset_size(data, off, dn->dn_datablksz);
 
 		zfs_racct_write(spa, db->db.db_size, 1, flags);
-		err = dmu_write_direct(pio, db, abd, tx, verify_fails);
-		ASSERT0(err);
+		dmu_write_direct(pio, db, abd, tx, &ddws[i]);
 	}
 
 	err = zio_wait(pio);
 
-	/*
-	 * The dbuf must be held until the Direct I/O write has completed in
-	 * the event there was any errors and dbuf_undirty() was called.
-	 */
+	for (int i = 0; i < npieces; i++)
+		abd_free(pieces[i]);
+	if (copy)
+		kmem_free(pieces, npieces * sizeof (abd_t *));
+
+	for (int i = 0; i < numbufs; i++) {
+		dmu_direct_write_t *ddw = &ddws[i];
+
+		if (err == 0) {
+			ASSERT0(ddw->ddw_error);
+			dmu_write_direct_install((dmu_buf_impl_t *)dbp[i],
+			    ddw, tx);
+			continue;
+		}
+
+		if (ddw->ddw_verify_failed && verify_failed != NULL)
+			*verify_failed = B_TRUE;
+
+		/* Free the blocks that were written. */
+		if (ddw->ddw_error == 0 && !ddw->ddw_nopwrite &&
+		    !BP_IS_HOLE(&ddw->ddw_bp))
+			zio_free(spa, dmu_tx_get_txg(tx), &ddw->ddw_bp);
+	}
+
+	vmem_free(ddws, numbufs * sizeof (dmu_direct_write_t));
 	dmu_buf_rele_array(dbp, numbufs, FTAG);
 
 	return (err);
@@ -263,7 +341,8 @@ int
 dmu_write_abd(dnode_t *dn, uint64_t offset, uint64_t size,
     abd_t *data, dmu_flags_t flags, dmu_tx_t *tx)
 {
-	return (dmu_write_abd_impl(dn, offset, size, data, flags, tx, NULL));
+	return (dmu_write_abd_impl(dn, offset, size, data, flags, tx,
+	    B_FALSE, NULL));
 }
 
 int
@@ -393,39 +472,14 @@ dmu_read_uio_direct(dnode_t *dn, zfs_uio_t *uio, uint64_t size,
 	return (err);
 }
 
-/*
- * Issue the write from a private copy of the data, so the checksum covers
- * the bytes written even if the caller changes its buffer meanwhile.
- * abd_alloc_for_io() takes at most SPA_MAXBLOCKSIZE, so a larger range goes
- * out in pieces of whole blocks.
- */
-static int
-dmu_write_abd_copy(dnode_t *dn, uint64_t offset, uint64_t size,
-    abd_t *data, dmu_flags_t flags, dmu_tx_t *tx)
-{
-	uint64_t chunk = (SPA_MAXBLOCKSIZE / dn->dn_datablksz) *
-	    dn->dn_datablksz;
-	int err = 0;
-
-	for (uint64_t off = 0; off < size && err == 0; off += chunk) {
-		uint64_t len = MIN(chunk, size - off);
-		abd_t *copy = abd_alloc_for_io(len, B_FALSE);
-
-		abd_copy_off(copy, data, 0, off, len);
-		err = dmu_write_abd(dn, offset + off, len, copy, flags, tx);
-		abd_free(copy);
-	}
-
-	return (err);
-}
-
 int
 dmu_write_uio_direct(dnode_t *dn, zfs_uio_t *uio, uint64_t size,
     dmu_flags_t flags, dmu_tx_t *tx)
 {
 	offset_t offset = zfs_uio_offset(uio);
 	offset_t page_index = (offset - zfs_uio_soffset(uio)) >> PAGESHIFT;
-	uint32_t verify_fails = 0;
+	boolean_t copy = !!(uio->uio_extflg & UIO_DIO_BOUNCE);
+	boolean_t verify_failed = B_FALSE;
 	int err;
 
 	ASSERT(uio->uio_extflg & UIO_DIRECT);
@@ -433,22 +487,17 @@ dmu_write_uio_direct(dnode_t *dn, zfs_uio_t *uio, uint64_t size,
 
 	abd_t *data = abd_alloc_from_pages(&uio->uio_dio.pages[page_index],
 	    offset & (PAGESIZE - 1), size);
-	if (uio->uio_extflg & UIO_DIO_BOUNCE) {
-		err = dmu_write_abd_copy(dn, offset, size, data, flags, tx);
-	} else {
+	err = dmu_write_abd_impl(dn, offset, size, data, flags, tx, copy,
+	    &verify_failed);
+	/*
+	 * The verify fails when the caller changes the buffer while the
+	 * write is in flight.  Write this range again from a private copy,
+	 * and copy for the rest of this request too.
+	 */
+	if (err != 0 && verify_failed && !copy) {
+		uio->uio_extflg |= UIO_DIO_BOUNCE | UIO_DIO_CKSUM_RETRIED;
 		err = dmu_write_abd_impl(dn, offset, size, data, flags, tx,
-		    &verify_fails);
-		/*
-		 * The verify fails when the caller changes the buffer while
-		 * the write is in flight.  Write this range again from a
-		 * private copy, and copy for the rest of this request too.
-		 */
-		if (err != 0 && verify_fails != 0) {
-			uio->uio_extflg |= UIO_DIO_BOUNCE |
-			    UIO_DIO_CKSUM_RETRIED;
-			err = dmu_write_abd_copy(dn, offset, size, data,
-			    flags, tx);
-		}
+		    B_TRUE, NULL);
 	}
 	abd_free(data);
 
