@@ -980,8 +980,13 @@ libzfs_run_process_impl(const char *path, char *argv[], char *env[], int flags,
 		while ((error = waitpid(pid, &status, 0)) == -1 &&
 		    errno == EINTR)
 			;
-		if (error < 0 || !WIFEXITED(status))
+		if (error < 0 || !WIFEXITED(status)) {
+			if (lines != NULL) {
+				(void) close(link[0]);
+				(void) close(link[1]);
+			}
 			return (-1);
+		}
 
 		if (lines != NULL) {
 			close(link[1]);
@@ -990,6 +995,11 @@ libzfs_run_process_impl(const char *path, char *argv[], char *env[], int flags,
 		return (WEXITSTATUS(status));
 	}
 
+	/* fork() failed */
+	if (lines != NULL) {
+		(void) close(link[0]);
+		(void) close(link[1]);
+	}
 	return (-1);
 }
 
