@@ -137,6 +137,7 @@ ZTS_DATA_FILES = \
 	functional/bclone/bclone_common.kshlib \
 	functional/bclone/bclone_corner_cases.kshlib \
 	functional/block_cloning/block_cloning.kshlib \
+	functional/block_cloning/block_cloning_brt.kshlib \
 	functional/cache/cache.cfg \
 	functional/cache/cache.kshlib \
 	functional/cachefile/cachefile.cfg \
@@ -668,6 +669,8 @@ ZTS_SCRIPT_FILES = \
 	functional/block_cloning/block_cloning_sparse_past_eof.ksh \
 	functional/block_cloning/block_cloning_resilver_free.ksh \
 	functional/block_cloning/block_cloning_avail_during_sync.ksh \
+	functional/block_cloning/block_cloning_brt_damaged.ksh \
+	functional/block_cloning/block_cloning_brt_read_error.ksh \
 	functional/block_cloning/block_cloning_free_while_syncing.ksh \
 	functional/bootfs/bootfs_001_pos.ksh \
 	functional/bootfs/bootfs_002_neg.ksh \

@@ -157,6 +157,12 @@ struct brt_vdev {
 	 * Entries to sync.
 	 */
 	avl_tree_t	bv_tree;
+	/*
+	 * Entries that could not be read to add references to them.  Blocks
+	 * listed here are not freed until the pool is exported.
+	 */
+	kmutex_t	bv_uncounted_lock;
+	avl_tree_t	bv_uncounted;
 };
 
 /*
@@ -193,6 +199,7 @@ typedef struct brt_entry {
 	blkptr_t	bre_bp;
 	uint64_t	bre_count;
 	uint64_t	bre_pcount;
+	uint64_t	bre_txg;	/* only in bv_uncounted */
 } brt_entry_t;
 
 #ifdef	__cplusplus

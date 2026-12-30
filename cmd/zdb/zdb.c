@@ -6443,6 +6443,7 @@ static const char *zdb_ot_extname[] = {
 typedef struct zdb_brt_entry {
 	dva_t		zbre_dva;
 	uint64_t	zbre_refcount;
+	boolean_t	zbre_unknown;	/* the BRT entry can't be read */
 	avl_node_t	zbre_node;
 } zdb_brt_entry_t;
 
@@ -6476,6 +6477,7 @@ typedef struct zdb_cb {
 	uint32_t	**zcb_vd_obsolete_counts;
 	avl_tree_t	zcb_brt;
 	boolean_t	zcb_brt_is_active;
+	uint64_t	zcb_brt_unreadable;
 } zdb_cb_t;
 
 /* test if two DVA offsets from same vdev are within the same metaslab */
@@ -6821,6 +6823,9 @@ ddt_done:
 		 * To do this, we keep our own in-memory BRT. For each block
 		 * we haven't seen before, we look it up in the real BRT. If
 		 * we see the block again, we count it as a clone.
+		 *
+		 * If its entry can't be read, any number of references may be
+		 * right.
 		 */
 		zdb_brt_entry_t zbre_search, *zbre;
 		avl_index_t where;
@@ -6828,22 +6833,28 @@ ddt_done:
 		zbre_search.zbre_dva = bp->blk_dva[0];
 		zbre = avl_find(&zcb->zcb_brt, &zbre_search, &where);
 		if (zbre == NULL) {
-			uint64_t refcnt =
-			    brt_entry_get_refcount(zcb->zcb_spa, bp);
-			if (refcnt > 0) {
+			uint64_t refcnt = 0;
+			boolean_t unknown =
+			    brt_entry_get_refcount(zcb->zcb_spa, bp,
+			    &refcnt) != 0 && !BP_IS_METADATA(bp);
+			if (unknown)
+				zcb->zcb_brt_unreadable++;
+			if (refcnt > 0 || unknown) {
 				brt_block = B_TRUE;
 				zbre = kmem_zalloc(sizeof (zdb_brt_entry_t),
 				    KM_SLEEP);
 				zbre->zbre_dva = bp->blk_dva[0];
 				zbre->zbre_refcount = refcnt;
+				zbre->zbre_unknown = unknown;
 				avl_insert(&zcb->zcb_brt, zbre, where);
 			}
 		} else {
 			brt_block = B_TRUE;
-			if (zbre->zbre_refcount > 0) {
+			if (zbre->zbre_refcount > 0 || zbre->zbre_unknown) {
 				zcb->zcb_clone_asize += BP_GET_ASIZE(bp);
 				zcb->zcb_clone_blocks++;
-				zbre->zbre_refcount--;
+				if (!zbre->zbre_unknown)
+					zbre->zbre_refcount--;
 				claimed = B_TRUE;
 			}
 		}
@@ -7851,6 +7862,11 @@ zdb_leak_fini(spa_t *spa, zdb_cb_t *zcb)
 			kmem_free(zbre, sizeof (zdb_brt_entry_t));
 		}
 		avl_destroy(&zcb->zcb_brt);
+		if (zcb->zcb_brt_unreadable != 0) {
+			(void) printf("BRT entries of %llu blocks could not be "
+			    "read; their references were not checked\n",
+			    (u_longlong_t)zcb->zcb_brt_unreadable);
+		}
 	}
 
 	if (dump_opt['L'])

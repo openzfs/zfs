@@ -444,6 +444,12 @@ struct spa {
 	uint64_t	spa_brt_rangesize;	/* pool's BRT range size */
 	krwlock_t	spa_brt_lock;		/* Protects brt_vdevs/nvdevs */
 	uint64_t	spa_brt_unborn;		/* unborn clones saved */
+	bplist_t	spa_brt_deferred;	/* frees to retry, see brt.c */
+	uint64_t	spa_brt_leaked;		/* leaked, not yet charged */
+	uint64_t	spa_brt_leaked_comp;
+	uint64_t	spa_brt_leaked_uncomp;
+	uint32_t	spa_brt_unreadable;	/* read error since load */
+	uint64_t	spa_brt_uncounted_txg;	/* last in bv_uncounted, or 0 */
 	kmutex_t	spa_vdev_top_lock;	/* dueling offline/remove */
 	kmutex_t	spa_proc_lock;		/* protects spa_proc* */
 	kcondvar_t	spa_proc_cv;		/* spa_proc_state transitions */

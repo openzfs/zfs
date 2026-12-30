@@ -456,6 +456,21 @@ zap_prefetch_uint64_by_dnode(dnode_t *dn, const uint64_t *key, int key_numints)
 }
 
 int
+zap_read_leaves_uint64_by_dnode(dnode_t *dn, const uint64_t *keys,
+    uint_t nkeys, boolean_t prefetch)
+{
+	zap_t *zap;
+	int err =
+	    zap_lock_by_dnode(dn, NULL, RW_READER, TRUE, FALSE, FTAG, &zap);
+	if (err != 0)
+		return (err);
+
+	err = fzap_read_leaves(zap, keys, nkeys, prefetch);
+	zap_unlock(zap, FTAG);
+	return (err);
+}
+
+int
 zap_prefetch_uint64(objset_t *os, uint64_t zapobj, const uint64_t *key,
     int key_numints)
 {

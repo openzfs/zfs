@@ -1,0 +1,278 @@
+#!/bin/ksh -p
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Helpers for the tests that make a part of the block cloning table (BRT)
+# unreadable.
+#
+
+. $STF_SUITE/tests/functional/block_cloning/block_cloning.kshlib
+. $STF_SUITE/include/kstat.shlib
+
+typeset BRT_DIR=$TEST_BASE_DIR/bclone_brt
+typeset BRT_VDEV=$BRT_DIR/vdev
+typeset BRT_SEED=$BRT_DIR/seed
+typeset -i BRT_BS=16384
+typeset -i BRT_BLOCKS=256
+
+# Flush the DDT log every txg, so that ddtprune finds the entries.
+function brt_dedup_setup
+{
+	log_must save_tunable DEDUP_LOG_TXG_MAX
+	log_must set_tunable32 DEDUP_LOG_TXG_MAX 1
+	log_must save_tunable DEDUP_LOG_FLUSH_ENTRIES_MIN
+	log_must set_tunable32 DEDUP_LOG_FLUSH_ENTRIES_MIN 100000
+}
+
+function brt_dedup_cleanup
+{
+	restore_tunable DEDUP_LOG_TXG_MAX
+	restore_tunable DEDUP_LOG_FLUSH_ENTRIES_MIN
+}
+
+function brt_cleanup
+{
+	zinject -c all >/dev/null 2>&1
+	if is_pool_suspended $TESTPOOL; then
+		zpool clear $TESTPOOL
+	fi
+	poolexists $TESTPOOL && destroy_pool $TESTPOOL
+	restore_tunable TXG_TIMEOUT
+	log_must rm -rf $BRT_DIR
+}
+
+function brt_setup
+{
+	log_must mkdir -p $BRT_DIR
+	log_must dd if=/dev/urandom of=$BRT_SEED bs=$BRT_BS count=$BRT_BLOCKS
+	# No txg may sync on its own between the steps of a test.
+	log_must save_tunable TXG_TIMEOUT
+	log_must set_tunable32 TXG_TIMEOUT 600
+}
+
+#
+# Create the pool with a file, src, and two clones of it, c1 and c2, so that
+# every block has an entry with two additional references in the BRT.  With
+# "dedup", the blocks have the dedup bit, but were pruned from the DDT.
+#
+function brt_create_pool # [dedup]
+{
+	poolexists $TESTPOOL && destroy_pool $TESTPOOL
+	log_must rm -f $BRT_VDEV
+	log_must truncate -s 128M $BRT_VDEV
+	log_must zpool create -f -O compression=off -O recordsize=$BRT_BS \
+	    $TESTPOOL $BRT_VDEV
+	log_must zfs create $TESTPOOL/$TESTFS
+	BRT_MNT=$(get_prop mountpoint $TESTPOOL/$TESTFS)
+	[[ $1 == dedup ]] && log_must zfs set dedup=on $TESTPOOL/$TESTFS
+	log_must dd if=$BRT_SEED of=$BRT_MNT/src bs=$BRT_BS
+	sync_pool $TESTPOOL
+	if [[ $1 == dedup ]]; then
+		# ddtprune skips entries that are less than a second old.
+		sleep 2
+		log_must zpool ddtprune -p 100 $TESTPOOL
+		sync_pool $TESTPOOL
+		log_must eval "zdb -D $TESTPOOL | grep -q 'DDTs are empty'"
+	fi
+	log_must clonefile -f $BRT_MNT/src $BRT_MNT/c1
+	log_must clonefile -f $BRT_MNT/src $BRT_MNT/c2
+	sync_pool $TESTPOOL
+	log_must test "$(get_pool_prop bclonesaved $TESTPOOL)" -eq \
+	    $((2 * BRT_BS * BRT_BLOCKS))
+}
+
+function brt_import
+{
+	log_must zpool import -d $BRT_DIR $TESTPOOL
+	#
+	# For a few txgs after an import, the pool doesn't process the blocks
+	# of deleted files.  Let them pass.  "zpool sync" syncs several.
+	#
+	sync_pool $TESTPOOL
+	sync_pool $TESTPOOL
+	sync_pool $TESTPOOL
+}
+
+# Nothing of the BRT is cached after this.
+function brt_reimport
+{
+	log_must zpool export $TESTPOOL
+	brt_import
+}
+
+# Sync the open txg and no other.
+function brt_sync_one
+{
+	log_must zfs set test:sync=$RANDOM $TESTPOOL
+}
+
+#
+# Sync the frees of what was just deleted.  Frees that are deferred are
+# processed by the next txg that has something else to sync.
+#
+function brt_sync_frees
+{
+	sync_pool $TESTPOOL
+	brt_sync_one
+	sync_pool $TESTPOOL
+}
+
+#
+# Print the object number of the ZAP with the entries of the BRT of vdev 0.
+# It is allocated just before the object in the pool directory, but not always
+# next to it.
+#
+function brt_entries_object # [entries]
+{
+	typeset -i entries=${1:-$BRT_BLOCKS}
+	typeset -i vdevobj obj d
+	typeset out=$BRT_DIR/zdb.out
+
+	vdevobj=$(zdb -dddd $TESTPOOL 1 | \
+	    awk '/com.fudosecurity:brt:vdev:0 / { print $NF; exit }')
+	((vdevobj > 0)) || return 1
+	for d in 1 2 3 4 5 6 7 8; do
+		for obj in $((vdevobj - d)) $((vdevobj + d)); do
+			((obj > 1)) || continue
+			zdb -dddd $TESTPOOL $obj >$out 2>/dev/null
+			if grep -q 'Fat ZAP stats' $out && \
+			    grep -q "ZAP entries: $entries\$" $out; then
+				echo $obj
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+# Print where the data blocks of a file are, in the order of the file.
+function brt_file_blocks # file
+{
+	zdb -vvvvv -O $TESTPOOL/$TESTFS $1 | awk '/ L0 / { print $3 }'
+}
+
+# Print the object number of the DDT ZAP of a class.
+function brt_ddt_object # class
+{
+	typeset dir
+
+	dir=$(zdb -dddd $TESTPOOL 1 | awk '/DDT-sha256 / { print $NF }')
+	zdb -dddd $TESTPOOL $dir | awk "/DDT-sha256-zap-$1/ { print \$NF }"
+}
+
+#
+# Print the number of BRT entries whose leaf is in block 1 of the ZAP, and
+# offset:size of each copy of that block on the vdev, in hex.
+#
+function brt_leaf_copies # object
+{
+	zdb -dddddd $TESTPOOL $1 | awk '
+	    $2 == "L0" && $1 != "0" {
+		for (i = 3; i <= NF && $i ~ /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/;
+		    i++) {
+			sub(/^[^:]*:/, "", $i)
+			print $i
+		}
+		exit
+	    }'
+}
+
+# Make all reads of that leaf fail.  Its ZAP header stays readable.
+function brt_inject # object
+{
+	log_must zinject -b "$(printf '0:%x:0:1' $1)" -e io $TESTPOOL
+}
+
+function brt_inject_count
+{
+	zinject | awk -v pool=$TESTPOOL '$2 == pool { n += $NF }
+	    END { print n + 0 }'
+}
+
+# Drop from memory what was read of the BRT.  The pool must have a file to read.
+function brt_evict # file
+{
+	log_must save_tunable DBUF_CACHE_MAX_BYTES
+	log_must set_tunable64 DBUF_CACHE_MAX_BYTES 4096
+	log_must dd if=$1 of=/dev/null bs=$BRT_BS
+	sleep 2
+	log_must zinject -a
+	log_must restore_tunable DBUF_CACHE_MAX_BYTES
+}
+
+function brt_check_injected
+{
+	typeset -i n=$(brt_inject_count)
+
+	log_note "$n reads of the BRT failed"
+	((n > 0)) || log_fail "the BRT wasn't read"
+}
+
+function brt_check_files # file...
+{
+	typeset f
+
+	for f in "$@"; do
+		log_must cmp $BRT_SEED $BRT_MNT/$f
+	done
+}
+
+#
+# Overwrite the free space of the pool, so that anything that was freed while
+# it is in use is damaged.
+#
+function brt_reuse_space
+{
+	typeset -i i
+
+	for i in 1 2 3; do
+		dd if=/dev/urandom of=$BRT_MNT/fill bs=1M >/dev/null 2>&1
+		sync_pool $TESTPOOL
+		log_must rm $BRT_MNT/fill
+		sync_pool $TESTPOOL
+		sync_pool $TESTPOOL
+	done
+}
+
+#
+# Run zdb -b.  No block may be claimed twice, that is, be in use and free.
+# The number of blocks that the BRT gives too many references must be $1, and
+# the space that is allocated but not in use at all must be $2 bytes.
+#
+function brt_check_zdb # refs bytes
+{
+	typeset out=$BRT_DIR/zdb.out
+	typeset -i rc refs bytes
+
+	zdb -b $TESTPOOL >$out 2>&1
+	rc=$?
+	if grep -Eq 'block claim error|DOUBLE ALLOC|DOUBLE FREE' $out; then
+		grep -E 'claim error|DOUBLE' $out | head -5
+		log_fail "zdb found blocks that are free, but in use"
+	fi
+	# It exits 2 if it found leaks, 3 on errors.
+	if ((rc != 0 && rc != 2)); then
+		tail -20 $out
+		log_fail "zdb -b exited $rc"
+	fi
+	refs=$(grep -c '^BRT leak:' $out)
+	bytes=$(awk '/^leaked space:/ { n += $NF } END { print n + 0 }' $out)
+	log_must test $refs -eq $1
+	log_must test $bytes -eq $2
+}
+
+# The number of blocks whose reference was leaked, according to the pool.
+function brt_leaked_blocks
+{
+	echo $(($(get_pool_prop leaked $TESTPOOL) / BRT_BS))
+}

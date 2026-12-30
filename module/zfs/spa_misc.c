@@ -850,6 +850,7 @@ spa_add(const char *name, nvlist_t *config, const char *altroot)
 
 	for (int t = 0; t < TXG_SIZE; t++)
 		bplist_create(&spa->spa_free_bplist[t]);
+	bplist_create(&spa->spa_brt_deferred);
 
 	(void) strlcpy(spa->spa_name, name, sizeof (spa->spa_name));
 	spa->spa_state = POOL_STATE_UNINITIALIZED;
@@ -1006,6 +1007,7 @@ spa_remove(spa_t *spa)
 
 	for (int t = 0; t < TXG_SIZE; t++)
 		bplist_destroy(&spa->spa_free_bplist[t]);
+	bplist_destroy(&spa->spa_brt_deferred);
 
 	zio_checksum_templates_free(spa);
 

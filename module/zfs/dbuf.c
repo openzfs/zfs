@@ -4912,6 +4912,66 @@ dbuf_sync_lightweight(dbuf_dirty_record_t *dr, dmu_tx_t *tx)
 }
 
 /*
+ * The clone in this dirty record can't be referenced in the BRT, because that
+ * can't be read.  Write a copy of the block, as it is on disk, and reference
+ * that instead.
+ */
+noinline static void
+dbuf_sync_copy_clone(dbuf_dirty_record_t *dr, dmu_tx_t *tx)
+{
+	dmu_buf_impl_t *db = dr->dr_dbuf;
+	objset_t *os = dr->dr_dnode->dn_objset;
+	spa_t *spa = os->os_spa;
+	const blkptr_t *obp = &dr->dt.dl.dr_overridden_by;
+	uint64_t psize = BP_GET_PSIZE(obp);
+	zio_flag_t flags = ZIO_FLAG_MUSTSUCCEED;
+	zbookmark_phys_t zb;
+	zio_prop_t zp;
+	blkptr_t bp;
+
+	SET_BOOKMARK(&zb, dmu_objset_id(os), db->db.db_object, db->db_level,
+	    db->db_blkid);
+
+	/* If we can't read it now, we can't sync this TXG. */
+	abd_t *abd = abd_alloc_for_io(psize, B_FALSE);
+	while (zio_wait(zio_read(NULL, spa, obp, abd, psize, NULL, NULL,
+	    ZIO_PRIORITY_SYNC_READ, ZIO_FLAG_CANFAIL | ZIO_FLAG_RAW, &zb)) !=
+	    0) {
+		zio_suspend(spa, NULL, ZIO_SUSPEND_IOERR);
+		zio_resume_wait(spa);
+	}
+
+	dmu_write_policy(os, dr->dr_dnode, 0, 0, &zp);
+	zp.zp_type = BP_GET_TYPE(obp);
+	zp.zp_checksum = BP_GET_CHECKSUM(obp);
+	zp.zp_compress = BP_GET_COMPRESS(obp);
+	zp.zp_copies = MIN(BP_GET_NDVAS(obp), spa_max_replication(spa));
+	zp.zp_gang_copies = MAX(zp.zp_gang_copies, zp.zp_copies);
+	zp.zp_dedup = zp.zp_dedup_verify = zp.zp_nopwrite = B_FALSE;
+	zp.zp_encrypt = BP_IS_PROTECTED(obp);
+	if (zp.zp_encrypt) {
+		zp.zp_byteorder = BP_GET_BYTEORDER(obp);
+		zio_crypt_decode_params_bp(obp, zp.zp_salt, zp.zp_iv);
+		zio_crypt_decode_mac_bp(obp, zp.zp_mac);
+		zp.zp_gang_copies = MIN(zp.zp_gang_copies, SPA_DVAS_PER_BP - 1);
+		flags |= ZIO_FLAG_RAW;
+	} else if (zp.zp_compress != ZIO_COMPRESS_OFF) {
+		flags |= ZIO_FLAG_RAW_COMPRESS;
+	}
+
+	BP_ZERO(&bp);
+	VERIFY0(zio_wait(zio_write(NULL, spa, tx->tx_txg, &bp, abd,
+	    BP_GET_LSIZE(obp), psize, &zp, NULL, NULL, NULL, NULL,
+	    ZIO_PRIORITY_ASYNC_WRITE, flags, &zb)));
+	abd_free(abd);
+	BP_SET_FILL(&bp, 1);
+
+	mutex_enter(&db->db_mtx);
+	dr->dt.dl.dr_overridden_by = bp;
+	mutex_exit(&db->db_mtx);
+}
+
+/*
  * dbuf_sync_leaf() is called recursively from dbuf_sync_list() so it is
  * critical the we not allow the compiler to inline this function in to
  * dbuf_sync_list() thereby drastically bloating the stack usage.
@@ -4928,6 +4988,11 @@ dbuf_sync_leaf(dbuf_dirty_record_t *dr, dmu_tx_t *tx)
 	ASSERT(dmu_tx_is_syncing(tx));
 
 	dprintf_dbuf_bp(db, db->db_blkptr, "blkptr=%p", db->db_blkptr);
+
+	if (db->db_blkid != DMU_BONUS_BLKID && dr->dt.dl.dr_brtwrite &&
+	    brt_clone_uncounted(dmu_objset_spa(db->db_objset),
+	    &dr->dt.dl.dr_overridden_by, txg))
+		dbuf_sync_copy_clone(dr, tx);
 
 	mutex_enter(&db->db_mtx);
 	/*

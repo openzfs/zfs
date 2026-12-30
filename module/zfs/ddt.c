@@ -1943,6 +1943,62 @@ ddt_unload(spa_t *spa)
 }
 
 /*
+ * Tell if ddt_addref() can be expected to take a reference to this block.
+ *
+ * Changes that are only in the log are seen only before the pool starts to
+ * sync, since the log trees can't be searched while they are being synced.
+ */
+boolean_t
+ddt_contains(spa_t *spa, const blkptr_t *bp)
+{
+	ddt_t *ddt = spa->spa_ddt[BP_GET_CHECKSUM(bp)];
+	ddt_key_t ddk;
+	boolean_t found = B_FALSE;
+
+	if (ddt == NULL || ddt->ddt_version == DDT_VERSION_UNCONFIGURED)
+		return (B_FALSE);
+
+	ddt_key_fill(&ddk, bp);
+
+	/*
+	 * Once the last entry is gone, syncing context resets ddt_flags, and
+	 * ddt_free() could then not tell where ddt_alloc() got this from.  So
+	 * always use the traditional kind, which has room for a flat one too.
+	 */
+	ddt_entry_t *dde = kmem_cache_alloc(ddt_entry_trad_cache, KM_SLEEP);
+	memset(dde, 0, DDT_ENTRY_TRAD_SIZE);
+	dde->dde_key = ddk;
+
+	ddt_lightweight_entry_t ddlwe;
+	if ((ddt->ddt_flags & DDT_FLAG_LOG) && !spa->spa_sync_on &&
+	    ddt_log_find_key(ddt, &ddk, &ddlwe, NULL)) {
+		memcpy(dde->dde_phys, &ddlwe.ddlwe_phys, DDT_PHYS_SIZE(ddt));
+		found = ddt_entry_lookup_is_valid(ddt, bp, dde);
+		goto out;
+	}
+
+	/*
+	 * Stop at the entry, or at an object that can't be read.  ddt_lookup()
+	 * doesn't look further than the entry either, and after a read error
+	 * it doesn't let ddt_addref() use an entry that it finds later.
+	 */
+	for (ddt_type_t type = 0; type < DDT_TYPES; type++) {
+		for (ddt_class_t class = 0; class < DDT_CLASSES; class++) {
+			int error = ddt_object_lookup_open(ddt, type,
+			    class, dde);
+			if (error == ENOENT)
+				continue;
+			found = (error == 0 &&
+			    ddt_entry_lookup_is_valid(ddt, bp, dde));
+			goto out;
+		}
+	}
+out:
+	kmem_cache_free(ddt_entry_trad_cache, dde);
+	return (found);
+}
+
+/*
  * Whether the DDT walk of a scan, which covers the classes up to
  * max_class, visits this block.  The key alone is not enough: a block
  * whose unique entry was pruned keeps its dedup bit, and the same data
