@@ -96,6 +96,7 @@ log_must set_tunable64 KEEP_LOG_SPACEMAPS_AT_EXPORT 1
 log_must zpool export $TESTPOOL1
 
 log_must set_tunable64 METASLAB_DEBUG_LOAD 1
+typeset start=$(date +%s)
 log_note "Starting zpool import in background at" $(date +'%H:%M:%S')
 zpool import -d $DEVICE_DIR -f $guid &
 
@@ -112,7 +113,9 @@ while [[ -n $(jobs) ]]; do
 done
 log_note "zpool import completed at" $(date +'%H:%M:%S')
 
-entries=$(kstat dbgmsg | grep "spa_import_progress_set_notes_impl(): 'testpool1'" | wc -l)
+# The log can still have the notes of earlier imports of a pool with this name.
+entries=$(kstat dbgmsg | awk -v start=$start '$1 >= start' | \
+    grep -c "spa_import_progress_set_notes_impl(): '$TESTPOOL1'")
 log_note "found $entries progress notes in dbgmsg"
 log_must test $entries -gt 20
 
