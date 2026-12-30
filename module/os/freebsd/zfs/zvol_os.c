@@ -879,6 +879,11 @@ zvol_cdev_write(struct cdev *dev, struct uio *uio_s, int ioflag)
 	    (zv->zv_objset->os_sync == ZFS_SYNC_ALWAYS);
 
 	rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+	/* The volume may have become read-only since it was opened. */
+	if (zv->zv_flags & ZVOL_RDONLY) {
+		rw_exit(&zv->zv_suspend_lock);
+		return (SET_ERROR(EROFS));
+	}
 	error = zvol_ensure_zilog(zv);
 	if (error != 0) {
 		rw_exit(&zv->zv_suspend_lock);
@@ -1130,6 +1135,12 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 		rw_exit(&zv->zv_suspend_lock);
 		break;
 	case DIOCGDELETE:
+		/* Nothing above checks this; GEOM returns EPERM as well. */
+		if (!(fflag & FWRITE)) {
+			error = SET_ERROR(EPERM);
+			break;
+		}
+
 		if (!zvol_unmap_enabled)
 			break;
 
@@ -1144,6 +1155,11 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 			break;
 		}
 		rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+		if (zv->zv_flags & ZVOL_RDONLY) {
+			rw_exit(&zv->zv_suspend_lock);
+			error = SET_ERROR(EROFS);
+			break;
+		}
 		error = zvol_ensure_zilog(zv);
 		if (error != 0) {
 			rw_exit(&zv->zv_suspend_lock);
