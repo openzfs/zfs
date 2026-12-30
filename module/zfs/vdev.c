@@ -5167,6 +5167,28 @@ vdev_accessible(vdev_t *vd, zio_t *zio)
 	return (B_TRUE);
 }
 
+/*
+ * Whether a read that found bad copies may repair them.  Speculative reads,
+ * such as prefetches, may not: their block can be freed and its space reused
+ * before they run, so a repair could overwrite new data.  Scrub and resilver
+ * may, even speculatively.
+ *
+ * Call this only once a repair is due.  A refusal sets ZIO_POST_UNREPAIRED, so
+ * that the ARC drops the data and a later demand read repairs the damage.
+ */
+boolean_t
+vdev_read_self_heal_allowed(zio_t *zio)
+{
+	if (!spa_self_heal_allowed(zio->io_spa))
+		return (B_FALSE);
+	if ((zio->io_flags & (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_SCRUB |
+	    ZIO_FLAG_RESILVER)) == ZIO_FLAG_SPECULATIVE) {
+		zio->io_post |= ZIO_POST_UNREPAIRED;
+		return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
 static void
 vdev_get_child_stat(vdev_t *cvd, vdev_stat_t *vs, vdev_stat_t *cvs)
 {
