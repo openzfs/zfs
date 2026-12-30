@@ -1037,11 +1037,11 @@ vdev_mirror_io_done(zio_t *zio)
 	 * dRAID layer, which rewrites the column through this vdev only after
 	 * the block checksum has been verified.
 	 */
-	if (good_copies && spa_self_heal_allowed(zio->io_spa) &&
-	    !(mm->mm_retry_compare && zio->io_error != 0) &&
+	if (good_copies && !(mm->mm_retry_compare && zio->io_error != 0) &&
 	    (unexpected_errors ||
 	    (zio->io_flags & ZIO_FLAG_RESILVER) ||
-	    ((zio->io_flags & ZIO_FLAG_SCRUB) && mm->mm_resilvering))) {
+	    ((zio->io_flags & ZIO_FLAG_SCRUB) && mm->mm_resilvering)) &&
+	    vdev_read_self_heal_allowed(zio)) {
 		/*
 		 * Under dRAID, the data in hand has not been verified against
 		 * the block checksum yet.  During a healing resilver, don't

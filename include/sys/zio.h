@@ -446,6 +446,7 @@ typedef zio_t *zio_pipe_stage_t(zio_t *zio);
 #define	ZIO_POST_REEXECUTE	(1 << 0)
 #define	ZIO_POST_SUSPEND	(1 << 1)
 #define	ZIO_POST_DIO_CHKSUM_ERR	(1 << 2)
+#define	ZIO_POST_UNREPAIRED	(1 << 3)	/* found damage, left it */
 
 /*
  * The io_trim flags are used to specify the type of TRIM to perform.  They

@@ -2299,6 +2299,7 @@ ZTS_SCRIPT_FILES = \
 	functional/redundancy/redundancy_draid_spare_resilver.ksh \
 	functional/redundancy/redundancy_draid_spare_stale.ksh \
 	functional/redundancy/redundancy_mirror.ksh \
+	functional/redundancy/redundancy_prefetch_heal.ksh \
 	functional/redundancy/redundancy_raidz1.ksh \
 	functional/redundancy/redundancy_raidz2.ksh \
 	functional/redundancy/redundancy_raidz3.ksh \
