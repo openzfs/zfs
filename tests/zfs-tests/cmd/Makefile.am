@@ -157,6 +157,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_subpage
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_writer
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_zero_partial
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_sync_truncate
+scripts_zfs_tests_bin_PROGRAMS += %D%/mount_flags
 scripts_zfs_tests_bin_PROGRAMS += %D%/mount_null_source
 scripts_zfs_tests_bin_PROGRAMS += %D%/open_by_fid
 scripts_zfs_tests_bin_PROGRAMS += %D%/quotactl_fd
