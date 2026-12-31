@@ -649,7 +649,8 @@ zfs_uio_get_dio_pages_iov_iter(zfs_uio_t *uio, zfs_uio_rw_t rw)
 
 /*
  * This function pins user pages. In the event that the user pages were not
- * successfully pinned an error value is returned.
+ * successfully pinned an error value is returned. EOPNOTSUPP is returned if
+ * the uio describes a kernel buffer.
  *
  * On success, 0 is returned.
  */
@@ -660,7 +661,7 @@ zfs_uio_get_dio_pages_alloc(zfs_uio_t *uio, zfs_uio_rw_t rw)
 	long npages = DIV_ROUND_UP(uio->uio_resid, PAGE_SIZE);
 	size_t size = npages * sizeof (struct page *);
 
-	if (uio->uio_segflg == UIO_ITER) {
+	if (uio->uio_segflg == UIO_ITER && !zfs_kvec_iov_iter(uio->uio_iter)) {
 		uio->uio_dio.pages = vmem_alloc(size, KM_SLEEP);
 #if defined(HAVE_PIN_USER_PAGES_UNLOCKED)
 		if (zfs_user_backed_iov_iter(uio->uio_iter))

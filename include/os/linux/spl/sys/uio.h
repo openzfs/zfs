@@ -237,4 +237,11 @@ zfs_uio_iov_iter_init(zfs_uio_t *uio, struct iov_iter *iter, offset_t offset,
 	(zfs_uio_iov_iter_type((iter)) == ITER_IOVEC)
 #endif
 
+/* Before iov_iter_type() the type field also held the data direction. */
+#if defined(HAVE_IOV_ITER_TYPE)
+#define	zfs_kvec_iov_iter(iter)	(iov_iter_type((iter)) == ITER_KVEC)
+#else
+#define	zfs_kvec_iov_iter(iter)	(((iter)->type & ITER_KVEC) != 0)
+#endif
+
 #endif /* SPL_UIO_H */

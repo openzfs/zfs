@@ -268,7 +268,8 @@ zfs_uio_get_dio_pages_impl(zfs_uio_t *uio)
 
 /*
  * This function holds user pages into the kernel. In the event that the user
- * pages are not successfully held an error value is returned.
+ * pages are not successfully held an error value is returned. EOPNOTSUPP is
+ * returned if the uio does not describe user memory.
  *
  * On success, 0 is returned.
  */
@@ -280,6 +281,9 @@ zfs_uio_get_dio_pages_alloc(zfs_uio_t *uio, zfs_uio_rw_t rw)
 	size_t size = npages * sizeof (vm_page_t);
 
 	ASSERT(zfs_uio_rw(uio) == rw);
+
+	if (zfs_uio_segflg(uio) != UIO_USERSPACE)
+		return (SET_ERROR(EOPNOTSUPP));
 
 	uio->uio_dio.pages = kmem_alloc(size, KM_SLEEP);
 

@@ -293,6 +293,11 @@ zfs_setup_direct(struct znode *zp, zfs_uio_t *uio, zfs_uio_rw_t rw,
 		goto out;
 
 	error = zfs_uio_get_dio_pages_alloc(uio, rw);
+	if (error == EOPNOTSUPP) {
+		/* Kernel buffer; use uncached I/O. */
+		error = 0;
+		goto out;
+	}
 	if (error)
 		goto out;
 	ASSERT(uio->uio_extflg & UIO_DIRECT);
