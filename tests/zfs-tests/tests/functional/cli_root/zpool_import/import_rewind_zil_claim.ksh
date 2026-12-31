@@ -21,22 +21,32 @@
 #
 # STRATEGY:
 # 1. Create a pool and run a synchronous writer, so the ZIL is never empty.
-# 2. Freeze the pool while the writer runs, so the log keeps growing but
-#    nothing after the freeze txg reaches the disk: the log blocks written
-#    while the last synced txg was open are born after the txg before it,
-#    and none of that txg's blocks can have been reused.
-# 3. Stop the writer, export, and import the pool read-write at the txg
-#    before the newest uberblock.
+# 2. Checkpoint the pool while the writer runs, then freeze it.  The freeze
+#    keeps the export from emptying the log on disk.
+# 3. Stop the writer, export, and import the pool read-write at the
+#    checkpointed txg.  Check that the import does not fall back to an older
+#    txg, because it would then discard the log.
 # 4. Export and import it again, and check it with a scrub and zdb.
+#
+# NOTES:
+#	The freeze does not keep the older txgs intact on disk.  ZFS can reuse
+#	the blocks that were freed up to the freeze txg, and the txgs after
+#	the freeze then write over them.  Only the checkpointed state is sure
+#	to be intact.
 #
 
 verify_runnable "global"
 
 typeset pool=rewind_zil_claim
 typeset dir=$TEST_BASE_DIR/rewind_zil_claim
+typeset writer=""
 
 function cleanup
 {
+	if [[ -n $writer ]]; then
+		touch $dir/stop
+		wait $writer
+	fi
 	poolexists $pool && destroy_pool $pool
 	rm -rf $dir
 }
@@ -60,19 +70,23 @@ typeset mntpnt=$(get_prop mountpoint $pool/fs)
 		(( i += 1 ))
 	done
 ) &
-typeset writer=$!
+writer=$!
 sleep 2
+log_must zpool checkpoint $pool
 log_must zpool freeze $pool
 sleep 2
 log_must touch $dir/stop
 log_must wait $writer
-typeset -i txg=$(get_last_txg_synced $pool)
 log_must zpool export $pool
-(( txg > 0 )) || log_fail "no synced txg found"
-((txg -= 1))
+typeset -i txg=$(get_checkpointed_txg $pool $dir)
+(( txg > 0 )) || log_fail "no checkpointed txg found"
 log_note "importing at txg $txg"
 
-log_must zpool import -d $dir -T $txg $pool
+typeset out
+out=$(zpool import -d $dir -T $txg $pool 2>&1) ||
+    log_fail "zpool import -T $txg failed: $out"
+[[ $out != *"returned to its state"* ]] ||
+    log_fail "The import fell back to an older txg: $out"
 log_must zpool export $pool
 log_must zpool import -d $dir $pool
 log_must zpool scrub -w $pool
