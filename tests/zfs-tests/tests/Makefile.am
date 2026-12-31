@@ -1936,6 +1936,7 @@ ZTS_SCRIPT_FILES = \
 	functional/fault/suspend_txg_sync_idle.ksh \
 	functional/fault/suspend_zil_keep_first.ksh \
 	functional/fault/suspend_draid_fgroups.ksh \
+	functional/fault/write_errors_suspend.ksh \
 	functional/fault/write_reexecute_no_errlog.ksh \
 	functional/fault/setup.ksh \
 	functional/fault/zpool_status_-s.ksh \

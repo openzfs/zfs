@@ -80,6 +80,14 @@ static uint64_t zio_buf_cache_frees[SPA_MAXBLOCKSIZE >> SPA_MINBLOCKSHIFT];
 /* Mark IOs as "slow" if they take longer than 30 seconds */
 static uint_t zio_slow_io_ms = (30 * MILLISEC);
 
+/*
+ * An allocating write that fails is reexecuted, so that it can be allocated
+ * somewhere else.  If it still fails zio_reexecute_max_ms after its first
+ * failure, it suspends the pool.  Otherwise a disk that fails writes but
+ * still answers probes could keep the txg from syncing.
+ */
+static uint_t zio_reexecute_max_ms = (30 * MILLISEC);
+
 #define	COMPARE_META_LEVEL	0x80000000ul
 /*
  * The following actions directly effect the spa's sync-to-convergence logic.
@@ -2950,9 +2958,9 @@ zio_reexecute(void *arg)
 	pio->io_state[ZIO_WAIT_DONE] = (pio->io_stage >= ZIO_STAGE_DONE);
 
 	/*
-	 * Start a fresh allocation trace.  A write that keeps failing is
-	 * reexecuted indefinitely, and each attempt would otherwise add to
-	 * the same list until it reaches its limit.
+	 * Start a fresh allocation trace.  A write that keeps failing can be
+	 * reexecuted many times, and each attempt would otherwise add to the
+	 * same list until it reaches its limit.
 	 */
 	metaslab_trace_fini(ZIO_ALLOC_LIST(pio));
 	metaslab_trace_init(ZIO_ALLOC_LIST(pio));
@@ -6105,6 +6113,22 @@ zio_done_postread_done(zio_t *zio)
 	abd_free(zio->io_abd);
 }
 
+/*
+ * Decide whether to reexecute a failed allocating write, or to suspend the
+ * pool because the write has been failing for too long.  The time of the
+ * first failure isn't reset when the pool resumes, so if the write fails
+ * again after "zpool clear", it suspends the pool again right away.
+ */
+static boolean_t
+zio_should_reexecute(zio_t *zio)
+{
+	hrtime_t now = gethrtime();
+
+	if (zio->io_first_failure == 0)
+		zio->io_first_failure = now;
+	return (now - zio->io_first_failure < MSEC2NSEC(zio_reexecute_max_ms));
+}
+
 static zio_t *
 zio_done(zio_t *zio)
 {
@@ -6290,7 +6314,8 @@ zio_done(zio_t *zio)
 		if (IO_IS_ALLOCATING(zio) &&
 		    !(zio->io_flags & ZIO_FLAG_CANFAIL) &&
 		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR)) {
-			if (zio->io_error != ENOSPC)
+			if (zio->io_error != ENOSPC &&
+			    zio_should_reexecute(zio))
 				zio->io_post |= ZIO_POST_REEXECUTE;
 			else
 				zio->io_post |= ZIO_POST_SUSPEND;
@@ -6769,6 +6794,9 @@ EXPORT_SYMBOL(zio_data_buf_free);
 
 ZFS_MODULE_PARAM(zfs_zio, zio_, slow_io_ms, INT, ZMOD_RW,
 	"Max I/O completion time (milliseconds) before marking it as slow");
+
+ZFS_MODULE_PARAM(zfs_zio, zio_, reexecute_max_ms, UINT, ZMOD_RW,
+	"Max time (milliseconds) to retry a failing write before suspending");
 
 ZFS_MODULE_PARAM(zfs_zio, zio_, requeue_io_start_cut_in_line, INT, ZMOD_RW,
 	"Prioritize requeued I/O");
