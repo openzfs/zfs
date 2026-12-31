@@ -1798,7 +1798,7 @@ vdev_copy_uberblocks(vdev_t *vd)
 	zio_t *write_zio;
 	int locks = (SCL_L2ARC | SCL_ZIO);
 	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL |
-	    ZIO_FLAG_SPECULATIVE;
+	    ZIO_FLAG_SPECULATIVE | ZIO_FLAG_TRYHARD;
 
 	ASSERT(spa_config_held(vd->vdev_spa, SCL_STATE, RW_READER) ==
 	    SCL_STATE);
@@ -1817,18 +1817,21 @@ vdev_copy_uberblocks(vdev_t *vd)
 
 	write_zio = zio_root(vd->vdev_spa, NULL, NULL, flags);
 	for (int n = 0; n < VDEV_UBERBLOCK_COUNT(vd); n++) {
-		const int src_label = 0;
-		zio_t *zio;
+		int l;
 
-		zio = zio_root(vd->vdev_spa, NULL, NULL, flags);
-		vdev_label_read(zio, vd, src_label, ub_abd,
-		    VDEV_UBERBLOCK_OFFSET(vd, n), VDEV_UBERBLOCK_SIZE(vd),
-		    NULL, NULL, flags);
-
-		if (zio_wait(zio) || uberblock_verify(abd_to_buf(ub_abd)))
+		for (l = 0; l < 2; l++) {
+			zio_t *zio = zio_root(vd->vdev_spa, NULL, NULL, flags);
+			vdev_label_read(zio, vd, l, ub_abd,
+			    VDEV_UBERBLOCK_OFFSET(vd, n),
+			    VDEV_UBERBLOCK_SIZE(vd), NULL, NULL, flags);
+			if (zio_wait(zio) == 0 &&
+			    uberblock_verify(abd_to_buf(ub_abd)) == 0)
+				break;
+		}
+		if (l == 2)
 			abd_zero(ub_abd, VDEV_UBERBLOCK_SIZE(vd));
 
-		for (int l = 2; l < VDEV_LABELS; l++)
+		for (l = 2; l < VDEV_LABELS; l++)
 			vdev_label_write(write_zio, vd, l, ub_abd,
 			    VDEV_UBERBLOCK_OFFSET(vd, n),
 			    VDEV_UBERBLOCK_SIZE(vd), NULL, NULL,
