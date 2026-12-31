@@ -381,7 +381,7 @@ vdev_anyraid_open_header(vdev_t *cvd, int header, anyraid_header_t *out_header)
 	uint64_t ashift = cvd->vdev_top->vdev_ashift;
 	uint64_t header_size = VDEV_ANYRAID_MAP_HEADER_SIZE(ashift);
 	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL |
-	    ZIO_FLAG_SPECULATIVE;
+	    ZIO_FLAG_SPECULATIVE | ZIO_FLAG_TRYHARD;
 
 	abd_t *header_abd = NULL;
 	zio_t *rio = zio_root(spa, NULL, &header_abd, flags);
@@ -565,7 +565,7 @@ anyraid_open_existing(vdev_t *vd, int32_t **child_capacities)
 	uint64_t ashift = vd->vdev_ashift;
 	spa_t *spa = vd->vdev_spa;
 	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL |
-	    ZIO_FLAG_SPECULATIVE;
+	    ZIO_FLAG_SPECULATIVE | ZIO_FLAG_TRYHARD;
 	uint64_t header_size = VDEV_ANYRAID_MAP_HEADER_SIZE(ashift);
 	boolean_t checkpoint_rb = spa_importing_checkpoint(spa);
 
