@@ -689,7 +689,7 @@ mmp_claim_uberblock(spa_t *spa, vdev_t *vd, uberblock_t *ub)
 
 	/* Flush the new uberblocks so they're immediately visible */
 	zio = zio_root(spa, NULL, NULL, flags);
-	zio_flush(zio, vd);
+	zio_flush(zio, vd, B_FALSE);
 	(void) zio_wait(zio);
 
 	spa_config_exit(spa, SCL_ALL, mmp_tag);

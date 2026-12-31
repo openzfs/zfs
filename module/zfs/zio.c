@@ -1773,12 +1773,20 @@ zio_vdev_delegated_io(vdev_t *vd, uint64_t offset, abd_t *data, uint64_t size,
  * Send a flush command to the given vdev. Unlike most zio creation functions,
  * the flush zios are issued immediately. You can wait on pio to pause until
  * the flushes complete.
+ *
+ * If propagate is set, a failed flush fails pio, and dead leaf vdevs are
+ * skipped if their top-level vdev is not dead.  This keeps flushes working on
+ * degraded mirrors/raidz.  The caller should hold SCL_STATE from before it
+ * issues the writes until it has issued the flush, so that a leaf that is dead
+ * now can't have been written.
  */
 void
-zio_flush(zio_t *pio, vdev_t *vd)
+zio_flush(zio_t *pio, vdev_t *vd, boolean_t propagate)
 {
-	const zio_flag_t flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_DONT_PROPAGATE |
-	    ZIO_FLAG_DONT_RETRY;
+	zio_flag_t flags = ZIO_FLAG_CANFAIL | ZIO_FLAG_DONT_RETRY;
+
+	if (!propagate)
+		flags |= ZIO_FLAG_DONT_PROPAGATE;
 
 	if (vd->vdev_nowritecache)
 		return;
@@ -1793,12 +1801,15 @@ zio_flush(zio_t *pio, vdev_t *vd)
 		 */
 		if (!vdev_is_concrete(vd))
 			return;
+		if (propagate && vdev_is_dead(vd) &&
+		    !vdev_is_dead(vd->vdev_top))
+			return;
 		zio_nowait(zio_create(pio, vd->vdev_spa, 0, NULL, NULL, 0, 0,
 		    NULL, NULL, ZIO_TYPE_FLUSH, ZIO_PRIORITY_NOW, flags, vd, 0,
 		    NULL, ZIO_STAGE_OPEN, ZIO_FLUSH_PIPELINE));
 	} else {
 		for (uint64_t c = 0; c < vd->vdev_children; c++)
-			zio_flush(pio, vd->vdev_child[c]);
+			zio_flush(pio, vd->vdev_child[c], propagate);
 	}
 }
 
