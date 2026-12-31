@@ -7417,6 +7417,10 @@ send_space_sum(objset_t *os, void *buf, int len, void *arg)
  *         presence indicates raw encrypted records should be used.
  *     (optional) "resume_object" and "resume_offset" -> (uint64)
  *         if present, resume send stream from specified object and offset.
+ *     (optional) "bytes" -> (uint64)
+ *         bytes already written by the send being resumed, in the format
+ *         of this stream; they are subtracted from the estimate, which
+ *         does not go below zero.
  *     (optional) "fd" -> file descriptor to use as a cookie for progress
  *         tracking (int32)
  * }
@@ -7557,7 +7561,15 @@ zfs_ioc_send_space(const char *snapname, nvlist_t *innvl, nvlist_t *outnvl)
 		error = dmu_send_estimate_fast(tosnap, fromsnap,
 		    (from && strchr(fromname, '#') != NULL ? &zbm : NULL),
 		    compressok || rawok, savedok, &space);
-		space -= resume_bytes;
+		/*
+		 * The estimate covers the whole stream and is approximate, so
+		 * it can be smaller than resume_bytes, what the interrupted
+		 * send has already written.  Don't let the result wrap.
+		 */
+		if (space > resume_bytes)
+			space -= resume_bytes;
+		else
+			space = 0;
 		if (fromsnap != NULL)
 			dsl_dataset_rele(fromsnap, FTAG);
 		dsl_dataset_rele(tosnap, FTAG);
