@@ -205,7 +205,9 @@ jobs:
     - name: Setup testing machines
       if: env.REUSED_JOB == ''
       timeout-minutes: 5
-      run: .github/workflows/scripts/qemu-5-setup.sh
+      run: .github/workflows/scripts/qemu-5-setup.sh ${{ matrix.os }}
+      env:
+        CI_TYPE: ${{ needs.test-config.outputs.ci_type }}
 
     - name: Run tests
       if: env.REUSED_JOB == ''
