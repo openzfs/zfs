@@ -2671,6 +2671,7 @@ ZTS_SCRIPT_FILES = \
 	functional/truncate/setup.ksh \
 	functional/truncate/truncate_001_pos.ksh \
 	functional/truncate/truncate_002_pos.ksh \
+	functional/truncate/truncate_maxblkid.ksh \
 	functional/truncate/truncate_sparse_chunks.ksh \
 	functional/truncate/truncate_timestamps.ksh \
 	functional/uncached/cleanup.ksh \
