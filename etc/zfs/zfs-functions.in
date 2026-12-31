@@ -254,19 +254,17 @@ zfs_installed()
 {
 	if [ ! -x "$ZPOOL" ]; then
 		return 1
-	else
-		# Test if it works (will catch missing/broken libs etc)
-		"$ZPOOL" -? > /dev/null 2>&1
-		return $?
 	fi
 
 	if [ ! -x "$ZFS" ]; then
 		return 2
-	else
-		# Test if it works (will catch missing/broken libs etc)
-		"$ZFS" -? > /dev/null 2>&1
-		return $?
 	fi
+
+	# Test if they work (will catch missing/broken libs etc).  The '-?'
+	# must be quoted, or the shell expands it to any two character file
+	# name starting with '-' in the current directory.
+	"$ZPOOL" '-?' > /dev/null 2>&1 || return $?
+	"$ZFS" '-?' > /dev/null 2>&1 || return $?
 
 	return 0
 }

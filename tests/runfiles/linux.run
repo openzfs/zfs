@@ -61,7 +61,7 @@ tests = ['chattr_001_pos', 'chattr_002_neg']
 tags = ['functional', 'chattr']
 
 [tests/functional/cli_root/zfs:Linux]
-tests = ['zfs_003_neg']
+tests = ['zfs_003_neg', 'zfs_functions_installed']
 tags = ['functional', 'cli_root', 'zfs']
 
 [tests/functional/cli_root/zfs_load-key:Linux]

@@ -204,6 +204,8 @@ maybe = {
     'channel_program/lua_core/setup': ['SKIP', zcp_reason],
     'channel_program/synctask_core/setup': ['SKIP', zcp_reason],
     'crtime/crtime_001_pos': ['SKIP', statx_reason],
+    'cli_root/zfs/zfs_functions_installed':
+        ['SKIP', 'zfs-functions might not be installed'],
     'cli_root/zfs_load-key/zfs_load-key_initramfs':
         ['SKIP', 'initramfs-tools might be not available'],
     'cli_root/zfs_unshare/zfs_unshare_006_pos': ['SKIP', na_reason],
