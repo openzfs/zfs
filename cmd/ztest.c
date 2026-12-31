@@ -10025,8 +10025,8 @@ ztest_raidz_epochs_run(ztest_shared_t *zs, spa_t *spa)
 		/*
 		 * One txg after another, each with its own writes, until the
 		 * epoch is over.  The first one also runs the allocator
-		 * checks, with the txg held open so that nothing else
-		 * touches the metaslabs meanwhile.
+		 * checks, with the txg held open and the one before it synced
+		 * so that nothing else touches the metaslabs meanwhile.
 		 */
 		while (spa_last_synced_txg(spa) + 1 < end) {
 			tx = dmu_tx_create(os);
@@ -10051,6 +10051,15 @@ ztest_raidz_epochs_run(ztest_shared_t *zs, spa_t *spa)
 			}
 			if (!checked) {
 				checked = B_TRUE;
+				/*
+				 * The held tx stops only the sync of txg; the
+				 * sync of txg - 1 may still run and condense
+				 * (metaslab_condense()) the very metaslabs the
+				 * checks edit, allocate from and unallocate
+				 * in.  Once it is done, nothing syncs until
+				 * this tx commits.
+				 */
+				txg_wait_synced(dp, txg - 1);
 				if (checks & ZTEST_EPOCHS_GANG) {
 					ztest_epochs_bounds_check(spa, rzvd,
 					    txg, epoch_parity[epoch]);
@@ -10560,6 +10569,12 @@ ztest_pe_dynamic_check(ztest_pe_ctx_t *ps, uint64_t epoch)
 	dmu_tx_hold_bonus(tx, ZTEST_DIROBJ);
 	VERIFY0(dmu_tx_assign(tx, DMU_TX_WAIT));
 	txg = dmu_tx_get_txg(tx);
+	/*
+	 * The blocks below are given back at once, in open context; let the
+	 * sync of txg - 1 (which may condense their metaslabs) finish first.
+	 * The held tx keeps txg from syncing.
+	 */
+	txg_wait_synced(spa_get_dsl(spa), txg - 1);
 
 	/* Forced ganging would also turn the big requests down. */
 	metaslab_force_ganging_pct = 0;
