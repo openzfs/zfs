@@ -46,6 +46,7 @@
 /mmap_sync_truncate
 /mmapwrite
 /mmap_write_sync
+/mount_flags
 /mount_null_source
 /nvlist_to_lua
 /nvlist_unterminated

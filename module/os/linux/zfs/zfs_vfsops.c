@@ -79,6 +79,28 @@ zfsvfs_vfs_free(vfs_t *vfsp)
 	}
 }
 
+/* Copy all mount options but the mount point. */
+void
+zfsvfs_vfs_copy_options(vfs_t *dst, const vfs_t *src)
+{
+	dst->vfs_xattr = src->vfs_xattr;
+	dst->vfs_do_xattr = src->vfs_do_xattr;
+	dst->vfs_readonly = src->vfs_readonly;
+	dst->vfs_do_readonly = src->vfs_do_readonly;
+	dst->vfs_setuid = src->vfs_setuid;
+	dst->vfs_do_setuid = src->vfs_do_setuid;
+	dst->vfs_exec = src->vfs_exec;
+	dst->vfs_do_exec = src->vfs_do_exec;
+	dst->vfs_devices = src->vfs_devices;
+	dst->vfs_do_devices = src->vfs_do_devices;
+	dst->vfs_atime = src->vfs_atime;
+	dst->vfs_do_atime = src->vfs_do_atime;
+	dst->vfs_relatime = src->vfs_relatime;
+	dst->vfs_do_relatime = src->vfs_do_relatime;
+	dst->vfs_nbmand = src->vfs_nbmand;
+	dst->vfs_do_nbmand = src->vfs_do_nbmand;
+}
+
 boolean_t
 zfs_is_readonly(zfsvfs_t *zfsvfs)
 {
@@ -138,7 +160,10 @@ atime_changed_cb(void *arg, uint64_t newval)
 static void
 relatime_changed_cb(void *arg, uint64_t newval)
 {
-	((zfsvfs_t *)arg)->z_relatime = newval;
+	zfsvfs_t *zfsvfs = arg;
+
+	zfsvfs->z_vfs->vfs_relatime = newval;
+	zfsvfs->z_relatime = newval;
 }
 
 static void
@@ -146,6 +171,7 @@ xattr_changed_cb(void *arg, uint64_t newval)
 {
 	zfsvfs_t *zfsvfs = arg;
 
+	zfsvfs->z_vfs->vfs_xattr = newval;
 	if (newval == ZFS_XATTR_OFF) {
 		zfsvfs->z_flags &= ~ZSB_XATTR;
 	} else {
@@ -209,6 +235,7 @@ readonly_changed_cb(void *arg, uint64_t newval)
 	if (sb == NULL)
 		return;
 
+	zfsvfs->z_vfs->vfs_readonly = newval;
 	if (newval)
 		sb->s_flags |= SB_RDONLY;
 	else
@@ -218,16 +245,19 @@ readonly_changed_cb(void *arg, uint64_t newval)
 static void
 devices_changed_cb(void *arg, uint64_t newval)
 {
+	((zfsvfs_t *)arg)->z_vfs->vfs_devices = newval;
 }
 
 static void
 setuid_changed_cb(void *arg, uint64_t newval)
 {
+	((zfsvfs_t *)arg)->z_vfs->vfs_setuid = newval;
 }
 
 static void
 exec_changed_cb(void *arg, uint64_t newval)
 {
+	((zfsvfs_t *)arg)->z_vfs->vfs_exec = newval;
 }
 
 static void
@@ -239,6 +269,7 @@ nbmand_changed_cb(void *arg, uint64_t newval)
 	if (sb == NULL)
 		return;
 
+	zfsvfs->z_vfs->vfs_nbmand = newval;
 	if (newval == TRUE)
 		sb->s_flags |= SB_MANDLOCK;
 	else
@@ -271,6 +302,19 @@ longname_changed_cb(void *arg, uint64_t newval)
 	((zfsvfs_t *)arg)->z_longname = newval;
 }
 
+/*
+ * The callbacks above are called when they are registered, and when a property
+ * changes.  They keep the options in the vfs_t at the values that are in force,
+ * so that these survive when a rollback or a receive registers them again.
+ */
+#define	RESTORE_OPTION(zfsvfs, vfsp, saved, opt)			\
+{									\
+	(vfsp)->vfs_do_##opt = (saved)->vfs_do_##opt &&			\
+	    (saved)->vfs_##opt != (vfsp)->vfs_##opt;			\
+	if ((vfsp)->vfs_do_##opt)					\
+		opt##_changed_cb((zfsvfs), (saved)->vfs_##opt);		\
+}
+
 static int
 zfs_register_callbacks(vfs_t *vfsp)
 {
@@ -278,10 +322,9 @@ zfs_register_callbacks(vfs_t *vfsp)
 	objset_t *os = NULL;
 	zfsvfs_t *zfsvfs = NULL;
 	int error = 0;
-	boolean_t atime;
+	vfs_t saved;
 
 	ASSERT(vfsp);
-	atime = vfsp->vfs_atime;
 	zfsvfs = vfsp->vfs_data;
 	ASSERT(zfsvfs);
 	os = zfsvfs->z_os;
@@ -292,10 +335,7 @@ zfs_register_callbacks(vfs_t *vfsp)
 	 * of mount options, we stash away the current values and
 	 * restore them after we register the callbacks.
 	 */
-	if (zfs_is_readonly(zfsvfs) || !spa_writeable(dmu_objset_spa(os))) {
-		vfsp->vfs_do_readonly = B_TRUE;
-		vfsp->vfs_readonly = B_TRUE;
-	}
+	zfsvfs_vfs_copy_options(&saved, vfsp);
 
 	/*
 	 * Register property callbacks.
@@ -340,24 +380,22 @@ zfs_register_callbacks(vfs_t *vfsp)
 		goto unregister;
 
 	/*
-	 * Invoke our callbacks to restore temporary mount options.
+	 * Invoke our callbacks to restore temporary mount options.  libzfs
+	 * passes all properties as options, so one that is the same as the
+	 * property isn't temporary, and doesn't have to be kept.
 	 */
-	if (vfsp->vfs_do_readonly)
-		readonly_changed_cb(zfsvfs, vfsp->vfs_readonly);
-	if (vfsp->vfs_do_setuid)
-		setuid_changed_cb(zfsvfs, vfsp->vfs_setuid);
-	if (vfsp->vfs_do_exec)
-		exec_changed_cb(zfsvfs, vfsp->vfs_exec);
-	if (vfsp->vfs_do_devices)
-		devices_changed_cb(zfsvfs, vfsp->vfs_devices);
-	if (vfsp->vfs_do_xattr)
-		xattr_changed_cb(zfsvfs, vfsp->vfs_xattr);
-	if (vfsp->vfs_do_atime)
-		atime_changed_cb(zfsvfs, atime);
-	if (vfsp->vfs_do_relatime)
-		relatime_changed_cb(zfsvfs, vfsp->vfs_relatime);
-	if (vfsp->vfs_do_nbmand)
-		nbmand_changed_cb(zfsvfs, vfsp->vfs_nbmand);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, readonly);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, setuid);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, exec);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, devices);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, xattr);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, atime);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, relatime);
+	RESTORE_OPTION(zfsvfs, vfsp, &saved, nbmand);
+
+	/* Nothing can be written to a read-only pool, whatever was asked. */
+	if (!spa_writeable(dmu_objset_spa(os)))
+		readonly_changed_cb(zfsvfs, B_TRUE);
 
 	return (0);
 
@@ -1481,6 +1519,13 @@ zfs_domount(struct super_block *sb, const char *osname,
 	vfs->vfs_data = zfsvfs;
 	zfsvfs->z_vfs = vfs;
 	zfsvfs->z_sb = sb;
+
+	/* mount(2) with MS_RDONLY sets the flag, but not an option. */
+	if (sb->s_flags & SB_RDONLY) {
+		vfs->vfs_do_readonly = B_TRUE;
+		vfs->vfs_readonly = B_TRUE;
+	}
+
 	sb->s_fs_info = zfsvfs;
 	sb->s_magic = ZFS_SUPER_MAGIC;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;

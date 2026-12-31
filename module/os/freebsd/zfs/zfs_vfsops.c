@@ -497,15 +497,23 @@ xattr_changed_cb(void *arg, uint64_t newval)
 {
 	zfsvfs_t *zfsvfs = arg;
 
+	vfs_clearmntopt(zfsvfs->z_vfs, MNTOPT_NOXATTR);
+	vfs_clearmntopt(zfsvfs->z_vfs, MNTOPT_XATTR);
+	vfs_clearmntopt(zfsvfs->z_vfs, MNTOPT_DIRXATTR);
+	vfs_clearmntopt(zfsvfs->z_vfs, MNTOPT_SAXATTR);
 	if (newval == ZFS_XATTR_OFF) {
 		zfsvfs->z_flags &= ~ZSB_XATTR;
+		vfs_setmntopt(zfsvfs->z_vfs, MNTOPT_NOXATTR, NULL, 0);
 	} else {
 		zfsvfs->z_flags |= ZSB_XATTR;
 
-		if (newval == ZFS_XATTR_SA)
+		if (newval == ZFS_XATTR_SA) {
 			zfsvfs->z_xattr_sa = B_TRUE;
-		else
+			vfs_setmntopt(zfsvfs->z_vfs, MNTOPT_SAXATTR, NULL, 0);
+		} else {
 			zfsvfs->z_xattr_sa = B_FALSE;
+			vfs_setmntopt(zfsvfs->z_vfs, MNTOPT_DIRXATTR, NULL, 0);
+		}
 	}
 }
 
@@ -638,8 +646,30 @@ longname_changed_cb(void *arg, uint64_t newval)
 	zfsvfs->z_longname = newval;
 }
 
+/* z_tmpopts: mount options that differ from the property */
+#define	TMPOPT_READONLY	(1 << 0)
+#define	TMPOPT_SETUID	(1 << 1)
+#define	TMPOPT_EXEC	(1 << 2)
+#define	TMPOPT_XATTR	(1 << 3)
+#define	TMPOPT_ATIME	(1 << 4)
+
+/* What is in force now, of the properties that have a mount option? */
+static void
+zfs_get_options(zfsvfs_t *zfsvfs, boolean_t *readonly, boolean_t *setuid,
+    boolean_t *exec, uint64_t *xattr, boolean_t *atime)
+{
+	*readonly = (zfsvfs->z_vfs->vfs_flag & VFS_RDONLY) != 0;
+	*setuid = (zfsvfs->z_vfs->vfs_flag & VFS_NOSETUID) == 0;
+	*exec = (zfsvfs->z_vfs->vfs_flag & VFS_NOEXEC) == 0;
+	*atime = zfsvfs->z_atime;
+	if ((zfsvfs->z_flags & ZSB_XATTR) == 0)
+		*xattr = ZFS_XATTR_OFF;
+	else
+		*xattr = zfsvfs->z_xattr_sa ? ZFS_XATTR_SA : ZFS_XATTR_DIR;
+}
+
 static int
-zfs_register_callbacks(vfs_t *vfsp)
+zfs_register_callbacks(vfs_t *vfsp, boolean_t resuming)
 {
 	struct dsl_dataset *ds = NULL;
 	objset_t *os = NULL;
@@ -651,10 +681,12 @@ zfs_register_callbacks(vfs_t *vfsp)
 	boolean_t do_setuid = B_FALSE;
 	boolean_t exec = B_FALSE;
 	boolean_t do_exec = B_FALSE;
-	boolean_t xattr = B_FALSE;
+	uint64_t xattr = ZFS_XATTR_OFF;
 	boolean_t atime = B_FALSE;
 	boolean_t do_atime = B_FALSE;
 	boolean_t do_xattr = B_FALSE;
+	boolean_t p_readonly, p_setuid, p_exec, p_atime;
+	uint64_t p_xattr;
 	int error = 0;
 
 	ASSERT3P(vfsp, !=, NULL);
@@ -674,7 +706,21 @@ zfs_register_callbacks(vfs_t *vfsp)
 	 * options we may have.  In order to enable temporary overrides
 	 * of mount options, we stash away the current values and
 	 * restore them after we register the callbacks.
+	 *
+	 * When a rollback or a receive resumes a mounted file system, take the
+	 * values that are in force.  The kernel doesn't keep all options once a
+	 * file system is mounted, and a property may have changed since.
 	 */
+	if (resuming) {
+		zfs_get_options(zfsvfs, &readonly, &setuid, &exec, &xattr,
+		    &atime);
+		do_readonly = (zfsvfs->z_tmpopts & TMPOPT_READONLY) != 0;
+		do_setuid = (zfsvfs->z_tmpopts & TMPOPT_SETUID) != 0;
+		do_exec = (zfsvfs->z_tmpopts & TMPOPT_EXEC) != 0;
+		do_xattr = (zfsvfs->z_tmpopts & TMPOPT_XATTR) != 0;
+		do_atime = (zfsvfs->z_tmpopts & TMPOPT_ATIME) != 0;
+		goto stashed;
+	}
 	if (vfs_optionisset(vfsp, MNTOPT_RO, NULL) ||
 	    !spa_writeable(dmu_objset_spa(os))) {
 		readonly = B_TRUE;
@@ -717,6 +763,7 @@ zfs_register_callbacks(vfs_t *vfsp)
 		atime = B_TRUE;
 		do_atime = B_TRUE;
 	}
+stashed:
 
 	/*
 	 * We need to enter pool configuration here, so that we can use
@@ -784,18 +831,32 @@ zfs_register_callbacks(vfs_t *vfsp)
 		goto unregister;
 
 	/*
-	 * Invoke our callbacks to restore temporary mount options.
+	 * Invoke our callbacks to restore temporary mount options, and remember
+	 * which ones these are.  The properties are in force now.
 	 */
-	if (do_readonly)
+	zfs_get_options(zfsvfs, &p_readonly, &p_setuid, &p_exec, &p_xattr,
+	    &p_atime);
+	zfsvfs->z_tmpopts = 0;
+	if (do_readonly && readonly != p_readonly) {
 		readonly_changed_cb(zfsvfs, readonly);
-	if (do_setuid)
+		zfsvfs->z_tmpopts |= TMPOPT_READONLY;
+	}
+	if (do_setuid && setuid != p_setuid) {
 		setuid_changed_cb(zfsvfs, setuid);
-	if (do_exec)
+		zfsvfs->z_tmpopts |= TMPOPT_SETUID;
+	}
+	if (do_exec && exec != p_exec) {
 		exec_changed_cb(zfsvfs, exec);
-	if (do_xattr)
+		zfsvfs->z_tmpopts |= TMPOPT_EXEC;
+	}
+	if (do_xattr && xattr != p_xattr) {
 		xattr_changed_cb(zfsvfs, xattr);
-	if (do_atime)
+		zfsvfs->z_tmpopts |= TMPOPT_XATTR;
+	}
+	if (do_atime && atime != p_atime) {
 		atime_changed_cb(zfsvfs, atime);
+		zfsvfs->z_tmpopts |= TMPOPT_ATIME;
+	}
 
 	nbmand_changed_cb(zfsvfs, nbmand);
 
@@ -1119,7 +1180,7 @@ zfsvfs_setup(zfsvfs_t *zfsvfs, boolean_t mounting)
 	    dmu_objset_incompatible_encryption_version(zfsvfs->z_os))
 		return (SET_ERROR(EROFS));
 
-	error = zfs_register_callbacks(zfsvfs->z_vfs);
+	error = zfs_register_callbacks(zfsvfs->z_vfs, !mounting);
 	if (error)
 		return (error);
 
@@ -1514,7 +1575,7 @@ zfs_mount(vfs_t *vfsp)
 		 */
 		ZFS_TEARDOWN_ENTER_WRITE(zfsvfs, FTAG);
 		zfs_unregister_callbacks(zfsvfs);
-		error = zfs_register_callbacks(vfsp);
+		error = zfs_register_callbacks(vfsp, B_FALSE);
 		ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
 		goto out;
 	}
