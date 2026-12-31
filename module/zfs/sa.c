@@ -393,10 +393,10 @@ sa_attr_op(sa_handle_t *hdl, sa_bulk_attr_t *bulk, int count,
 }
 
 static sa_lot_t *
-sa_add_layout_entry(objset_t *os, const sa_attr_type_t *attrs, int attr_count,
-    uint64_t lot_num, uint64_t hash, boolean_t zapadd, dmu_tx_t *tx)
+sa_add_layout_entry(objset_t *os, sa_os_t *sa, const sa_attr_type_t *attrs,
+    int attr_count, uint64_t lot_num, uint64_t hash, boolean_t zapadd,
+    dmu_tx_t *tx)
 {
-	sa_os_t *sa = os->os_sa;
 	sa_lot_t *tb, *findtb;
 	int i;
 	avl_index_t loc;
@@ -422,7 +422,7 @@ sa_add_layout_entry(objset_t *os, const sa_attr_type_t *attrs, int attr_count,
 
 		(void) snprintf(attr_name, sizeof (attr_name),
 		    "%d", (int)lot_num);
-		VERIFY0(zap_update(os, os->os_sa->sa_layout_attr_obj,
+		VERIFY0(zap_update(os, sa->sa_layout_attr_obj,
 		    attr_name, 2, attr_count, attrs, tx));
 	}
 
@@ -472,7 +472,7 @@ sa_find_layout(objset_t *os, uint64_t hash, sa_attr_type_t *attrs,
 		}
 	}
 	if (!found) {
-		tb = sa_add_layout_entry(os, attrs, count,
+		tb = sa_add_layout_entry(os, sa, attrs, count,
 		    avl_numnodes(&sa->sa_layout_num_tree), hash, B_TRUE, tx);
 	}
 	mutex_exit(&sa->sa_lock);
@@ -822,9 +822,9 @@ sa_free_attr_table(sa_os_t *sa)
 }
 
 static int
-sa_attr_table_setup(objset_t *os, const sa_attr_reg_t *reg_attrs, int count)
+sa_attr_table_setup(objset_t *os, sa_os_t *sa, const sa_attr_reg_t *reg_attrs,
+    int count)
 {
-	sa_os_t *sa = os->os_sa;
 	uint64_t sa_attr_count = 0;
 	uint64_t sa_reg_count = 0;
 	int error = 0;
@@ -984,6 +984,43 @@ bail:
 	return (error);
 }
 
+static void
+sa_free_os(objset_t *os, sa_os_t *sa)
+{
+	sa_lot_t *layout;
+	void *cookie;
+
+	if (sa->sa_user_table != NULL)
+		kmem_free(sa->sa_user_table, sa->sa_user_table_sz);
+
+	/* Free up attr table */
+	sa_free_attr_table(sa);
+
+	cookie = NULL;
+	while ((layout =
+	    avl_destroy_nodes(&sa->sa_layout_hash_tree, &cookie))) {
+		sa_idx_tab_t *tab;
+		while ((tab = list_head(&layout->lot_idx_tab))) {
+			ASSERT(zfs_refcount_count(&tab->sa_refcount));
+			sa_idx_tab_rele(os, tab);
+		}
+		list_destroy(&layout->lot_idx_tab);
+	}
+
+	cookie = NULL;
+	while ((layout = avl_destroy_nodes(&sa->sa_layout_num_tree, &cookie))) {
+		kmem_free(layout->lot_attrs,
+		    sizeof (sa_attr_type_t) * layout->lot_attr_count);
+		kmem_free(layout, sizeof (sa_lot_t));
+	}
+
+	avl_destroy(&sa->sa_layout_hash_tree);
+	avl_destroy(&sa->sa_layout_num_tree);
+	mutex_destroy(&sa->sa_lock);
+
+	kmem_free(sa, sizeof (sa_os_t));
+}
+
 int
 sa_setup(objset_t *os, uint64_t sa_obj, const sa_attr_reg_t *reg_attrs,
     int count, sa_attr_type_t **user_table)
@@ -995,23 +1032,25 @@ sa_setup(objset_t *os, uint64_t sa_obj, const sa_attr_reg_t *reg_attrs,
 	sa_attr_type_t *tb;
 	int error;
 
+	/*
+	 * Serialize initialization without publishing os->os_sa until setup
+	 * succeeds or holding os_user_ptr_lock across I/O.
+	 */
 	mutex_enter(&os->os_user_ptr_lock);
-	if (os->os_sa) {
-		mutex_enter(&os->os_sa->sa_lock);
+	while (os->os_sa_initializing)
+		cv_wait(&os->os_sa_cv, &os->os_user_ptr_lock);
+	if (os->os_sa != NULL) {
+		*user_table = os->os_sa->sa_user_table;
 		mutex_exit(&os->os_user_ptr_lock);
-		tb = os->os_sa->sa_user_table;
-		mutex_exit(&os->os_sa->sa_lock);
-		*user_table = tb;
 		return (0);
 	}
+	os->os_sa_initializing = B_TRUE;
+	mutex_exit(&os->os_user_ptr_lock);
 
 	sa = kmem_zalloc(sizeof (sa_os_t), KM_SLEEP);
 	mutex_init(&sa->sa_lock, NULL, MUTEX_NOLOCKDEP, NULL);
 	sa->sa_master_obj = sa_obj;
 
-	os->os_sa = sa;
-	mutex_enter(&sa->sa_lock);
-	mutex_exit(&os->os_user_ptr_lock);
 	avl_create(&sa->sa_layout_num_tree, layout_num_compare,
 	    sizeof (sa_lot_t), offsetof(sa_lot_t, lot_num_node));
 	avl_create(&sa->sa_layout_hash_tree, layout_hash_compare,
@@ -1028,7 +1067,7 @@ sa_setup(objset_t *os, uint64_t sa_obj, const sa_attr_reg_t *reg_attrs,
 			goto fail;
 	}
 
-	if ((error = sa_attr_table_setup(os, reg_attrs, count)) != 0)
+	if ((error = sa_attr_table_setup(os, sa, reg_attrs, count)) != 0)
 		goto fail;
 
 	if (sa->sa_layout_attr_obj != 0) {
@@ -1066,10 +1105,12 @@ sa_setup(objset_t *os, uint64_t sa_obj, const sa_attr_reg_t *reg_attrs,
 			VERIFY0(ddi_strtoull(za->za_name, NULL, 10,
 			    (unsigned long long *)&lot_num));
 
-			(void) sa_add_layout_entry(os, lot_attrs,
+			mutex_enter(&sa->sa_lock);
+			(void) sa_add_layout_entry(os, sa, lot_attrs,
 			    za->za_num_integers, lot_num,
 			    sa_layout_info_hash(lot_attrs,
 			    za->za_num_integers), B_FALSE, NULL);
+			mutex_exit(&sa->sa_lock);
 			kmem_free(lot_attrs, sizeof (sa_attr_type_t) *
 			    za->za_num_integers);
 		}
@@ -1088,65 +1129,45 @@ sa_setup(objset_t *os, uint64_t sa_obj, const sa_attr_reg_t *reg_attrs,
 
 	/* Add special layout number for old ZNODES */
 	if (ostype == DMU_OST_ZFS) {
-		(void) sa_add_layout_entry(os, sa_legacy_zpl_layout,
+		mutex_enter(&sa->sa_lock);
+		(void) sa_add_layout_entry(os, sa, sa_legacy_zpl_layout,
 		    sa_legacy_attr_count, 0,
 		    sa_layout_info_hash(sa_legacy_zpl_layout,
 		    sa_legacy_attr_count), B_FALSE, NULL);
 
-		(void) sa_add_layout_entry(os, sa_dummy_zpl_layout, 0, 1,
+		(void) sa_add_layout_entry(os, sa, sa_dummy_zpl_layout, 0, 1,
 		    0, B_FALSE, NULL);
+		mutex_exit(&sa->sa_lock);
 	}
-	*user_table = os->os_sa->sa_user_table;
-	mutex_exit(&sa->sa_lock);
+
+	tb = sa->sa_user_table;
+	mutex_enter(&os->os_user_ptr_lock);
+	ASSERT0P(os->os_sa);
+	ASSERT(os->os_sa_initializing);
+	os->os_sa = sa;
+	os->os_sa_initializing = B_FALSE;
+	cv_broadcast(&os->os_sa_cv);
+	mutex_exit(&os->os_user_ptr_lock);
+
+	*user_table = tb;
 	return (0);
 fail:
-	os->os_sa = NULL;
-	sa_free_attr_table(sa);
-	if (sa->sa_user_table)
-		kmem_free(sa->sa_user_table, sa->sa_user_table_sz);
-	mutex_exit(&sa->sa_lock);
-	avl_destroy(&sa->sa_layout_hash_tree);
-	avl_destroy(&sa->sa_layout_num_tree);
-	mutex_destroy(&sa->sa_lock);
-	kmem_free(sa, sizeof (sa_os_t));
+	mutex_enter(&os->os_user_ptr_lock);
+	ASSERT0P(os->os_sa);
+	ASSERT(os->os_sa_initializing);
+	os->os_sa_initializing = B_FALSE;
+	cv_signal(&os->os_sa_cv);
+	mutex_exit(&os->os_user_ptr_lock);
+
+	sa_free_os(os, sa);
 	return ((error == ECKSUM) ? EIO : error);
 }
 
 void
 sa_tear_down(objset_t *os)
 {
-	sa_os_t *sa = os->os_sa;
-	sa_lot_t *layout;
-	void *cookie;
-
-	kmem_free(sa->sa_user_table, sa->sa_user_table_sz);
-
-	/* Free up attr table */
-
-	sa_free_attr_table(sa);
-
-	cookie = NULL;
-	while ((layout =
-	    avl_destroy_nodes(&sa->sa_layout_hash_tree, &cookie))) {
-		sa_idx_tab_t *tab;
-		while ((tab = list_head(&layout->lot_idx_tab))) {
-			ASSERT(zfs_refcount_count(&tab->sa_refcount));
-			sa_idx_tab_rele(os, tab);
-		}
-	}
-
-	cookie = NULL;
-	while ((layout = avl_destroy_nodes(&sa->sa_layout_num_tree, &cookie))) {
-		kmem_free(layout->lot_attrs,
-		    sizeof (sa_attr_type_t) * layout->lot_attr_count);
-		kmem_free(layout, sizeof (sa_lot_t));
-	}
-
-	avl_destroy(&sa->sa_layout_hash_tree);
-	avl_destroy(&sa->sa_layout_num_tree);
-	mutex_destroy(&sa->sa_lock);
-
-	kmem_free(sa, sizeof (sa_os_t));
+	ASSERT(!os->os_sa_initializing);
+	sa_free_os(os, os->os_sa);
 	os->os_sa = NULL;
 }
 
