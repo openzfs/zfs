@@ -26,7 +26,8 @@ UNIT_TESTS = \
 	%D%/test_backtrace \
 	%D%/test_timer \
 	%D%/test_zfs_file \
-	%D%/test_indirect_mapping
+	%D%/test_indirect_mapping \
+	%D%/test_anyraid
 if BUILD_LINUX
 UNIT_TESTS += %D%/test_fmd_timer
 endif
@@ -177,6 +178,16 @@ nodist_%C%_test_nvpair_SOURCES = \
 	%D%/test_zfs_file.c
 
 %C%_test_zfs_file_LDADD = \
+	libunit.la \
+	libspl.la
+
+
+%C%_test_anyraid_CFLAGS = $(AM_CFLAGS)
+
+%C%_test_anyraid_SOURCES = \
+	%D%/test_anyraid.c
+
+%C%_test_anyraid_LDADD = \
 	libunit.la \
 	libspl.la
 
