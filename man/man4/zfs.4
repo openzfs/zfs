@@ -2875,6 +2875,17 @@ Each slow operation causes a delay zevent.
 Slow I/O counters can be seen with
 .Nm zpool Cm status Fl s .
 .
+.It Sy zio_reexecute_max_ms Ns = Ns Sy 30000 Ns ms Po 30 s Pc Pq uint
+When a write fails while a transaction group syncs, it is retried, usually at
+a different location.
+If it still fails this much time after its first failure, the pool is
+suspended, as controlled by the
+.Sy failmode
+property.
+.Nm zpool Cm clear
+does not restart this time.
+With a value of 0, the first failure suspends the pool.
+.
 .It Sy zio_dva_throttle_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
 Throttle block allocations in the I/O pipeline.
 This allows for dynamic allocation distribution based on device performance.
