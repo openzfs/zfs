@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wchar.h>
 #include <fcntl.h>
 #include <zone.h>
 #include <grp.h>
@@ -3622,6 +3623,60 @@ typedef struct list_cbdata {
 } list_cbdata_t;
 
 /*
+ * Return the number of columns that str takes up on a terminal, the same
+ * way as zfs_expand_proplist() does for the column widths.  Property values,
+ * such as dates formatted for the locale or user properties, can have
+ * multibyte characters, so this can be less than strlen(str).  If str is not
+ * valid in the locale or has characters that can't be printed, its length is
+ * used, as for plain ASCII.
+ */
+static size_t
+display_width(const char *str)
+{
+	size_t len = strlen(str);
+	size_t width = 0;
+	mbstate_t mbs;
+
+	for (size_t i = 0; ; i++) {
+		if (i == len)
+			return (len);
+		if ((unsigned char)str[i] >= 0x80)
+			break;
+	}
+
+	(void) memset(&mbs, 0, sizeof (mbs));
+	for (size_t i = 0; i < len; ) {
+		wchar_t wc;
+		size_t n = mbrtowc(&wc, str + i, len - i, &mbs);
+		int w;
+
+		if (n == (size_t)-1 || n == (size_t)-2 || n == 0 ||
+		    (w = wcwidth(wc)) < 0)
+			return (len);
+		width += w;
+		i += n;
+	}
+
+	return (width);
+}
+
+/*
+ * Print str padded with spaces to the given number of columns, as
+ * printf("%-*s") or printf("%*s") would if every byte took up one column.
+ */
+static void
+print_padded(const char *str, size_t width, boolean_t right)
+{
+	size_t len = display_width(str);
+	int pad = (len < width) ? (int)(width - len) : 0;
+
+	if (right)
+		(void) printf("%*s%s", pad, "", str);
+	else
+		(void) printf("%s%*s", str, pad, "");
+}
+
+/*
  * Given a list of columns to display, output appropriate headers for each one.
  */
 static void
@@ -3826,13 +3881,9 @@ collect_dataset(zfs_handle_t *zhp, list_cbdata_t *cb)
 			if (cb->cb_scripted || (pl->pl_next == NULL &&
 			    !right_justify))
 				(void) fputs(propstr, stdout);
-			else if (right_justify) {
-				(void) printf("%*s", (int)pl->pl_width,
-				    propstr);
-			} else {
-				(void) printf("%-*s", (int)pl->pl_width,
-				    propstr);
-			}
+			else
+				print_padded(propstr, pl->pl_width,
+				    right_justify);
 
 			if (pl->pl_prop == ZFS_PROP_AVAILABLE)
 				color_end();
