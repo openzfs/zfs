@@ -189,10 +189,18 @@ find_shares_object(differ_info_t *di)
 	(void) strlcpy(fullpath, di->dsmnt, MAXPATHLEN);
 	(void) strlcat(fullpath, ZDIFF_SHARESDIR, MAXPATHLEN);
 
+	/*
+	 * The shares directory is only looked up so that its object can be
+	 * left out of the output; everything else zfs diff reports comes
+	 * from the kernel.  A user who was delegated the diff permission
+	 * may not be able to look up paths below the mountpoint, e.g. when
+	 * its mode is 0700.  Don't fail for that: object 0 is never a file
+	 * system object, so nothing is left out, as when the dataset has no
+	 * shares directory at all.
+	 */
 	if (stat64(fullpath, &sb) != 0) {
-		(void) snprintf(di->errbuf, sizeof (di->errbuf),
-		    "Cannot stat %s", fullpath);
-		return (zfs_error(di->zhp->zfs_hdl, EZFS_DIFF, di->errbuf));
+		di->shares = 0;
+		return (0);
 	}
 
 	di->shares = (uint64_t)sb.st_ino;
