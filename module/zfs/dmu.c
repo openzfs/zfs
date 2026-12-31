@@ -1197,6 +1197,7 @@ dmu_free_long_range_impl(objset_t *os, dnode_t *dn, uint64_t offset,
 	int err;
 	uint64_t dirty_frees_threshold;
 	dsl_pool_t *dp = dmu_objset_pool(os);
+	boolean_t free_all = (offset == 0 && length == DMU_OBJECT_END);
 
 	if (dn == NULL)
 		return (SET_ERROR(EINVAL));
@@ -1285,6 +1286,19 @@ dmu_free_long_range_impl(objset_t *os, dnode_t *dn, uint64_t offset,
 		    uint64_t, long_free_dirty, uint64_t, chunk_len,
 		    uint64_t, txg);
 		dnode_free_range(dn, chunk_begin, chunk_len, tx);
+
+		/*
+		 * When freeing the entire file, also queue the zero maxblkid
+		 * for this txg so that dnode_sync() doesn't restore a stale
+		 * value queued by an earlier write, leaving the on-disk
+		 * maxblkid out of sync.  Raw receives are skipped as their
+		 * maxblkid comes from the stream.
+		 */
+		if (free_all && chunk_begin == 0 && !os->os_raw_receive) {
+			rw_enter(&dn->dn_struct_rwlock, RW_WRITER);
+			dnode_new_blkid(dn, 0, tx, B_FALSE, B_TRUE);
+			rw_exit(&dn->dn_struct_rwlock);
+		}
 
 		dmu_tx_commit(tx);
 
