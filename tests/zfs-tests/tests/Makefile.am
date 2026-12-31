@@ -2365,6 +2365,7 @@ ZTS_SCRIPT_FILES = \
 	functional/removal/removal_with_zil.ksh \
 	functional/removal/removal_with_zpool_split.ksh \
 	functional/removal/remove_attach_mirror.ksh \
+	functional/removal/remove_draid_log.ksh \
 	functional/removal/remove_expanded.ksh \
 	functional/removal/remove_indirect.ksh \
 	functional/removal/remove_mirror.ksh \

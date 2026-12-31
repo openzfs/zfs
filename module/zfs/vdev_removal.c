@@ -38,6 +38,7 @@
 #include <sys/abd.h>
 #include <sys/vdev_initialize.h>
 #include <sys/vdev_trim.h>
+#include <sys/vdev_draid.h>
 #include <sys/trace_zfs.h>
 
 /*
@@ -46,7 +47,9 @@
  * operation. Currently, the only devices that can be removed are:
  *
  * 1) Traditional hot spare and cache vdevs. Note that draid distributed
- *    spares are fixed at creation time and cannot be removed.
+ *    spares are fixed at creation time and cannot be removed directly
+ *    (they are removed automatically if their parent draid log vdev is
+ *    removed).
  *
  * 2) Log vdevs are removed by evacuating them and then turning the vdev
  *    into a hole vdev while holding spa config locks.
@@ -2160,6 +2163,51 @@ vdev_remove_replace_with_hole(vdev_t *vd)
 }
 
 /*
+ * Remove any distributed spares associated with a dRAID vdev from the
+ * pool's spare list before the dRAID vdev is removed from the tree.
+ */
+static void
+vdev_remove_draid_spares(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+	spa_aux_vdev_t *sav = &spa->spa_spares;
+	boolean_t removed = B_FALSE;
+
+	ASSERT(spa_namespace_held());
+	ASSERT(spa_config_held(spa, SCL_ALL, RW_WRITER) == SCL_ALL);
+
+	if (vd->vdev_ops != &vdev_draid_ops || sav->sav_vdevs == NULL)
+		return;
+
+	for (int i = 0; i < sav->sav_count; i++) {
+		vdev_t *svd = sav->sav_vdevs[i];
+		nvlist_t **spares;
+		nvlist_t *nv;
+		uint_t nspares;
+
+		if (svd->vdev_ops != &vdev_draid_spare_ops ||
+		    vdev_draid_spare_get_parent(svd) != vd)
+			continue;
+
+		ASSERT0P(spa_lookup_by_guid(spa, svd->vdev_guid, B_FALSE));
+
+		if (nvlist_lookup_nvlist_array(sav->sav_config,
+		    ZPOOL_CONFIG_SPARES, &spares, &nspares) == 0 &&
+		    (nv = spa_nvlist_lookup_by_guid(spares, nspares,
+		    svd->vdev_guid)) != NULL) {
+			spa_vdev_remove_aux(sav->sav_config,
+			    ZPOOL_CONFIG_SPARES, spares, nspares, nv);
+			removed = B_TRUE;
+		}
+	}
+
+	if (removed) {
+		spa_load_spares(spa);
+		sav->sav_sync = B_TRUE;
+	}
+}
+
+/*
  * Remove a log device.  The config lock is held for the specified TXG.
  */
 static int
@@ -2263,8 +2311,12 @@ spa_vdev_remove_log(vdev_t *vd, uint64_t *txg)
 	ASSERT0(vd->vdev_stat.vs_alloc);
 
 	/*
-	 * Clean up the vdev namespace.
+	 * Clean up the vdev namespace.  Remove any distributed spares
+	 * belonging to a dRAID log vdev before detaching it from the root
+	 * vdev so their parent lookup still succeeds and the updated spare
+	 * list syncs in the same TXG as the hole replacement.
 	 */
+	vdev_remove_draid_spares(vd);
 	vdev_remove_replace_with_hole(vd);
 
 	/*
