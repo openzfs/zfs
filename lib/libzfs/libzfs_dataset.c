@@ -4675,6 +4675,7 @@ zfs_expand_proplist(zfs_handle_t *zhp, zprop_list_t **plp, boolean_t received,
 	nvpair_t *elem;
 	const char *strval;
 	char buf[ZFS_MAXPROPLEN];
+	size_t width;
 
 	if (zprop_expand_list(hdl, plp, ZFS_TYPE_DATASET) != 0)
 		return (-1);
@@ -4729,27 +4730,33 @@ zfs_expand_proplist(zfs_handle_t *zhp, zprop_list_t **plp, boolean_t received,
 		if (entry->pl_prop != ZPROP_USERPROP) {
 			if (zfs_prop_get(zhp, entry->pl_prop,
 			    buf, sizeof (buf), NULL, NULL, 0, literal) == 0) {
-				if (strlen(buf) > entry->pl_width)
-					entry->pl_width = strlen(buf);
+				width = zfs_display_width(buf);
+				if (width > entry->pl_width)
+					entry->pl_width = width;
 			}
 			if (received && zfs_prop_get_recvd(zhp,
 			    zfs_prop_to_name(entry->pl_prop),
-			    buf, sizeof (buf), literal) == 0)
-				if (strlen(buf) > entry->pl_recvd_width)
-					entry->pl_recvd_width = strlen(buf);
+			    buf, sizeof (buf), literal) == 0) {
+				width = zfs_display_width(buf);
+				if (width > entry->pl_recvd_width)
+					entry->pl_recvd_width = width;
+			}
 		} else {
 			if (nvlist_lookup_nvlist(userprops, entry->pl_user_prop,
 			    &propval) == 0) {
 				strval = fnvlist_lookup_string(propval,
 				    ZPROP_VALUE);
-				if (strlen(strval) > entry->pl_width)
-					entry->pl_width = strlen(strval);
+				width = zfs_display_width(strval);
+				if (width > entry->pl_width)
+					entry->pl_width = width;
 			}
 			if (received && zfs_prop_get_recvd(zhp,
 			    entry->pl_user_prop,
-			    buf, sizeof (buf), literal) == 0)
-				if (strlen(buf) > entry->pl_recvd_width)
-					entry->pl_recvd_width = strlen(buf);
+			    buf, sizeof (buf), literal) == 0) {
+				width = zfs_display_width(buf);
+				if (width > entry->pl_recvd_width)
+					entry->pl_recvd_width = width;
+			}
 		}
 	}
 

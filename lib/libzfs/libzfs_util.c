@@ -34,6 +34,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include <math.h>
+#include <wchar.h>
 #if LIBFETCH_DYNAMIC
 #include <dlfcn.h>
 #endif
@@ -1329,6 +1330,59 @@ zcmd_print_json(nvlist_t *nvl)
 	nvlist_free(nvl);
 }
 
+/*
+ * Return the number of columns that str takes up on a terminal.  Property
+ * values, such as dates formatted for the locale or user properties, can
+ * have multibyte characters, so this can be less than strlen(str).  If str
+ * is not valid in the locale or has characters that can't be printed, its
+ * length is used, as for plain ASCII.
+ */
+size_t
+zfs_display_width(const char *str)
+{
+	size_t len = strlen(str);
+	size_t width = 0;
+	mbstate_t mbs;
+
+	for (size_t i = 0; ; i++) {
+		if (i == len)
+			return (len);
+		if ((unsigned char)str[i] >= 0x80)
+			break;
+	}
+
+	(void) memset(&mbs, 0, sizeof (mbs));
+	for (size_t i = 0; i < len; ) {
+		wchar_t wc;
+		size_t n = mbrtowc(&wc, str + i, len - i, &mbs);
+		int w;
+
+		if (n == (size_t)-1 || n == (size_t)-2 || n == 0 ||
+		    (w = wcwidth(wc)) < 0)
+			return (len);
+		width += w;
+		i += n;
+	}
+
+	return (width);
+}
+
+/*
+ * Print str padded with spaces to the given number of columns, as
+ * printf("%-*s") or printf("%*s") would if every byte took up one column.
+ */
+void
+zfs_print_padded(const char *str, size_t width, boolean_t right)
+{
+	size_t len = zfs_display_width(str);
+	int pad = (len < width) ? (int)(width - len) : 0;
+
+	if (right)
+		(void) printf("%*s%s", pad, "", str);
+	else
+		(void) printf("%s%*s", str, pad, "");
+}
+
 static void
 zprop_print_headers(zprop_get_cbdata_t *cbp, zfs_type_t type)
 {
@@ -1646,10 +1700,11 @@ zprop_print_one_property(const char *name, zprop_get_cbdata_t *cbp,
 			(void) printf("%s", str);
 		else if (cbp->cb_scripted)
 			(void) printf("%s\t", str);
-		else
-			(void) printf("%-*s  ",
-			    cbp->cb_colwidths[cbp->cb_columns[i]],
-			    str);
+		else {
+			zfs_print_padded(str,
+			    cbp->cb_colwidths[cbp->cb_columns[i]], B_FALSE);
+			(void) printf("  ");
+		}
 	}
 
 	(void) printf("\n");

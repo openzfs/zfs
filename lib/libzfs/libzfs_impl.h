@@ -169,6 +169,9 @@ extern void zcmd_expand_dst_nvlist(libzfs_handle_t *, zfs_cmd_t *);
 extern int zcmd_read_dst_nvlist(libzfs_handle_t *, zfs_cmd_t *, nvlist_t **);
 extern void zcmd_free_nvlists(zfs_cmd_t *);
 
+extern size_t zfs_display_width(const char *);
+extern void zfs_print_padded(const char *, size_t, boolean_t);
+
 extern int changelist_prefix(prop_changelist_t *);
 extern int changelist_postfix(prop_changelist_t *);
 extern void changelist_rename(prop_changelist_t *, const char *, const char *);
