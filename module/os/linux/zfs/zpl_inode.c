@@ -157,6 +157,20 @@ is_nametoolong(struct dentry *dentry)
 	    dlen >= ZAP_MAXNAMELEN_NEW);
 }
 
+/*
+ * zpl_lookup() leaves negative dentries unhashed when names can have
+ * multiple spellings.  Hash the dentry once the name exists so that
+ * open files are not reported as deleted.
+ */
+static inline void
+zpl_instantiate(struct dentry *dentry, struct inode *ip)
+{
+	if (d_unhashed(dentry))
+		d_add(dentry, ip);
+	else
+		d_instantiate(dentry, ip);
+}
+
 #if defined(HAVE_IOPS_CREATE_NO_FLAG_ARG)
 ZPL_IDMAP_IOP_DEFINE(int, zpl_create, 3,
     struct inode *, dir, struct dentry *, dentry, umode_t, mode)
@@ -196,7 +210,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_create, 4,
 			remove_inode_hash(ZTOI(zp));
 			iput(ZTOI(zp));
 		} else {
-			d_instantiate(dentry, ZTOI(zp));
+			zpl_instantiate(dentry, ZTOI(zp));
 		}
 	} else {
 		/*
@@ -258,7 +272,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mknod, 4,
 			remove_inode_hash(ZTOI(zp));
 			iput(ZTOI(zp));
 		} else {
-			d_instantiate(dentry, ZTOI(zp));
+			zpl_instantiate(dentry, ZTOI(zp));
 		}
 	} else {
 		/*
@@ -408,7 +422,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mkdir, 3,
 			remove_inode_hash(ZTOI(zp));
 			iput(ZTOI(zp));
 		} else {
-			d_instantiate(dentry, ZTOI(zp));
+			zpl_instantiate(dentry, ZTOI(zp));
 		}
 	} else {
 		/*
@@ -641,7 +655,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_symlink, 3,
 			remove_inode_hash(ZTOI(zp));
 			iput(ZTOI(zp));
 		} else {
-			d_instantiate(dentry, ZTOI(zp));
+			zpl_instantiate(dentry, ZTOI(zp));
 		}
 	} else {
 		/*
@@ -742,7 +756,7 @@ zpl_link(struct dentry *old_dentry, struct inode *dir, struct dentry *dentry)
 		goto out;
 	}
 
-	d_instantiate(dentry, ip);
+	zpl_instantiate(dentry, ip);
 out:
 	spl_fstrans_unmark(cookie);
 	crfree(cr);
