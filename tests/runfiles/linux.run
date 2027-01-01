@@ -56,6 +56,10 @@ tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
     'block_cloning_sparse_past_eof', 'block_cloning_clone_trunc_write']
 tags = ['functional', 'block_cloning']
 
+[tests/functional/casenorm:Linux]
+tests = ['sensitive_formd_open']
+tags = ['functional', 'casenorm']
+
 [tests/functional/chattr:Linux]
 tests = ['chattr_001_pos', 'chattr_002_neg']
 tags = ['functional', 'chattr']
