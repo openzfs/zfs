@@ -829,6 +829,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zdb/zdb_backup.ksh \
 	functional/cli_root/zdb/zdb_block_size_histogram.ksh \
 	functional/cli_root/zdb/zdb_checksum.ksh \
+	functional/cli_root/zdb/zdb_ddt_unreadable.ksh \
 	functional/cli_root/zdb/zdb_decompress.ksh \
 	functional/cli_root/zdb/zdb_decompress_zstd.ksh \
 	functional/cli_root/zdb/zdb_display_block.ksh \
@@ -841,6 +842,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zdb/zdb_file_layout_neg.ksh \
 	functional/cli_root/zdb/zdb_il_saxattr.ksh \
 	functional/cli_root/zdb/zdb_meta_dnode_damaged.ksh \
+	functional/cli_root/zdb/zdb_metadata_unreadable.ksh \
 	functional/cli_root/zdb/zdb_object_range_neg.ksh \
 	functional/cli_root/zdb/zdb_object_range_pos.ksh \
 	functional/cli_root/zdb/zdb_objset_id.ksh \
