@@ -1826,6 +1826,36 @@ lzc_flags_from_resume_nvl(nvlist_t *resume_nvl)
 	return (lzc_flags);
 }
 
+/*
+ * The "bytes" of a resume token count what the interrupted send wrote, in
+ * the format of its stream.  The kernel subtracts them from its estimate for
+ * the whole stream, in the format of the resumed send.  If the interrupted
+ * send was not compressed and the resumed one is, scale them by the ratio of
+ * the estimates for a compressed and an uncompressed stream, so that what is
+ * left is the share of the compressed stream that has not been sent yet.
+ */
+static uint64_t
+resume_bytes_for_flags(zfs_handle_t *zhp, const char *from,
+    enum lzc_send_flags flags, enum lzc_send_flags token_flags,
+    uint64_t bytes)
+{
+	const enum lzc_send_flags compressed =
+	    LZC_SEND_FLAG_COMPRESS | LZC_SEND_FLAG_RAW;
+	uint64_t usize, csize;
+
+	if (bytes == 0 || (flags & compressed) == 0 ||
+	    (token_flags & compressed) != 0)
+		return (bytes);
+
+	if (lzc_send_space(zhp->zfs_name, from,
+	    (enum lzc_send_flags)(flags & ~compressed), &usize) != 0 ||
+	    lzc_send_space(zhp->zfs_name, from, flags, &csize) != 0 ||
+	    usize == 0)
+		return (bytes);
+
+	return ((uint64_t)((double)bytes * csize / usize));
+}
+
 static int
 zfs_send_resume_impl_cb_impl(libzfs_handle_t *hdl, sendflags_t *flags,
     int outfd, nvlist_t *resume_nvl)
@@ -1943,8 +1973,19 @@ zfs_send_resume_impl_cb_impl(libzfs_handle_t *hdl, sendflags_t *flags,
 			tmpflags.raw = B_TRUE;
 		if (lzc_flags & LZC_SEND_FLAG_SAVED)
 			tmpflags.saved = B_TRUE;
+		/*
+		 * With a redaction bookmark, the kernel estimates the rest of
+		 * the stream with a dry run and does not use the bytes.
+		 */
+		uint64_t est_bytes = bytes;
+		if (redact_book == NULL) {
+			est_bytes = resume_bytes_for_flags(zhp, fromname,
+			    lzc_flags, lzc_flags_from_resume_nvl(resume_nvl),
+			    bytes);
+		}
 		error = estimate_size(zhp, fromname, outfd, &tmpflags,
-		    resumeobj, resumeoff, bytes, redact_book, errbuf, &size);
+		    resumeobj, resumeoff, est_bytes, redact_book, errbuf,
+		    &size);
 	}
 
 	if (!flags->dryrun) {

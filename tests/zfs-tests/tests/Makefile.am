@@ -2521,6 +2521,7 @@ ZTS_SCRIPT_FILES = \
 	functional/rsend/send_realloc_encrypted_files.ksh \
 	functional/rsend/send_realloc_files.ksh \
 	functional/rsend/send_recv_blksz.ksh \
+	functional/rsend/send_resume_estimate.ksh \
 	functional/rsend/send_resume_split_large_block.ksh \
 	functional/rsend/send_spill_block.ksh \
 	functional/rsend/send_split_large_block.ksh \
