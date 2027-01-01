@@ -169,7 +169,7 @@ tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
     'suspend_on_probe_errors', 'suspend_resume_single', 'suspend_draid_fgroups',
     'suspend_txg_sync_idle', 'suspend_zil_keep_first',
     'write_reexecute_no_errlog',
-    'zpool_status_-s']
+    'zpool_status_-s', 'zvol_stats_read_error']
 tags = ['functional', 'fault']
 
 [tests/functional/features/large_dnode:Linux]
