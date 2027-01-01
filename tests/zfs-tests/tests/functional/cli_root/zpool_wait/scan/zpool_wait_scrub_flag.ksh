@@ -23,9 +23,9 @@
 # 'zpool scrub -w' waits while scrub is in progress.
 #
 # STRATEGY:
-# 1. Start a scrub with the -w flag.
-# 2. Wait a few seconds and then check that the wait process is actually
-#    waiting.
+# 1. Start a scrub with the -w flag, and keep it from making progress.
+# 2. Check that the process gets to wait in the kernel, while the scrub is in
+#    progress.
 # 3. Stop the scrub, make sure that the command returns reasonably promptly.
 #
 
@@ -44,7 +44,9 @@ log_must set_tunable32 SCAN_SUSPEND_PROGRESS 1
 log_bkgrnd zpool scrub -w $TESTPOOL
 pid=$!
 
-log_must sleep 3
+# Make sure that we are really waiting, and for a scrub that is in progress
+proc_must_be_waiting $pid
+log_must is_pool_scrubbing $TESTPOOL
 proc_must_exist $pid
 
 log_must zpool scrub -s $TESTPOOL

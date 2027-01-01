@@ -62,6 +62,40 @@ function proc_must_not_exist # pid
 	proc_exists $1 && log_fail "zpool process took too long to exit"
 }
 
+# Print the kernel stack of a process
+function proc_kernel_stack # pid
+{
+	if is_freebsd; then
+		procstat -kk $1
+	else
+		cat /proc/$1/stack
+	fi
+}
+
+#
+# Check that a process started in the background gets to wait for an activity
+# in the kernel (see spa_wait_common()). 'zpool <subcommand> -w' only does so
+# once it has started the operation. That takes a txg sync or more, which can
+# last many seconds, and until then the process exists but isn't waiting, and
+# there is nothing to cancel. So look at where the process is, rather than
+# give it a fixed time.
+#
+function proc_must_be_waiting # pid
+{
+	typeset pid=$1
+	typeset -i deadline=$((SECONDS + 120))
+
+	until proc_kernel_stack $pid 2>/dev/null | grep -q spa_wait; do
+		proc_must_exist $pid
+		if ((SECONDS >= deadline)); then
+			log_note "$(proc_kernel_stack $pid 2>&1)"
+			log_fail "zpool process is not waiting for its activity"
+		fi
+		sleep .1
+	done
+	log_note "$(get_time) process $pid is waiting"
+}
+
 function get_time
 {
 	date +'%H:%M:%S'
