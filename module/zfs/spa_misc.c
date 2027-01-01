@@ -819,6 +819,7 @@ spa_add(const char *name, nvlist_t *config, const char *altroot)
 	ASSERT(spa_namespace_held());
 
 	spa = kmem_zalloc(sizeof (spa_t), KM_SLEEP);
+	spa->spa_change_salt = 1 + random_in_range(1 << 23);
 
 	mutex_init(&spa->spa_async_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&spa->spa_errlist_lock, NULL, MUTEX_DEFAULT, NULL);
@@ -2044,6 +2045,78 @@ uint64_t
 spa_first_txg(spa_t *spa)
 {
 	return (spa->spa_first_txg);
+}
+
+/*
+ * Values for z_seq, which NFS servers show to clients as the change attribute.
+ * A client keeps its cached data for as long as the attribute is the same, so
+ * a value must not be used for two states of an object. Counting up from the
+ * object's last value isn't enough: a rollback, a forced receive or a crash
+ * takes that back, and a clone or a received copy counts on its own.
+ *
+ * So every change in a pool gets a value of its own from spa_change_seq.
+ *
+ * - When an uberblock has been written, the counter moves to the range of its
+ *   txg, if it isn't above that already. Txgs that change nothing don't count,
+ *   since their uberblock isn't written.
+ * - An import starts in the range of its first txg, which is above that of
+ *   every uberblock on disk, also when it rewinds the pool. So values stay
+ *   above the ones used before a crash or on another system.
+ * - spa_change_salt covers the cases where they don't: a crash that also loses
+ *   an uberblock that was written, two crashes without an uberblock written in
+ *   between, and an object with a higher value from another pool. The values
+ *   may then be lower, but aren't used again.
+ *
+ * A range has 16M values, and half of that is left above the salt. If a txg
+ * needs more, the counter runs on into the next range. SPA_CHANGE_SEQ_BASE is
+ * above the values that were made from a ctime in seconds << 32, until 2037.
+ *
+ * SPA_CHANGE_SEQ_LIMIT keeps the counter from wrapping around. No txg and no
+ * object moves it further than that, and 2^56 values are left above it. An
+ * object can come with any value, from a damaged stream for example. One that
+ * is above the limit gets a lower value with its next change.
+ */
+#define	SPA_CHANGE_SEQ_BASE	(0x7fULL << 56)
+#define	SPA_CHANGE_SEQ_LIMIT	(0xffULL << 56)
+#define	SPA_CHANGE_SEQ_SHIFT	24
+
+static void
+spa_change_seq_raise(spa_t *spa, uint64_t seq)
+{
+	uint64_t old = atomic_load_64(&spa->spa_change_seq);
+
+	while (old < seq) {
+		uint64_t cur = atomic_cas_64(&spa->spa_change_seq, old, seq);
+		if (cur == old)
+			break;
+		old = cur;
+	}
+}
+
+void
+spa_change_seq_advance(spa_t *spa, uint64_t txg)
+{
+	txg = MIN(txg, (SPA_CHANGE_SEQ_LIMIT - SPA_CHANGE_SEQ_BASE) >>
+	    SPA_CHANGE_SEQ_SHIFT);
+	spa_change_seq_raise(spa, SPA_CHANGE_SEQ_BASE +
+	    (txg << SPA_CHANGE_SEQ_SHIFT) + spa->spa_change_salt);
+}
+
+/*
+ * Return a value that hasn't been used in this pool. It is above seq, unless
+ * seq is above the limit.
+ */
+uint64_t
+spa_change_seq_next(spa_t *spa, uint64_t seq)
+{
+	uint64_t next = atomic_inc_64_nv(&spa->spa_change_seq);
+
+	if (next <= seq) {
+		if (seq < SPA_CHANGE_SEQ_LIMIT)
+			spa_change_seq_raise(spa, seq + spa->spa_change_salt);
+		next = atomic_inc_64_nv(&spa->spa_change_seq);
+	}
+	return (next);
 }
 
 uint64_t

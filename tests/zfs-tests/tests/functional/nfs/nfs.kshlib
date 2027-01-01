@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Will Rouesnel. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+#
+# The NFS server on this host, which the tests use and leave as it was.  On
+# FreeBSD, or if there is none, these functions do nothing.
+#
+
+NFSD_THREADS=/proc/fs/nfsd/threads
+
+#
+# Linux's NFS server asks rpc.mountd about its clients, and doesn't answer them
+# without it.  It isn't running if the service was started without any exports.
+#
+function nfs_mountd_start
+{
+	is_linux || return 0
+	pgrep -x "rpc.mountd|nfsv4.exportd" > /dev/null && return 0
+	log_note "starting rpc.mountd"
+	rpc.mountd && nfs_mountd_started=1
+}
+
+function nfs_mountd_stop
+{
+	[[ -n $nfs_mountd_started ]] && pkill -x rpc.mountd
+	nfs_mountd_started=
+	return 0
+}
+
+#
+# The server keeps the file systems busy that it was asked about, so stop it for
+# an unmount, see nfs_unmount().  Newer kernels drop the listeners with the last
+# thread, and rpc.nfsd sets them up again.
+#
+function nfsd_stop
+{
+	nfsd_count=
+	[[ -e $NFSD_THREADS ]] || return 0
+	nfsd_count=$(<$NFSD_THREADS)
+	rpc.nfsd 0
+}
+
+function nfsd_start
+{
+	[[ -n $nfsd_count ]] || return 0
+	rpc.nfsd $nfsd_count
+}
+
+#
+# Unmount the file systems in the order given, if they are mounted.  The server
+# drops its references to their mounts when its last thread stops, but in some
+# kernels (6.1.195 and 7.0, for example) it leaves that to a work item, which
+# runs after an RCU grace period.  Nothing tells when that is done, so try again
+# if a mount is busy, for 3 seconds.  A reference that stays is still an error.
+#
+function nfs_unmount # fs...
+{
+	typeset fs ret=0
+	nfsd_stop
+	for fs in "$@"; do
+		if ismounted $fs; then
+			log_must_retry "busy" 3 zfs unmount $fs || ret=1
+		fi
+	done
+	nfsd_start
+	return $ret
+}
