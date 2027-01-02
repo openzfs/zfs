@@ -17,6 +17,9 @@ verify_runnable "both"
 
 function cleanup
 {
+	if datasetexists $TESTPOOL/$TESTFS@readdir; then
+		log_must zfs destroy $TESTPOOL/$TESTFS@readdir
+	fi
 	log_must rm -rf $TESTDIR/readdir
 }
 
@@ -24,9 +27,10 @@ log_assert "Readdir sees a new entry after the old end of the directory."
 log_onexit cleanup
 log_must mkdir -p $TESTDIR/readdir/dir
 
-log_must python3 - $TESTDIR/readdir <<'EOF'
+log_must python3 - $TESTDIR/readdir $TESTPOOL/$TESTFS <<'EOF'
 import ctypes
 import os
+import subprocess
 import sys
 
 os.chdir(sys.argv[1])
@@ -73,7 +77,15 @@ check(end, [])
 os.rename("outside", "dir/" + last)
 check(end, [last])
 check(0, [first, last])
+# Rollback replaces the directory under the open descriptor. Its old
+# EOF cookie must not hide the entry that the snapshot restores.
+snap = sys.argv[2] + "@readdir"
+subprocess.run(["zfs", "snapshot", snap], check=True)
+os.rmdir("dir/" + last)
+check(end, [])
+subprocess.run(["zfs", "rollback", snap], check=True)
+check(end, [last])
 os.close(fd)
 EOF
 
-log_pass "New and renamed entries are visible at the old end cookie."
+log_pass "New, renamed and restored entries are visible at the old end cookie."
