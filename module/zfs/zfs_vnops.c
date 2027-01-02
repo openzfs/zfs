@@ -553,6 +553,33 @@ out:
 	return (error);
 }
 
+/*
+ * The caller holds the file range for writing.  Once the file has
+ * more than one block the block size can no longer change.
+ */
+void
+zfs_grow_blocksize(znode_t *zp, uint64_t size, dmu_tx_t *tx)
+{
+	if (size <= zp->z_blksz ||
+	    (zp->z_blksz != 0 && zp->z_size > zp->z_blksz))
+		return;
+
+	/*
+	 * The SA handle already holds the bonus buffer.  Use its dnode
+	 * for both the resize and the resulting (rounded) block size,
+	 * avoiding a second lookup by object number on every growth.
+	 */
+	dmu_buf_impl_t *db = (dmu_buf_impl_t *)sa_get_db(zp->z_sa_hdl);
+	DB_DNODE_ENTER(db);
+	dnode_t *dn = DB_DNODE(db);
+	int error = dnode_set_blksz(dn, size, 0, tx);
+	if (error == 0)
+		zp->z_blksz = dn->dn_datablksz;
+	else
+		ASSERT3S(error, ==, ENOTSUP);
+	DB_DNODE_EXIT(db);
+}
+
 static void
 zfs_clear_setid_bits_if_necessary(zfsvfs_t *zfsvfs, znode_t *zp, cred_t *cr,
     uint64_t *clear_setid_bits_txgp, dmu_tx_t *tx)
