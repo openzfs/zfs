@@ -3038,7 +3038,7 @@ zil_get_commit_list(zilog_t *zilog)
 		ASSERT(zilog_is_dirty_in_txg(zilog, txg) ||
 		    spa_freeze_txg(zilog->zl_spa) != UINT64_MAX);
 		list_t *sync_list = &itxg->itxg_itxs->i_sync_list;
-		itx_t *itx = NULL;
+		itx_t *itx = NULL, *first = NULL;
 		if (unlikely(zilog->zl_suspend > 0)) {
 			/*
 			 * ZIL was just suspended, but we lost the race.
@@ -3048,19 +3048,47 @@ zil_get_commit_list(zilog_t *zilog)
 			if (!list_is_empty(sync_list))
 				wtxg = MAX(wtxg, txg);
 		} else {
-			itx = list_head(sync_list);
+			first = list_head(sync_list);
+			itx = list_tail(sync_list);
 			list_move_tail(commit_list, sync_list);
 		}
 
 		mutex_exit(&itxg->itxg_lock);
 
+		/*
+		 * Size the new records backwards.  A file truncated to zero
+		 * and rewritten before fsync can have many old writes below
+		 * its new EOF.  WR_NEED_COPY would read the replacement data
+		 * for each of them, only to discard it on replay.  Skip an
+		 * uninterrupted run of such writes immediately before the
+		 * truncate.  In particular, never cross a commit waiter.
+		 */
+		uint64_t truncated = 0;
 		while (itx != NULL) {
+			itx_t *prev = itx == first ? NULL :
+			    list_prev(commit_list, itx);
+			lr_t *lr = &itx->itx_lr;
+			if (truncated != 0 && lr->lrc_txtype == TX_WRITE &&
+			    !itx->itx_sync && itx->itx_callback == NULL &&
+			    itx->itx_wr_state == WR_NEED_COPY &&
+			    ((lr_write_t *)lr)->lr_foid == truncated) {
+				list_remove(commit_list, itx);
+				zil_itx_destroy(itx, 0);
+				itx = prev;
+				continue;
+			}
+			truncated = 0;
+			if (lr->lrc_txtype == TX_TRUNCATE && !itx->itx_sync) {
+				lr_truncate_t *lrt = (lr_truncate_t *)lr;
+				if (lrt->lr_offset == 0 && lrt->lr_length == 0)
+					truncated = lrt->lr_foid;
+			}
 			uint64_t s = zil_itx_full_size(itx);
 			zilog->zl_cur_size += s;
 			zilog->zl_cur_left += s;
 			s = zil_itx_record_size(itx);
 			zilog->zl_cur_max = MAX(zilog->zl_cur_max, s);
-			itx = list_next(commit_list, itx);
+			itx = prev;
 		}
 	}
 	return (wtxg);
