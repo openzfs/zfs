@@ -10535,7 +10535,7 @@ print_scan_status(zpool_handle_t *zhp, nvlist_t *nvroot)
  * Print out detailed removal status.
  */
 static void
-print_removal_status(zpool_handle_t *zhp, pool_removal_stat_t *prs)
+print_removal_status(zpool_handle_t *zhp, pool_removal_stat_t *prs, uint_t c)
 {
 	char copied_buf[7], examined_buf[7], total_buf[7], rate_buf[7];
 	time_t start, end;
@@ -10581,6 +10581,12 @@ print_removal_status(zpool_handle_t *zhp, pool_removal_stat_t *prs)
 	} else if (prs->prs_state == DSS_CANCELED) {
 		(void) printf("Removal of %s canceled on %s",
 		    vdev_name, ctime(&end));
+		if (POOL_REMOVAL_STAT_VALID(prs_copy_failed, c) &&
+		    prs->prs_copy_failed) {
+			(void) printf("\tSome data could not be copied. "
+			    "Remove it again once its devices are\n"
+			    "\thealthy and resilvered.\n");
+		}
 	} else {
 		uint64_t copied, total, elapsed, rate, mins_left, hours_left;
 		double fraction_done;
@@ -11579,7 +11585,7 @@ status_callback(zpool_handle_t *zhp, void *data)
 		pool_removal_stat_t *prs = NULL;
 		(void) nvlist_lookup_uint64_array(nvroot,
 		    ZPOOL_CONFIG_REMOVAL_STATS, (uint64_t **)&prs, &c);
-		print_removal_status(zhp, prs);
+		print_removal_status(zhp, prs, c);
 
 		pool_checkpoint_stat_t *pcs = NULL;
 		(void) nvlist_lookup_uint64_array(nvroot,

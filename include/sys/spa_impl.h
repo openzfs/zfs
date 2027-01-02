@@ -353,6 +353,7 @@ struct spa {
 
 	uint64_t	spa_nonallocating_dspace;
 	spa_removing_phys_t spa_removing_phys;
+	boolean_t	spa_removal_copy_failed; /* why it was canceled */
 	/* Points to spa_vdev_removal_state during a removal, else NULL. */
 	spa_vdev_removal_t *spa_vdev_removal;
 	spa_vdev_removal_t spa_vdev_removal_state;

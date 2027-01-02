@@ -1064,6 +1064,8 @@ typedef struct zpool_load_policy {
 	"com.delphix:indirect_obsolete_sm"
 #define	VDEV_TOP_ZAP_OBSOLETE_COUNTS_ARE_PRECISE \
 	"com.delphix:obsolete_counts_are_precise"
+#define	VDEV_TOP_ZAP_REMOVAL_COPY_FAILED \
+	"org.openzfs:removal_copy_failed"
 #define	VDEV_TOP_ZAP_POOL_CHECKPOINT_SM \
 	"com.delphix:pool_checkpoint_sm"
 #define	VDEV_TOP_ZAP_MS_UNFLUSHED_PHYS_TXGS \
@@ -1352,7 +1354,14 @@ typedef struct pool_removal_stat {
 	 * This includes all removed vdevs.
 	 */
 	uint64_t prs_mapping_memory;
+	/* The removal was canceled because data could not be copied. */
+	uint64_t prs_copy_failed;
 } pool_removal_stat_t;
+
+#define	POOL_REMOVAL_STAT_VALID(field, uint64_t_field_count) \
+	((uint64_t_field_count * sizeof (uint64_t)) >= \
+	(offsetof(pool_removal_stat_t, field) + \
+	sizeof (((pool_removal_stat_t *)NULL)->field)))
 
 typedef struct pool_raidz_expand_stat {
 	uint64_t pres_state; /* dsl_scan_state_t */

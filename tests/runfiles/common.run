@@ -1075,7 +1075,10 @@ tests = ['removal_all_vdev', 'removal_cancel', 'removal_check_space',
     'removal_with_hole', 'removal_with_missing_log',
     'removal_with_resilver', 'removal_scrub_after_replace',
     'removal_spare_damage', 'removal_split_resilver',
-    'removal_with_rebuild', 'removal_with_split_damage']
+    'removal_with_rebuild', 'removal_with_split_damage',
+    'removal_failed_copy_crash',
+    'removal_stale_child_online', 'removal_stale_child_clear',
+    'removal_stale_child_import', 'removal_stale_child_cancel']
 tags = ['functional', 'removal']
 
 [tests/functional/rename_dirs]

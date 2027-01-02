@@ -3855,7 +3855,13 @@ vdev_dtl_sync(vdev_t *vd, uint64_t txg)
 
 	tx = dmu_tx_create_assigned(spa->spa_dsl_pool, txg);
 
-	if (vd->vdev_detached || vd->vdev_top->vdev_removing) {
+	/*
+	 * A data device that is being removed keeps its DTL until the removal
+	 * completes (see vdev_remove_free_dtls()): the copy must know which
+	 * children are missing data, also when it resumes after an import.
+	 */
+	if (vd->vdev_detached ||
+	    (vd->vdev_top->vdev_removing && vd->vdev_top->vdev_islog)) {
 		mutex_enter(&vd->vdev_dtl_lock);
 		space_map_free(vd->vdev_dtl_sm, tx);
 		space_map_close(vd->vdev_dtl_sm);

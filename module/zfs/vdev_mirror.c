@@ -519,6 +519,17 @@ vdev_mirror_child_complete(mirror_child_t *mc)
 }
 
 /*
+ * Is this a read by the device removal copy, from the vdev being removed?
+ * (RAID-Z expansion uses the same I/O priority.)
+ */
+static boolean_t
+vdev_mirror_removal_read(zio_t *zio)
+{
+	return (zio->io_priority == ZIO_PRIORITY_REMOVAL &&
+	    zio->io_vd != NULL && zio->io_vd->vdev_top->vdev_removing);
+}
+
+/*
  * Decide whether a read should read and compare all readable children.
  *
  * Normally, a read of a spare or replacing vdev is served by one child, and
@@ -585,6 +596,7 @@ vdev_mirror_child_select(zio_t *zio)
 	mirror_map_t *mm = zio->io_vsd;
 	uint64_t txg = zio->io_txg;
 	boolean_t rebuild = (zio->io_priority == ZIO_PRIORITY_REBUILD);
+	boolean_t removal = vdev_mirror_removal_read(zio);
 	int incomplete = -1;
 	int c, lowest_load;
 
@@ -621,6 +633,15 @@ vdev_mirror_child_select(zio_t *zio)
 			continue;
 		}
 
+		/*
+		 * A removal read has no birth txg and no checksum either, and
+		 * the copy replaces every child.  Only use children missing no
+		 * data.  Don't set mc_error, which would have this unverified
+		 * data written to the child as a repair.
+		 */
+		if (removal && !vdev_mirror_child_complete(mc))
+			continue;
+
 		if (mc->mc_vd->vdev_ops == &vdev_draid_spare_ops) {
 			mm->mm_preferred[0] = c;
 			mm->mm_preferred_cnt = 1;
@@ -651,6 +672,21 @@ vdev_mirror_child_select(zio_t *zio)
 
 	if (incomplete != -1)
 		return (incomplete);
+
+	if (removal) {
+		/*
+		 * No child is left that is known to have the data.  Fail the
+		 * read, which cancels the removal, rather than copy data that
+		 * may be stale.
+		 */
+		for (c = 0; c < mm->mm_children; c++) {
+			mirror_child_t *mc = &mm->mm_child[c];
+
+			if (!mc->mc_tried && mc->mc_error == 0)
+				mc->mc_error = SET_ERROR(ESTALE);
+		}
+		return (-1);
+	}
 
 	/*
 	 * Every device is either missing or has this txg in its DTL.
