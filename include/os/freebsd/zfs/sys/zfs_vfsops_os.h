@@ -41,6 +41,7 @@ struct zfsvfs {
 	vfs_t		*z_vfs;		/* generic fs struct */
 	zfsvfs_t	*z_parent;	/* parent fs */
 	objset_t	*z_os;		/* objset reference */
+	spa_t		*z_spa;		/* its pool, also while suspended */
 	uint64_t	z_flags;	/* super_block flags */
 	uint64_t	z_root;		/* id of root znode */
 	uint64_t	z_unlinkedobj;	/* id of unlinked zapobj */
@@ -212,6 +213,8 @@ extern int zfs_super_owner;
 extern void zfs_init(void);
 extern void zfs_fini(void);
 
+extern int zfs_recall_leases(zfsvfs_t *zfsvfs);
+extern void zfs_allow_leases(zfsvfs_t *zfsvfs);
 extern int zfs_suspend_fs(zfsvfs_t *zfsvfs);
 extern int zfs_resume_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);
 extern int zfs_end_fs(zfsvfs_t *zfsvfs, struct dsl_dataset *ds);

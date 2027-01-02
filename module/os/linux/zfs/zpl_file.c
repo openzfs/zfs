@@ -489,7 +489,7 @@ zpl_page_mkwrite(struct vm_fault *vmf)
 {
 	znode_t *zp = ITOZ(file_inode(vmf->vma->vm_file));
 
-	atomic_inc_64(&zp->z_seq);
+	zfs_seq_bump(zp);
 
 	return (filemap_page_mkwrite(vmf));
 }
@@ -1436,6 +1436,45 @@ const struct address_space_operations zpl_address_space_operations = {
 #endif
 };
 
+#ifdef HAVE_SETLEASE_LONG
+typedef long zpl_lease_arg_t;
+#else
+typedef int zpl_lease_arg_t;
+#endif
+#ifdef HAVE_SETLEASE_FILE_LEASE
+typedef struct file_lease zpl_lease_t;
+#else
+typedef struct file_lock zpl_lease_t;
+#endif
+
+/*
+ * Leases are what fcntl(F_SETLEASE) and the delegations of the NFS server use:
+ * the holder may cache a file until the kernel breaks the lease.  Remember who
+ * got one, and give none while a rollback or a receive is about to replace the
+ * file system.  See zfs_recall_leases().
+ */
+static int
+zpl_setlease(struct file *filp, zpl_lease_arg_t arg, zpl_lease_t **flp,
+    void **priv)
+{
+	znode_t *zp = ITOZ(file_inode(filp));
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	int error = -EAGAIN;
+
+	if (arg == F_UNLCK)
+		return (generic_setlease(filp, arg, flp, priv));
+
+	rw_enter(&zfsvfs->z_lease_lock, RW_READER);
+	if (zfsvfs->z_lease_refuse == 0) {
+		zp->z_leased = B_TRUE;
+		zfsvfs->z_leased = B_TRUE;
+		error = generic_setlease(filp, arg, flp, priv);
+	}
+	rw_exit(&zfsvfs->z_lease_lock);
+
+	return (error);
+}
+
 const struct file_operations zpl_file_operations = {
 	.open		= zpl_open,
 	.release	= zpl_release,
@@ -1451,7 +1490,7 @@ const struct file_operations zpl_file_operations = {
 	.mmap		= zpl_mmap,
 	.fsync		= zpl_fsync,
 	.fallocate	= zpl_fallocate,
-	.setlease	= generic_setlease,
+	.setlease	= zpl_setlease,
 	.copy_file_range	= zpl_copy_file_range,
 #ifdef HAVE_VFS_CLONE_FILE_RANGE
 	.clone_file_range	= zpl_clone_file_range,
@@ -1489,7 +1528,7 @@ const struct file_operations zpl_dir_file_operations = {
 	.read		= generic_read_dir,
 	.iterate_shared	= zpl_iterate,
 	.fsync		= zpl_fsync,
-	.setlease	= generic_setlease,
+	.setlease	= zpl_setlease,
 	.unlocked_ioctl = zpl_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl   = zpl_compat_ioctl,

@@ -4905,6 +4905,7 @@ spa_ld_select_uberblock_done(spa_t *spa, uberblock_t *ub)
 	if (spa->spa_first_txg <= spa->spa_load_latest_ub_txg)
 		spa->spa_first_txg = spa->spa_load_latest_ub_txg + 1;
 	spa->spa_claim_max_txg = spa->spa_first_txg;
+	spa_change_seq_advance(spa, spa->spa_first_txg);
 	spa->spa_prev_software_version = ub->ub_software_version;
 }
 
@@ -7451,6 +7452,7 @@ spa_create(const char *pool, nvlist_t *nvroot, nvlist_t *props,
 	ASSERT(SPA_VERSION_IS_SUPPORTED(version));
 
 	spa->spa_first_txg = txg;
+	spa_change_seq_advance(spa, txg);
 	spa->spa_claim_min_txg = txg;
 	spa->spa_uberblock.ub_txg = txg - 1;
 	spa->spa_uberblock.ub_version = version;
@@ -11821,6 +11823,8 @@ spa_sync(spa_t *spa, uint64_t txg)
 	spa->spa_ubsync = spa->spa_uberblock;
 	if (lr != NULL)
 		zfs_rangelock_exit(lr);
+	if (BP_GET_LOGICAL_BIRTH(&spa->spa_ubsync.ub_rootbp) == txg)
+		spa_change_seq_advance(spa, txg);
 	spa_config_exit(spa, SCL_CONFIG, FTAG);
 
 	/*

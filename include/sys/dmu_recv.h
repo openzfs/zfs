@@ -80,6 +80,7 @@ int dmu_recv_begin(const char *, const char *, dmu_replay_record_t *,
     dmu_recv_cookie_t *, zfs_file_t *, offset_t *);
 int dmu_recv_stream(dmu_recv_cookie_t *, offset_t *);
 int dmu_recv_end(dmu_recv_cookie_t *, void *);
+void dmu_recv_abort(dmu_recv_cookie_t *);
 boolean_t dmu_objset_is_receiving(objset_t *);
 
 /*

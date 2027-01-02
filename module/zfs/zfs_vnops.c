@@ -101,6 +101,45 @@ static uint64_t zfs_vnops_read_chunk_size = 1024 * 1024;
 static uint64_t zfs_vnops_read_chunk_size = DMU_MAX_ACCESS / 2;
 #endif
 
+/*
+ * Give zp a new z_seq, because it has changed. See spa_change_seq_next().
+ */
+void
+zfs_seq_bump(znode_t *zp)
+{
+	spa_t *spa = ZTOZSB(zp)->z_spa;
+	uint64_t old, new;
+
+	do {
+		old = atomic_load_64(&zp->z_seq);
+		new = spa_change_seq_next(spa, old);
+	} while (atomic_cas_64(&zp->z_seq, old, new) != old);
+}
+
+/*
+ * Set z_seq of a znode that has just been loaded, or loaded again by a receive
+ * or a rollback. A successful lookup marks the file as migrated via the in-core
+ * z_has_seq (never persisted, so no pflag bit is consumed).
+ *
+ * Absence means that the object hasn't changed since before SA_ZPL_SEQ; the
+ * first modify migrates it. Its value has to depend on its state only, so make
+ * it from the ctime: above any cookie that the earlier code could have
+ * presented ((ctime << 32) | low), and below those of spa_change_seq_next().
+ *
+ * zp->z_zfsvfs may not be set yet.
+ */
+void
+zfs_seq_load(zfsvfs_t *zfsvfs, znode_t *zp)
+{
+	uint64_t ctime[2];
+
+	zp->z_has_seq = (zp->z_is_sa && sa_lookup(zp->z_sa_hdl,
+	    SA_ZPL_SEQ(zfsvfs), &zp->z_seq, sizeof (zp->z_seq)) == 0);
+	if (!zp->z_has_seq && sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs),
+	    ctime, sizeof (ctime)) == 0)
+		zp->z_seq = ((ctime[0] + 1) << 32) + ctime[1];
+}
+
 int
 zfs_fsync(znode_t *zp, int syncflag, cred_t *cr)
 {

@@ -598,7 +598,7 @@ zpl_xattr_set_dir(struct inode *ip, const char *name, const void *value,
 out:
 	if (error == 0) {
 		zpl_inode_set_ctime_to_ts(ip, current_time(ip));
-		atomic_inc_64(&ITOZ(ip)->z_seq);
+		zfs_seq_bump(ITOZ(ip));
 		zfs_mark_inode_dirty(ip);
 	}
 
@@ -1111,7 +1111,7 @@ zpl_set_posix_acl_mode(struct inode *ip, umode_t mode, const zidmap_t *idmap)
 	if (!(zp->z_pflags & ZFS_ACL_TRIVIAL)) {
 		zp->z_mode = ip->i_mode = mode;
 		zpl_inode_set_ctime_to_ts(ip, current_time(ip));
-		atomic_inc_64(&zp->z_seq);
+		zfs_seq_bump(zp);
 		zfs_mark_inode_dirty(ip);
 		return (0);
 	}
@@ -1318,7 +1318,7 @@ zpl_init_acl(struct inode *ip, struct inode *dir, const zidmap_t *idmap)
 		if (!acl) {
 			ITOZ(ip)->z_mode = (ip->i_mode &= ~current_umask());
 			zpl_inode_set_ctime_to_ts(ip, current_time(ip));
-			atomic_inc_64(&ITOZ(ip)->z_seq);
+			zfs_seq_bump(ITOZ(ip));
 			zfs_mark_inode_dirty(ip);
 			return (0);
 		}
@@ -1338,7 +1338,7 @@ zpl_init_acl(struct inode *ip, struct inode *dir, const zidmap_t *idmap)
 		error = __posix_acl_create(&acl, GFP_KERNEL, &mode);
 		if (error >= 0) {
 			ip->i_mode = ITOZ(ip)->z_mode = mode;
-			atomic_inc_64(&ITOZ(ip)->z_seq);
+			zfs_seq_bump(ITOZ(ip));
 			zfs_mark_inode_dirty(ip);
 			if (error > 0) {
 				error = zpl_set_posix_acl(ip, acl,

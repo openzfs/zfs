@@ -191,7 +191,7 @@ post =
 tags = ['functional', 'largest_pool']
 
 [tests/functional/lease:Linux]
-tests = ['lease_setlease']
+tests = ['lease_recall', 'lease_setlease']
 tags = ['functional', 'lease']
 
 [tests/functional/longname:Linux]
@@ -223,6 +223,12 @@ timeout = 1200
 [tests/functional/mount:Linux]
 tests = ['umount_unlinked_drain', 'mount_loopback', 'mount_null_source']
 tags = ['functional', 'mount']
+
+[tests/functional/nfs:Linux]
+tests = ['nfs_delegation_recall']
+pre =
+post =
+tags = ['functional', 'nfs']
 
 [tests/functional/pam:Linux]
 tests = ['pam_basic', 'pam_change_unmounted', 'pam_mount_recursively',

@@ -836,7 +836,7 @@ top:
 			goto out;
 		}
 
-		atomic_inc_64(&dzp->z_seq);
+		zfs_seq_bump(dzp);
 
 		/*
 		 * Truncate regular files if requested.
@@ -2706,7 +2706,7 @@ top:
 		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup.
 		 */
 		if (!(mask & ATTR_MODE))
-			atomic_inc_64(&zp->z_seq);
+			zfs_seq_bump(zp);
 		ZFS_PERSIST_SEQ(zp, bulk, count);
 	}
 
@@ -4075,7 +4075,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	tmp_ts = zpl_inode_get_ctime(ip);
 	ZFS_TIME_ENCODE(&tmp_ts, ctime);
 	zp->z_atime_dirty = B_FALSE;
-	atomic_inc_64(&zp->z_seq);
+	zfs_seq_bump(zp);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_MTIME(zfsvfs), NULL, &mtime, 16);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_CTIME(zfsvfs), NULL, &ctime, 16);
 	SA_ADD_BULK_ATTR(bulk, cnt, SA_ZPL_FLAGS(zfsvfs), NULL,
