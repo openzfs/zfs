@@ -82,10 +82,9 @@ log_onexit cleanup
 
 log_must zfs create -o recordsize=1m $POOL/fs
 
-# 300000 bytes in a recordsize=1m dataset is stored in a single block whose
-# size is rounded up to 300032 bytes (293K): larger than 128K and not a power
-# of two, so a send without -L must emit a short trailing 128K-split chunk.
-log_must dd if=/dev/urandom of=/$POOL/fs/file bs=1000 count=300
+# Write 300000 bytes at once so the block rounds up to 300032 bytes
+# (293K).  Small appends can reserve extra space as the block grows.
+log_must dd if=/dev/urandom of=/$POOL/fs/file bs=300000 count=1
 log_must zfs snapshot $POOL/fs@snap1
 
 # Guard the premise: were the block ever a power of two the split would be
