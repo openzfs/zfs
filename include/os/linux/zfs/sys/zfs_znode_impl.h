@@ -36,6 +36,7 @@ extern "C" {
 
 #define	ZNODE_OS_FIELDS			\
 	inode_timespec_t z_btime; /* creation/birth time (cached) */ \
+	uint64_t	z_dir_eof; /* last end of directory cookie */ \
 	struct inode	z_inode;
 
 /*
